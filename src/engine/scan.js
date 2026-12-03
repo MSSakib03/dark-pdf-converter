@@ -153,14 +153,21 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   const dim = opts.photoDim ?? 0.9;
   const tmp = [0, 0, 0];
 
+  // ink alpha per pixel (0..255)
+  const A = new Uint8Array(w * h);
+  for (let k = 0; k < w * h; k++) {
+    const o = k * 3;
+    const dark = 1 - (0.2126 * norm[o] + 0.7152 * norm[o + 1] + 0.0722 * norm[o + 2]) / 255;
+    A[k] = Math.round(smooth(lo, hi, dark) * 255);
+  }
+  const removed = despeckle(A, w, h, opts);
+
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * nc, o = (y * w + x) * 3;
       let r = norm[o], g = norm[o + 1], b = norm[o + 2];
-      // ink strength from normalised luminance
-      const Y = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-      const dark = 1 - Y;
-      const alpha = smooth(lo, hi, dark);
+      const dark = 1 - (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      const alpha = A[y * w + x] / 255;
       // rescale ink darkness: faint marks/bleed-through -> paper, real ink -> full strength
       const k = dark > 1e-3 ? alpha / dark : 0;
       r = clamp(255 - (255 - r) * k, 0, 255); g = clamp(255 - (255 - g) * k, 0, 255); b = clamp(255 - (255 - b) * k, 0, 255);
@@ -177,7 +184,54 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
       px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2];
     }
   }
-  return { paper: paper.map((v) => +v.toFixed(3)), paperL: +pL.toFixed(3), paperChroma: +paperChroma.toFixed(3), photoFrac: +photoFrac.toFixed(3), block: B, tinted: anyTint };
+  return { paper: paper.map((v) => +v.toFixed(3)), paperL: +pL.toFixed(3), paperChroma: +paperChroma.toFixed(3), photoFrac: +photoFrac.toFixed(3), block: B, tinted: anyTint, specksRemoved: removed };
+}
+
+/**
+ * Remove faint specks (bleed-through, paper noise): connected ink components that are both small and
+ * pale. Small but dark components (Bangla diacritic dots, full stops) are real ink and are kept.
+ * Works in place on the alpha map; returns the number of components removed.
+ */
+function despeckle(A, w, h, opts = {}) {
+  const seedT = 64;                                                // alpha > 0.25 belongs to a component
+  const maxSize = opts.speckMaxPx ?? Math.max(12, Math.round((Math.max(w, h) / 1000) ** 2 * 8));
+  const paleT = Math.round((opts.speckMaxAlpha ?? 0.7) * 255);     // a component never darker than this is pale
+  const seen = new Uint8Array(w * h);
+  const stack = [];
+  const comp = [];
+  let removed = 0;
+  for (let s0 = 0; s0 < w * h; s0++) {
+    if (seen[s0] || A[s0] <= seedT) continue;
+    let n = 0, peak = 0;
+    comp.length = 0;
+    stack.push(s0); seen[s0] = 1;
+    while (stack.length) {
+      const j = stack.pop();
+      n++;
+      if (n <= maxSize) comp.push(j);
+      if (A[j] > peak) peak = A[j];
+      const x = j % w, y = (j / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const k = yy * w + xx;
+        if (!seen[k] && A[k] > seedT) { seen[k] = 1; stack.push(k); }
+      }
+    }
+    if (n <= maxSize && peak < paleT) {
+      // erase the component and its faint halo
+      for (const j of comp) {
+        const x = j % w, y = (j / w) | 0;
+        A[j] = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx >= 0 && yy >= 0 && xx < w && yy < h && A[yy * w + xx] <= seedT) A[yy * w + xx] = 0;
+        }
+      }
+      removed++;
+    }
+  }
+  return removed;
 }
 
 function keepLarge(m, W, H, minSize) {

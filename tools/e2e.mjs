@@ -38,6 +38,30 @@ async function run(name, contextOpts) {
     dl.push(`${d.suggestedFilename()} ${Math.round(fs.statSync(p).size / 1024)}KB`);
   }
   console.log(`${name}: downloads -> ${dl.join(", ")}`);
+
+  // per-page override: keep page 1 unchanged, convert again, check the report
+  await page.getByRole("button", { name: /Preview ch9.pdf/ }).click();
+  await page.getByRole("radio", { name: "Keep", exact: true }).click();
+  await page.getByText("Press Convert to apply").waitFor({ timeout: 10_000 });
+  await page.getByRole("button", { name: /^Convert/ }).click();
+  await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 120_000 });
+  await page.getByText("Detected: kept (manual)").waitFor({ timeout: 30_000 });
+  console.log(`${name}: per-page "Keep" applied`);
+
+  // offline: once the service worker has cached the app, a reload without network must still work
+  if (name === "desktop") {
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    await page.reload(); // let the controlling service worker cache the page and its assets
+    await page.waitForTimeout(1500);
+    await ctx.setOffline(true);
+    await page.reload();
+    await page.getByText("Drop PDF or Word files here").waitFor({ timeout: 15_000 });
+    await page.setInputFiles('input[type="file"]', ["samples/ch9.pdf"]);
+    await page.getByRole("button", { name: /^Convert/ }).click();
+    await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 120_000 });
+    console.log(`${name}: offline reload + conversion OK`);
+    await ctx.setOffline(false);
+  }
   await ctx.close();
 }
 await run("desktop", { viewport: { width: 1366, height: 860 }, deviceScaleFactor: 1 });

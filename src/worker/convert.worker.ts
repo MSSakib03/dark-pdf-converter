@@ -24,7 +24,7 @@ self.onmessage = (ev: MessageEvent<ToConvertWorker>) => {
       result = convertDocx(mupdf, fflate, input, { theme, onProgress }) as typeof result;
       kind = "docx";
     } else if (isPdf) {
-      result = convertPdf(mupdf, input, { theme, password: options.password, imageMode: options.imageMode, onProgress }) as typeof result;
+      result = convertPdf(mupdf, input, { theme, password: options.password, imageMode: options.imageMode, pageModes: options.pageModes, onProgress }) as typeof result;
       kind = "pdf";
     } else {
       throw new ConversionError("unsupported", "Unsupported file type. Please choose a PDF or DOCX file.");

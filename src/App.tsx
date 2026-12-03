@@ -3,7 +3,7 @@ import { zipSync } from "fflate";
 import { THEMES, DEFAULT_THEME_ID } from "./engine/themes.js";
 import { contrast, hexToRgb } from "./engine/color.js";
 import { ConvertClient, RenderClient, type ConvertResult } from "./lib/workers";
-import type { ThemeColors } from "./lib/protocol";
+import type { ThemeColors, PageMode } from "./lib/protocol";
 import { Compare } from "./components/Compare";
 import { DropZone } from "./components/DropZone";
 import { Icon } from "./components/Icon";
@@ -18,6 +18,7 @@ interface Job {
   resultThemeKey?: string;
   error?: string;
   password?: string;
+  pageModes?: Record<number, PageMode>; // 1-based page -> manual mode
 }
 
 const REPO_URL = "https://github.com/MSSakib03/dark-pdf-converter";
@@ -54,6 +55,8 @@ export default function App() {
     return { bg: t.bg, text: t.text };
   }, [themeId, custom]);
   const themeKey = `${theme.bg}|${theme.text}|${imageMode}`;
+  /** Settings fingerprint of a job: a finished job is outdated when this changes. */
+  const jobKey = (j: Job) => themeKey + "|" + JSON.stringify(j.pageModes ?? {});
 
   const update = (id: string, patch: Partial<Job>) => setJobs((js) => js.map((j) => (j.id === id ? { ...j, ...patch } : j)));
 
@@ -77,14 +80,14 @@ export default function App() {
     setBusy(true);
     cancelRequested.current = false;
     // snapshot of jobs that need (re)conversion with the current settings
-    const todo = jobs.filter((j) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultThemeKey !== themeKey));
+    const todo = jobs.filter((j) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultThemeKey !== jobKey(j)));
     for (const j of todo) {
       if (cancelRequested.current) break;
       update(j.id, { status: "converting", progress: { page: 0, total: 0, stage: "Loading" }, error: undefined });
       try {
         const bytes = await j.file.arrayBuffer();
-        const result = await convert.current.convert(j.id, j.file.name, bytes, theme, { imageMode, password: j.password }, (p) => update(j.id, { progress: p }));
-        update(j.id, { status: "done", result, resultThemeKey: themeKey, progress: undefined });
+        const result = await convert.current.convert(j.id, j.file.name, bytes, theme, { imageMode, password: j.password, pageModes: j.pageModes }, (p) => update(j.id, { progress: p }));
+        update(j.id, { status: "done", result, resultThemeKey: jobKey(j), progress: undefined });
       } catch (e) {
         const err = e as Error & { code?: string };
         if (err.code === "password-required" || err.code === "password-wrong") update(j.id, { status: "password", error: err.message, progress: undefined });
@@ -107,7 +110,7 @@ export default function App() {
     download(zipSync(files, { level: 0 }), "dark-documents.zip", "application/zip");
   };
 
-  const pendingCount = jobs.filter((j) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultThemeKey !== themeKey)).length;
+  const pendingCount = jobs.filter((j) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultThemeKey !== jobKey(j))).length;
   const doneCount = jobs.filter((j) => j.result).length;
   const selectedJob = jobs.find((j) => j.id === selected) ?? null;
   if (!render.current && typeof Worker !== "undefined") render.current = new RenderClient();
@@ -187,7 +190,7 @@ export default function App() {
               </div>
               <ul className="flex flex-col gap-2">
                 {jobs.map((j) => (
-                  <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultThemeKey !== themeKey}
+                  <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultThemeKey !== jobKey(j)}
                     onSelect={() => setSelected(j.id)} onRemove={() => remove(j.id)}
                     onPassword={(pw) => update(j.id, { password: pw, status: "queued", error: undefined })} />
                 ))}
@@ -206,7 +209,8 @@ export default function App() {
         </section>
 
         <section className="min-w-0 lg:sticky lg:top-[4.75rem] lg:self-start">
-          <Preview job={selectedJob} renderer={render.current} />
+          <Preview job={selectedJob} renderer={render.current}
+            onPageMode={(page, mode) => selectedJob && update(selectedJob.id, { pageModes: { ...(selectedJob.pageModes ?? {}), [page]: mode } })} />
         </section>
       </main>
 
@@ -268,7 +272,7 @@ function FileRow({ job, active, outdated, onSelect, onRemove, onPassword }: {
   );
 }
 
-function Preview({ job, renderer }: { job: Job | null; renderer: RenderClient | null }) {
+function Preview({ job, renderer, onPageMode }: { job: Job | null; renderer: RenderClient | null; onPageMode: (page: number, mode: PageMode) => void }) {
   const [page, setPage] = useState(0);
   const [count, setCount] = useState(0);
   const [openedKey, setOpenedKey] = useState(""); // set once the documents are open in the worker
@@ -277,6 +281,9 @@ function Preview({ job, renderer }: { job: Job | null; renderer: RenderClient | 
   const box = useRef<HTMLDivElement>(null);
   const keyA = job ? job.id + ":orig" : "";
   const keyB = job?.result ? job.id + ":dark:" + job.resultThemeKey : "";
+  const pageMode: PageMode = job?.pageModes?.[page + 1] ?? "auto";
+  const pageType = job?.result?.report.pageReports?.find((r) => r.page === page + 1)?.type;
+  const modesChanged = !!job?.result && !(job.resultThemeKey ?? "").endsWith("|" + JSON.stringify(job.pageModes ?? {}));
 
   useEffect(() => { setPage(0); }, [job?.id]);
 
@@ -350,6 +357,21 @@ function Preview({ job, renderer }: { job: Job | null; renderer: RenderClient | 
           </div>
         )}
       </div>
+      {count > 0 && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 border-b border-white/5">
+          <span className="text-xs text-zinc-400">This page</span>
+          <div className="seg !grid-cols-3 min-w-[15rem]" role="radiogroup" aria-label={`Conversion for page ${page + 1}`}>
+            {(["auto", "keep", "invert"] as const).map((m) => (
+              <button key={m} role="radio" aria-checked={pageMode === m} onClick={() => onPageMode(page + 1, m)} className={pageMode === m ? "on" : ""}
+                title={m === "auto" ? "Detect automatically" : m === "keep" ? "Leave this page unchanged (e.g. covers, photos)" : "Force full dark conversion"}>
+                {m === "auto" ? "Auto" : m === "keep" ? "Keep" : "Invert"}
+              </button>
+            ))}
+          </div>
+          {pageType && <span className="text-xs text-zinc-500">Detected: {pageType}</span>}
+          {modesChanged && <span className="text-xs text-amber-300">Press Convert to apply</span>}
+        </div>
+      )}
       <div ref={box} className="bg-[#0b0c0e] p-3 sm:p-5">
         {err && <p className="text-sm text-rose-300">{err}</p>}
         {!err && imgs.a && (imgs.b ? <Compare before={imgs.a} after={imgs.b} ratio={imgs.ratio ?? 1.4} /> : <img src={imgs.a} alt={`Page ${page + 1}`} className="mx-auto max-w-full rounded shadow-2xl" />)}

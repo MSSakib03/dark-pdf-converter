@@ -1,7 +1,8 @@
 // Messages exchanged with the workers.
 
 export interface ThemeColors { bg: string; text: string }
-export interface ConvertOptions { password?: string; imageMode: "smart" | "keep" }
+export type PageMode = "auto" | "keep" | "invert";
+export interface ConvertOptions { password?: string; imageMode: "smart" | "keep"; pageModes?: Record<number, PageMode> }
 
 export type ToConvertWorker = { type: "convert"; jobId: string; name: string; bytes: ArrayBuffer; theme: ThemeColors; options: ConvertOptions };
 

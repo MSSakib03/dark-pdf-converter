@@ -34,10 +34,12 @@ export function convertPdf(mupdf, input, options) {
   const imageMode = options.imageMode ?? "smart";
   const pageModes = options.pageModes ?? {};
 
-  let doc, origDoc;
+  let doc, origDoc, srcBuf;
   try {
-    doc = new mupdf.PDFDocument(input);
-    origDoc = new mupdf.PDFDocument(input);
+    // one WASM-side copy of the input shared by both documents (saves the file size in memory)
+    srcBuf = new mupdf.Buffer(input);
+    doc = new mupdf.PDFDocument(srcBuf);
+    origDoc = new mupdf.PDFDocument(srcBuf);
   } catch (e) {
     throw new ConversionError("corrupt", "This file could not be opened as a PDF. It may be damaged or not a PDF.");
   }
@@ -181,7 +183,7 @@ export function convertPdf(mupdf, input, options) {
   onProgress({ page: n, total: n, stage: "Saving" });
   const outBuf = doc.saveToBuffer("garbage=compact,compress=yes,encrypt=none");
   const bytes = outBuf.asUint8Array().slice();
-  free(outBuf, doc, origDoc);
+  free(outBuf, doc, origDoc, srcBuf);
   if (stats.approxColor) warnings.push("Some spot colours were approximated.");
   return {
     bytes,

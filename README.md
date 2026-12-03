@@ -13,6 +13,8 @@ Convert PDF, scanned PDF and Word (DOCX) documents to **Dark Mode** — free, pr
   light, coloured stamps and handwriting keep their hue, covers are kept as pictures.
 - **Word documents** are converted to a dark DOCX: colours change, the layout stays exactly as in Word.
 - **15 themes + custom colours**, including a theme calibrated against Microsoft Word's own dark mode.
+- **Per-page control.** Every page can be set to *Auto*, *Keep* (leave unchanged, e.g. covers) or *Invert*.
+- **Works offline** after the first visit and can be installed as an app (PWA) on phones and desktops.
 - **Private by design.** No uploads, no server, no tracking. Processing runs locally with WebAssembly
   ([MuPDF](https://mupdf.com/)) inside Web Workers.
 
@@ -63,7 +65,9 @@ Development notes and measurements are in [DEVLOG.md](DEVLOG.md).
 - Digital signatures become invalid after conversion (the content changes). A warning is shown next to the converted file.
 - DOCX → dark PDF is not done in the browser. Export a PDF from Word (File → Save as → PDF) and convert that PDF.
 - Faded halftone photos inside scanned text pages are not always detected.
-- Very large documents depend on the memory of your device.
+- Very large documents depend on the memory of your device. Measured in Node on a desktop CPU: a 350-page
+  digital PDF takes about 30 s (peak ~760 MB), a 128-page scanned book about 2.5 min (peak ~720 MB).
+  Large scanned books may fail on phones with little RAM; use a computer for those.
 
 ## Deploying your own copy
 

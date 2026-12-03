@@ -121,3 +121,24 @@ Known issues after round 2:
   (Smart / Keep original), progress, cancel, password prompt, before/after slider with page navigation,
   per-file download and ZIP download, responsive layout (phone / tablet / desktop).
 - GitHub Pages deployment via `.github/workflows/deploy.yml` (push to `main`).
+
+## Stage 2 — Finishing (2026-12-03)
+
+- **Despeckle (scans):** connected ink components that are both small and pale are removed (bleed-through,
+  paper noise). Small but dark components (Bangla diacritic dots, full stops, chandrabindu) are kept.
+  Example page: 907 specks removed, ~2.2 s per 6.5 MP page in total.
+- **Per-page override** in the preview: Auto / Keep / Invert, with the detected page type shown; changing a
+  mode marks the file for re-conversion.
+- **Offline / PWA:** service worker (network-first page, cache-first hashed assets), web manifest and icons.
+  Verified: after one visit, reloading with the network disabled still loads the app and converts files.
+- **Memory:** both document handles share one WASM-side copy of the input (-97 MB on an 88 MB file).
+- **Large-file benchmark** (`tools/make_big.mjs`, `tools/bench.mjs`, Node, single thread):
+
+| File | Pages | Time | Per page | Peak RSS |
+|---|---|---|---|---|
+| ch9 x25 (digital) | 350 | 29 s | 83 ms | 761 MB |
+| scanned book 2 x8 | 128 | 155 s | 1.2 s | 717 MB |
+
+  Identical converted images are stored once in the output (128 -> 16 images in the repeated scan file).
+- End-to-end test (`tools/e2e.mjs`, Chromium, desktop + iPhone 13 viewport): convert 3 files, preview,
+  downloads, per-page Keep, offline reload + conversion — all passing, no page errors.
