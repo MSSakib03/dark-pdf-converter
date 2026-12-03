@@ -58,7 +58,7 @@ Theme ids: `word`, `amoled`, `deep-black`, `dark-gray`, `standard-gray`, `charco
 | Scanned PDF | Paper and illumination map → normalisation → soft ink mask → theme colours. Coloured ink keeps its hue; covers and photo pages are kept. |
 | DOCX | Run colours, shading, borders, highlights, theme colours, page background and embedded images are recoloured in the document XML. |
 
-Development notes and measurements are in [DEVLOG.md](DEVLOG.md).
+Development notes and measurements are in [DEVLOG.md](DEVLOG.md); a complete project handoff (architecture, rules, checks, backlog) is in [AI_HANDOFF.md](AI_HANDOFF.md).
 
 ## Known limitations
 
