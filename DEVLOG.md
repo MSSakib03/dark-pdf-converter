@@ -142,3 +142,29 @@ Known issues after round 2:
   Identical converted images are stored once in the output (128 -> 16 images in the repeated scan file).
 - End-to-end test (`tools/e2e.mjs`, Chromium, desktop + iPhone 13 viewport): convert 3 files, preview,
   downloads, per-page Keep, offline reload + conversion — all passing, no page errors.
+
+## Handoff — how to continue
+
+Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page
+Auto/Keep/Invert, preview, batch/ZIP, offline PWA). All code is in this repository; `main` is the deploy branch.
+
+Setup and checks:
+
+```bash
+npm install
+npm run dev                      # web app on http://localhost:5173/dark-pdf-converter/
+npm run build                    # type-check + production build into dist/
+node tools/regress.mjs samples   # convert every PDF in samples/, verify text and links are unchanged
+node tools/e2e.mjs               # browser test against `npx vite preview` (needs Playwright + samples)
+```
+
+`samples/` is git-ignored on purpose (private test documents). Recreate it locally with your own files
+(the e2e test expects `ch9.pdf`, `handbook.pdf`, `ch9.docx`).
+
+Code map: engine `src/engine/` (pdf.js, docx.js, rewrite.js, tokenizer.js, color.js, images.js, scan.js,
+themes.js), workers `src/worker/`, UI `src/App.tsx` + `src/components/`, offline `public/sw.js`,
+deploy `.github/workflows/deploy.yml`, tools `tools/`.
+
+Possible next steps: annotation appearance streams and transparency groups/blend modes, Type3 glyph
+colours, tiling patterns, OCR text layer (tesseract.js), better photo detection inside scanned text pages,
+memory reduction for very large scanned books on phones.
