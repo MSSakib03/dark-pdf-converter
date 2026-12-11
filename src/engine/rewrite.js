@@ -389,6 +389,8 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
             const fres = obj.get("Resources").isNull() ? resources : obj.get("Resources");
             const s = rewriteStream(ctx.readStream(xo), fres, ctx, mul(fm, gs.ctm), true);
             xo.writeStream(ctx.toBytes(s));
+            ctx.rgbGroup?.(obj);
+            ctx.noOverprint?.(fres);
             ctx.stats.forms++;
           }
           // the form paints with whatever is currently in effect: make sure mapped colours are

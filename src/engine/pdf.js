@@ -61,7 +61,29 @@ export function convertPdf(mupdf, input, options) {
   const lut = buildLut(mapper);
   const stats = { text: 0, textKept: 0, patterns: 0, patternsRemapped: 0, patternsKept: 0, shadings: 0, forms: 0, inlineImages: 0, approxColor: 0 };
   const readStream = (obj) => { const b = obj.readStream(); const s = bytesToLatin1(b.asUint8Array()); free(b); return s; };
-  const ctx = { mapper, doc, stats, formCache: new Set(), patternCache: new Map(), imageRegions: new Map(), regions: [], readStream, toBytes: latin1ToBytes };
+  // A transparency group blends in its /CS. Design tools often export /DeviceCMYK there; our
+  // colours are RGB, so viewers that honour it (Acrobat, Chrome, Edge) push the whole page through
+  // CMYK and the theme colours come out muddy (grey text, brownish background). Blend in RGB instead.
+  const rgbGroup = (owner) => {
+    const g = owner.get("Group");
+    if (!g.isDictionary() || g.get("S").asName?.() !== "Transparency") return;
+    const cs = g.get("CS");
+    if (cs.isNull() || (cs.isName() && cs.asName() === "DeviceRGB")) return;
+    g.put("CS", doc.newName("DeviceRGB"));
+    stats.groupsToRgb = (stats.groupsToRgb ?? 0) + 1;
+  };
+  // Overprint (OP/op) only means something for CMYK and spot inks. Every colour we write is RGB, and a
+  // viewer that simulates overprint in a CMYK group lets the black of the dark background show
+  // through light text. Turn it off in the graphics states of converted content.
+  const noOverprint = (res) => {
+    const eg = res?.isDictionary?.() ? res.get("ExtGState") : null;
+    if (!eg || !eg.isDictionary()) return;
+    eg.forEach((g) => {
+      if (!g.isDictionary()) return;
+      for (const k of ["OP", "op"]) if (g.get(k).toString() === "true") { g.put(k, false); stats.overprintOff = (stats.overprintOff ?? 0) + 1; }
+    });
+  };
+  const ctx = { mapper, doc, stats, formCache: new Set(), patternCache: new Map(), imageRegions: new Map(), regions: [], readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint };
   const replaced = new Map();
   const pageReports = [];
   let scanMode = false;
@@ -183,6 +205,8 @@ export function convertPdf(mupdf, input, options) {
     const [x0, y0, x1, y1] = [0, 1, 2, 3].map((k) => mb.get(k).asNumber());
     const bgOp = `q ${mapper.bg.map((v) => v.toFixed(4)).join(" ")} rg ${x0} ${y0} ${x1 - x0} ${y1 - y0} re f Q\n`;
     pobj.put("Contents", doc.addStream(latin1ToBytes(bgOp + "q\n" + body + "\nQ\n"), {}));
+    rgbGroup(pobj);
+    noOverprint(res);
     free(page);
     pageReports.push({ page: i + 1, type: scanMode ? "scanned" : invertMode ? "inverted (manual)" : "digital" });
   }

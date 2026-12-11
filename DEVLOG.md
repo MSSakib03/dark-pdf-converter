@@ -201,6 +201,14 @@ cache keeps old hashed assets after updates.
   two-column layout with a sticky preview; theme swatches use 6/8/5/6 columns (phone/small tablet/tablet/
   desktop) so they never get oversized; safe-area padding for notched phones; on phones choosing a file
   scrolls to the preview.
+- **Pages with a CMYK transparency group came out wrong** (reported on a 326-page Bangla textbook
+  exported from Illustrator, pages 22-29, 38-45, 54-61, 134-149, 270-277). Those pages, and only those,
+  have `/Group << /S /Transparency /CS /DeviceCMYK >>`, and their graphics states turn overprint on.
+  Our colours are RGB; viewers that honour the group blend the page in CMYK (MuPDF: background shifted to
+  #292625), and viewers that simulate overprint let the black of the dark background through the light
+  text. Converted pages and rewritten forms now blend in DeviceRGB, and overprint is switched off in their
+  ExtGStates (it only has a meaning for CMYK and spot inks). Not reproducible in Chrome (PDFium ignores
+  both); Acrobat was not available to test.
 
 ## Handoff — how to continue
 
