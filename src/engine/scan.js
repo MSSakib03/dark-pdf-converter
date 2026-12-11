@@ -95,17 +95,26 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   const BW = Math.ceil(w / fB), BH = Math.ceil(h / fB);
   let photoBlk = new Uint8Array(BW * BH);
   // Measured on the ORIGINAL pixels (normalisation flattens light photo areas into "paper").
-  // Photo block: real contrast (sd) AND many pixels in the middle of the block's own range.
-  // Text blocks are bimodal (few mid pixels); blank paper has tiny sd.
+  // Photo block: real contrast (sd) AND many pixels in the middle of the block's own range AND almost
+  // no paper. Text blocks are bimodal (few mid pixels) and always show paper between strokes and lines:
+  // thick or blurred type (old Bangla books) has many mid-tone edge pixels, but still 20-45 % paper.
+  // Blank paper has tiny sd.
+  const paperMaxFrac = opts.photoPaperMax ?? 0.15;
   for (let by = 0; by < BH; by++) for (let bx = 0; bx < BW; bx++) {
     const x0 = bx * fB, y0 = by * fB, x1 = Math.min(w, x0 + fB), y1 = Math.min(h, y0 + fB);
-    let n = 0, sum = 0, sum2 = 0, lo = 1, hi = 0;
+    // local paper luminance (from the paper map, at the block centre)
+    const pj = (Math.min(pm.H - 1, (((y0 + y1) / 2 / B) | 0)) * pm.W + Math.min(pm.W - 1, (((x0 + x1) / 2 / B) | 0))) * 3;
+    const paperY = (0.2126 * pm.map[pj] + 0.7152 * pm.map[pj + 1] + 0.0722 * pm.map[pj + 2]) / 255;
+    let n = 0, sum = 0, sum2 = 0, lo = 1, hi = 0, paperN = 0;
     for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) {
       const i = (y * w + x) * nc; const Y = (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]) / 255;
       sum += Y; sum2 += Y * Y; n++; if (Y < lo) lo = Y; if (Y > hi) hi = Y;
+      if (Y >= paperY * 0.85) paperN++;
     }
+    if (paperN / n > paperMaxFrac) continue;
     const mean = sum / n, sd = Math.sqrt(Math.max(0, sum2 / n - mean * mean));
-    if (sd < 0.06) continue;
+    // continuous tone without paper (smooth photo areas, shadows): no texture, but clearly not paper
+    if (sd < 0.06) { if (paperN === 0 && mean < paperY * 0.8) photoBlk[by * BW + bx] = 1; continue; }
     let mid = 0; const rg = Math.max(0.05, hi - lo);
     for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) {
       const i = (y * w + x) * nc; const Y = (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]) / 255;
@@ -153,22 +162,26 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   const dim = opts.photoDim ?? 0.9;
   const tmp = [0, 0, 0];
 
-  // ink alpha per pixel (0..255)
+  // ink alpha per pixel (0..255). Coloured ink (stamps, red/blue pen, pencil marks in colour) is often
+  // light: its saturation counts as ink strength too, otherwise it fades into the dark paper.
+  const satGain = opts.inkSatGain ?? 2.4;
+  const inkness = (o) => {
+    const r = norm[o], g = norm[o + 1], b = norm[o + 2];
+    const dark = 1 - (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    const sat = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+    return Math.max(dark, sat * satGain);
+  };
   const A = new Uint8Array(w * h);
-  for (let k = 0; k < w * h; k++) {
-    const o = k * 3;
-    const dark = 1 - (0.2126 * norm[o] + 0.7152 * norm[o + 1] + 0.0722 * norm[o + 2]) / 255;
-    A[k] = Math.round(smooth(lo, hi, dark) * 255);
-  }
+  for (let k = 0; k < w * h; k++) A[k] = Math.round(smooth(lo, hi, inkness(k * 3)) * 255);
   const removed = despeckle(A, w, h, opts);
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * nc, o = (y * w + x) * 3;
       let r = norm[o], g = norm[o + 1], b = norm[o + 2];
-      const dark = 1 - (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      const dark = inkness(o);
       const alpha = A[y * w + x] / 255;
-      // rescale ink darkness: faint marks/bleed-through -> paper, real ink -> full strength
+      // rescale ink strength: faint marks/bleed-through -> paper, real ink -> full strength
       const k = dark > 1e-3 ? alpha / dark : 0;
       r = clamp(255 - (255 - r) * k, 0, 255); g = clamp(255 - (255 - g) * k, 0, 255); b = clamp(255 - (255 - b) * k, 0, 255);
       lutApply(lut, r, g, b, tmp, 0);
