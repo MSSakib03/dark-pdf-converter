@@ -17,6 +17,9 @@ export function latin1ToBytes(s) {
   return u8;
 }
 
+/** "/Fm#201" -> "Fm 1": names may escape any byte as #xx (PDF 1.2+). */
+const decodeName = (s) => (s.includes("#") ? s.replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))) : s);
+
 export function tokenize(src) {
   const n = src.length;
   let i = 0;
@@ -52,11 +55,19 @@ export function tokenize(src) {
     if (i >= n) return undefined;
     const c = code(i);
     const start = i;
-    if (c === 0x2f) { i++; readRegular(); const raw = src.slice(start, i); return { type: "name", raw, value: raw.slice(1) }; }
+    if (c === 0x2f) { i++; readRegular(); const raw = src.slice(start, i); return { type: "name", raw, value: decodeName(raw.slice(1)) }; }
     if (c === 0x28) { const raw = readLiteralString(); return { type: "string", raw }; }
     if (c === 0x3c && code(i + 1) === 0x3c) { // dictionary
       i += 2; const items = [];
-      for (;;) { skipWs(); if (code(i) === 0x3e && code(i + 1) === 0x3e) { i += 2; break; } const o = readObject(); if (o === undefined || o === null) { i++; continue; } items.push(o); }
+      for (;;) {
+        skipWs();
+        if (i >= n) break; // unterminated dictionary (damaged stream)
+        if (code(i) === 0x3e && code(i + 1) === 0x3e) { i += 2; break; }
+        const o = readObject();
+        if (o === undefined) break;
+        if (o === null) { if (!readRegular()) i++; continue; }
+        items.push(o);
+      }
       return { type: "dict", raw: src.slice(start, i), items };
     }
     if (c === 0x3c) { const raw = readHexString(); return { type: "string", raw }; }
@@ -86,15 +97,16 @@ export function tokenize(src) {
       const dictStart = i;
       for (;;) { skipWs(); const save = i; const w = readRegular(); if (w === "ID") break; i = save; const x = readObject(); if (x === undefined) break; if (x === null) readRegular(); }
       const dictRaw = src.slice(dictStart, i - 2);
-      i++; // single whitespace after ID
+      // one whitespace byte after ID (CR LF counts as one end-of-line marker)
+      i += code(i) === 0x0d && code(i + 1) === 0x0a ? 2 : 1;
       const dataStart = i;
-      // find EI preceded by whitespace and followed by whitespace/EOF
+      // find EI preceded by whitespace (or the end of ASCII-hex / ASCII85 data) and followed by whitespace/EOF
       let j = dataStart;
       for (;;) {
         j = src.indexOf("EI", j);
         if (j < 0) { j = n; break; }
         const before = code(j - 1), after = j + 2 < n ? code(j + 2) : 0x20;
-        if (WS.has(before) && (WS.has(after) || j + 2 >= n)) break;
+        if ((WS.has(before) || before === 0x3e) && (WS.has(after) || j + 2 >= n)) break;
         j += 2;
       }
       out.push({ op: "BI", operands: [], inline: { dictRaw, data: src.slice(dataStart, j) } });

@@ -27,7 +27,8 @@ export class ConvertClient {
     w.onerror = (ev) => {
       ev.preventDefault();
       const p = this.pending; this.pending = null;
-      this.worker?.terminate(); this.worker = null; this.ready = null;
+      w.terminate();
+      if (this.worker === w) { this.worker = null; this.ready = null; }
       p?.reject(Object.assign(new Error("The converter stopped unexpectedly (the file may be too large for this device's memory)."), { code: "crash" }));
     };
     this.worker = w;
@@ -41,7 +42,8 @@ export class ConvertClient {
     return new Promise<ConvertResult>((resolve, reject) => {
       this.pending = { jobId, resolve, reject, onProgress };
       const msg: ToConvertWorker = { type: "convert", jobId, name, bytes, theme, options };
-      this.ensure().then((w) => w.postMessage(msg));
+      // transfer the input: the worker owns it from now on (avoids a second copy of large files)
+      this.ensure().then((w) => { if (this.pending?.jobId === jobId) w.postMessage(msg, [bytes]); });
     });
   }
 
@@ -54,28 +56,62 @@ export class ConvertClient {
   }
 }
 
-export class RenderClient {
-  private worker = new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" });
-  private seq = 0;
-  private waiting = new Map<number | string, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+type Waiter = { resolve: (v: any) => void; reject: (e: Error) => void };
 
-  constructor() {
-    this.worker.onmessage = (ev: MessageEvent<FromRenderWorker>) => {
+/**
+ * Preview renderer. Documents stay open in the worker until closed; open() is cached per key, so
+ * re-opening a document that is already open costs nothing.
+ */
+export class RenderClient {
+  private worker!: Worker;
+  private seq = 0;
+  private waiting = new Map<number | string, Waiter>();
+  private opened = new Map<string, { password?: string; result: Promise<{ pageCount: number }> }>();
+
+  constructor() { this.start(); }
+
+  private start() {
+    const w = new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" });
+    w.onmessage = (ev: MessageEvent<FromRenderWorker>) => {
       const m = ev.data;
       const key = m.type === "opened" ? "open:" + m.key : m.type === "rendered" ? m.reqId : m.reqId ?? "open:" + m.key;
-      const w = this.waiting.get(key);
-      if (!w) return;
+      const waiter = this.waiting.get(key);
+      if (!waiter) return;
       this.waiting.delete(key);
-      if (m.type === "render-error") w.reject(new Error(m.message)); else w.resolve(m);
+      if (m.type === "render-error") waiter.reject(new Error(m.message)); else waiter.resolve(m);
     };
+    // a crashed worker (e.g. out of memory) would leave every request waiting forever: fail them and start over
+    w.onerror = (ev) => {
+      ev.preventDefault();
+      w.terminate();
+      const waiters = [...this.waiting.values()];
+      this.waiting.clear();
+      this.opened.clear();
+      this.start();
+      for (const x of waiters) x.reject(new Error("The preview stopped unexpectedly."));
+    };
+    this.worker = w;
   }
 
-  open(key: string, bytes: ArrayBuffer, password?: string): Promise<{ pageCount: number }> {
-    return new Promise((resolve, reject) => {
-      this.waiting.set("open:" + key, { resolve, reject });
-      const copy = bytes.slice(0);
-      this.worker.postMessage({ type: "open", key, bytes: copy, password } satisfies ToRenderWorker, [copy]);
-    });
+  /** An ArrayBuffer is copied (the caller keeps it); a loader's fresh buffer is transferred. */
+  open(key: string, bytes: ArrayBuffer | (() => Promise<ArrayBuffer>), password?: string): Promise<{ pageCount: number }> {
+    const cached = this.opened.get(key);
+    if (cached && cached.password === password) return cached.result;
+    const entry: { password?: string; result: Promise<{ pageCount: number }> } = { password, result: null! };
+    this.opened.set(key, entry);
+    const result = (async () => {
+      const data = typeof bytes === "function" ? await bytes() : bytes;
+      // closed (or re-opened) while the bytes were being read: don't open a document nobody tracks
+      if (this.opened.get(key) !== entry) throw new Error("Document closed");
+      return new Promise<{ pageCount: number }>((resolve, reject) => {
+        this.waiting.set("open:" + key, { resolve, reject });
+        const copy = typeof bytes === "function" ? data : data.slice(0);
+        this.worker.postMessage({ type: "open", key, bytes: copy, password } satisfies ToRenderWorker, [copy]);
+      });
+    })();
+    entry.result = result;
+    result.catch(() => { if (this.opened.get(key) === entry) this.opened.delete(key); });
+    return result;
   }
 
   render(key: string, page: number, width: number): Promise<{ png: ArrayBuffer; width: number; height: number }> {
@@ -86,5 +122,13 @@ export class RenderClient {
     });
   }
 
-  close(key: string) { this.worker.postMessage({ type: "close", key } satisfies ToRenderWorker); }
+  close(key: string) {
+    this.opened.delete(key);
+    this.worker.postMessage({ type: "close", key } satisfies ToRenderWorker);
+  }
+
+  /** Free every open document except the given ones (keeps the worker's memory to one file). */
+  closeAllExcept(keep: string[]) {
+    for (const key of [...this.opened.keys()]) if (!keep.includes(key)) this.close(key);
+  }
 }

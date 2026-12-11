@@ -13,7 +13,16 @@ const theme = THEMES[0];
 let failed = 0;
 for (const f of fs.readdirSync(dir).filter((x) => x.toLowerCase().endsWith(".pdf")).sort()) {
   const input = new Uint8Array(fs.readFileSync(path.join(dir, f)));
-  const { bytes, report } = convertPdf(mupdf, input, { theme });
+  let bytes, report;
+  try {
+    ({ bytes, report } = convertPdf(mupdf, input, { theme }));
+  } catch (e) {
+    // password-protected files cannot be checked without their password: report and go on
+    if (e.code === "password-required") { console.log(`SKIP ${f.padEnd(14)} password-protected`); continue; }
+    failed++;
+    console.log(`FAIL ${f.padEnd(14)} ${e.code ?? "error"}: ${e.message}`);
+    continue;
+  }
   fs.writeFileSync(path.join(outDir, f.replace(/\.pdf$/i, "_dark.pdf")), bytes);
   const a = new mupdf.PDFDocument(input), b = new mupdf.PDFDocument(bytes);
   let text = 0, links = 0;

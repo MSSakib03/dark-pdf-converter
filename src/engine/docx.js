@@ -3,20 +3,25 @@
 //
 //   const { bytes, report } = convertDocx(mupdf, fflate, inputBytes, { theme });
 
-import { createMapper, hexToRgb, rgbToHex } from "./color.js";
+import { createMapper, hexToRgb, rgbToHex, contrast } from "./color.js";
 import { buildLut, classify, transform } from "./images.js";
 import { ConversionError } from "./pdf.js";
 
 const HIGHLIGHT = { yellow: "FFFF00", green: "00FF00", cyan: "00FFFF", magenta: "FF00FF", blue: "0000FF", red: "FF0000", darkBlue: "000080", darkCyan: "008080", darkGreen: "008000", darkMagenta: "800080", darkRed: "800000", darkYellow: "808000", darkGray: "808080", lightGray: "C0C0C0", black: "000000", white: "FFFFFF" };
+// CT_RPr is an ordered sequence: these are the elements that must come after <w:color> / <w:shd>.
+const AFTER_COLOR = /<w:(?:spacing|w|kern|position|sz|szCs|highlight|u|effect|bdr|shd|fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath)\b/;
+const AFTER_SHD = /<w:(?:fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath)\b/;
+const insertBefore = (props, after, el) => { const m = after.exec(props); return m ? props.slice(0, m.index) + el + props.slice(m.index) : props + el; };
 const PARTS = /^word\/(document|styles|stylesWithEffects|header\d*|footer\d*|footnotes|endnotes|numbering|comments|charts\/chart\d*)\.xml$/;
 
 /**
  * @param {any} mupdf
  * @param {any} fflate
  * @param {Uint8Array} input
- * @param {{ theme: {bg: string, text: string}, onProgress?: (p: {page: number, total: number, stage: string}) => void }} options
+ * @param {{ theme: {bg: string, text: string}, imageMode?: "smart"|"keep",
+ *           onProgress?: (p: {page: number, total: number, stage: string}) => void }} options
  */
-export function convertDocx(mupdf, fflate, input, { theme, onProgress = (_p) => {} }) {
+export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", onProgress = (_p) => {} }) {
   const t0 = Date.now();
   let files;
   try { files = fflate.unzipSync(input); } catch { throw new ConversionError("corrupt", "This file could not be opened as a DOCX document."); }
@@ -35,9 +40,36 @@ export function convertDocx(mupdf, fflate, input, { theme, onProgress = (_p) => 
     xml = xml.replace(/<w:color\s+w:val="([0-9A-Fa-f]{6}|auto)"/g, (_, v) => { stats.color++; return `<w:color w:val="${v === "auto" ? textHex : hex(mapper.mapText(hexToRgb("#" + v)))}"`; });
     xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
     xml = xml.replace(/(<w:(?:top|bottom|left|right|start|end|insideH|insideV|between|bar)\b[^>]*?\bw:color=")([0-9A-Fa-f]{6}|auto)"/g, (_, pre, v) => { stats.border++; return `${pre}${v === "auto" ? borderAuto : hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
-    xml = xml.replace(/<w:highlight\s+w:val="([a-zA-Z]+)"\s*\/>/g, (m, v) => { if (!HIGHLIGHT[v]) return m; stats.highlight++; return `<w:shd w:val="clear" w:color="auto" w:fill="${hex(mapper.mapPaint(hexToRgb("#" + HIGHLIGHT[v])))}"/>`; });
     xml = xml.replace(/(<a:srgbClr\s+val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.drawing++; return `${pre}${hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
-    return xml;
+    return xml.replace(/<w:rPr>([\s\S]*?)<\/w:rPr>/g, (m, inner) => {
+      // an <w:rPrChange> holds the previous formatting (tracked changes): only the part before it is current
+      const cut = inner.indexOf("<w:rPrChange");
+      const props = cut < 0 ? inner : inner.slice(0, cut);
+      const fixed = fixRunProps(props);
+      return fixed === props ? m : `<w:rPr>${fixed}${cut < 0 ? "" : inner.slice(cut)}</w:rPr>`;
+    });
+  }
+
+  /**
+   * Run properties (already recoloured): highlights become run shading (the fixed highlight palette has
+   * no dark variants), and text on a run fill gets a colour that stays readable on it.
+   */
+  function fixRunProps(props) {
+    const hl = /<w:highlight\s+w:val="([a-zA-Z]+)"\s*\/>/.exec(props);
+    if (hl && HIGHLIGHT[hl[1]] && !/<w:shd\b/.test(props)) {
+      stats.highlight++;
+      props = props.replace(hl[0], "");
+      props = insertBefore(props, AFTER_SHD, `<w:shd w:val="clear" w:color="auto" w:fill="${hex(mapper.mapPaint(hexToRgb("#" + HIGHLIGHT[hl[1]])))}"/>`);
+    }
+    const fill = /<w:shd\b[^>]*?\bw:fill="([0-9A-Fa-f]{6})"/.exec(props);
+    if (!fill) return props;
+    const back = hexToRgb("#" + fill[1]);
+    const col = /<w:color\s+w:val="([0-9A-Fa-f]{6})"[^>]*\/>/.exec(props);
+    const fg = hexToRgb("#" + (col ? col[1] : textHex));
+    if (contrast(fg, back) >= 4.5) return props;
+    // aim well above the 4.5:1 minimum: text on bright highlights should read like ordinary text
+    const el = `<w:color w:val="${hex(mapper.ensureContrast(fg, back, 7))}"/>`;
+    return col ? props.replace(col[0], el) : insertBefore(props, AFTER_COLOR, el);
   }
 
   onProgress({ page: 1, total: 2, stage: "Recolouring text and tables" });
@@ -62,19 +94,28 @@ export function convertDocx(mupdf, fflate, input, { theme, onProgress = (_p) => 
 
   onProgress({ page: 2, total: 2, stage: "Processing images" });
   for (const name of Object.keys(files)) {
-    if (!/^word\/media\/.+\.(png|jpe?g)$/i.test(name)) continue;
+    if (imageMode === "keep" || !/^word\/media\/.+\.(png|jpe?g)$/i.test(name)) continue;
+    let img = null, pix = null;
     try {
-      let pix = new mupdf.Image(files[name]).toPixmap();
-      if (pix.getNumberOfComponents() !== 3) pix = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true);
+      img = new mupdf.Image(files[name]);
+      pix = img.toPixmap();
+      if (pix.getColorSpace()?.getName?.() !== "DeviceRGB" || pix.getNumberOfComponents() - (pix.getAlpha() ? 1 : 0) !== 3) {
+        const rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true);
+        pix.destroy();
+        pix = rgb;
+      }
       const w = pix.getWidth(), h = pix.getHeight(), nc = pix.getStride() / w;
       const px = pix.getPixels();
       const { cls } = classify(px, w, h, nc);
       if (cls !== "photo") {
         transform(px, w, h, nc, cls, lut);
-        files[name] = (/png$/i.test(name) ? pix.asPNG() : pix.asJPEG(88)).slice();
+        // the file name (and its content type) stays the same, so keep the format
+        const out = /png$/i.test(name) ? pix.asPNG() : pix.asJPEG(88);
+        files[name] = out.slice();
         stats.images++;
       }
     } catch { /* unsupported image: keep as is */ }
+    finally { try { pix?.destroy(); } catch {} try { img?.destroy(); } catch {} }
   }
   const bytes = fflate.zipSync(files, { level: 6 });
   return { bytes, report: { ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings: [], stats } };

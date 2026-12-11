@@ -20,8 +20,11 @@ export function Compare({ before, after, ratio }: { before: string; after: strin
       <img src={before} alt="Original page" className="absolute inset-0 size-full" draggable={false} style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }} />
       <div className="absolute inset-y-0 w-0.5 bg-amber-300 shadow-[0_0_0_1px_rgba(0,0,0,.4)]" style={{ left: `${pos}%` }}>
         <button
-          aria-label="Before / after position" role="slider" aria-valuenow={Math.round(pos)} aria-valuemin={0} aria-valuemax={100}
-          onKeyDown={(e) => { if (e.key === "ArrowLeft") setPos((p) => Math.max(0, p - 5)); if (e.key === "ArrowRight") setPos((p) => Math.min(100, p + 5)); }}
+          aria-label="Before / after position" role="slider" aria-valuenow={Math.round(pos)} aria-valuetext={`${Math.round(pos)}% original`} aria-valuemin={0} aria-valuemax={100}
+          onKeyDown={(e) => {
+            const next = { ArrowLeft: pos - 5, ArrowDown: pos - 5, ArrowRight: pos + 5, ArrowUp: pos + 5, PageDown: pos - 25, PageUp: pos + 25, Home: 0, End: 100 }[e.key];
+            if (next !== undefined) { e.preventDefault(); setPos(Math.min(100, Math.max(0, next))); }
+          }}
           className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 size-9 rounded-full bg-amber-300 text-black grid place-items-center shadow-lg"
         >
           <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M9 6l-6 6 6 6M15 6l6 6-6 6" /></svg>

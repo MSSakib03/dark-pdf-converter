@@ -143,6 +143,44 @@ Known issues after round 2:
 - End-to-end test (`tools/e2e.mjs`, Chromium, desktop + iPhone 13 viewport): convert 3 files, preview,
   downloads, per-page Keep, offline reload + conversion — all passing, no page errors.
 
+## Stage 3 — Audit and fixes (2026-12-11)
+
+Full review of the engine, workers and UI. Fixed:
+
+- **Kept images vanished from the output.** Calling `PDFObject.resolve()` on a stream object (image,
+  form, shading, ICC profile) makes MuPDF.js 1.28.6 write it as a non-stream on save ("object is not a
+  stream"), so every image left unchanged ("Keep original", photos) disappeared. The engine no longer
+  calls `resolve()`: MuPDF resolves indirect references itself in `get()` / `is*()` / `forEach()`.
+- **Tokenizer:** endless loop on an unterminated `<<` dictionary; CR LF after `ID` shifted inline-image
+  data by one byte; `EI` directly after ASCII-hex / ASCII85 data (`...>EI`) swallowed the rest of the
+  stream; names with `#xx` escapes (`/Fm#201`) were not decoded, so their resources were never found.
+- **Rewriter:** crash on a shading whose `/Function` is an array of functions; crash on `Do` / patterns
+  when the page has no resources; an unmatched `Q` popped the page wrapper and turned later shapes black;
+  direct (non-indirect) shading patterns with the same name on different pages shared one cache entry
+  (wrong colours); Lab colours were read as RGB; missing operands no longer throw.
+- **Images:** an explicit stencil `/Mask` is kept when an image is replaced.
+- **DOCX:** the "Keep original" image setting was ignored; highlights became `<w:shd>` in the wrong
+  position of `<w:rPr>` (schema order, e.g. before `<w:u>`), and light text on a bright highlight was
+  unreadable (now >= 7:1); WASM pixmaps/images were not freed.
+- **Preview:** a password-protected file showed the previous file's page; old previews' documents were
+  never closed in the render worker (memory grew with every re-conversion); object URLs could be revoked
+  while still shown; errors stuck after page changes; a crashed render worker left the preview loading
+  forever; huge pages could create gigantic pixmaps (now capped at ~16 MP).
+- **UI/UX:** dropping a file outside the drop zone made the browser open it and leave the app; files
+  added during a conversion are converted in the same run, removed ones are skipped; a password-protected
+  PDF asks for the password as soon as it is selected, and Unlock converts it right away; cancelling a
+  re-conversion keeps the previous result; ZIP entries with the same name no longer overwrite each other;
+  removing the selected file selects the next one; on phones, choosing a file scrolls to the preview;
+  "1 page"; theme radios have their names as labels; slider supports Home/End/PageUp/PageDown;
+  ids no longer need `crypto.randomUUID()` (missing on plain-HTTP LAN origins); `<noscript>` message.
+- **Tools / deps:** `regress.mjs` skips password-protected files instead of crashing; `cli.mjs` has
+  `--keep-images`; fflate 0.8.2 -> 0.8.4 (GHSA-px8p-9vwx-vf98: endless loop on malformed ZIP64).
+
+Known, not fixed yet: uncoloured tiling patterns (PaintType 2) lose their colour; forms that rely on the
+caller's colour space; `/Separation /None` paints with the previous colour; pages set to Keep that share
+resources (images, forms) with converted pages also get the converted resources; the service worker
+cache keeps old hashed assets after updates.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page

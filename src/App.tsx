@@ -21,11 +21,25 @@ interface Job {
   pageModes?: Record<number, PageMode>; // 1-based page -> manual mode
 }
 
+let jobSeq = 0; // job ids (crypto.randomUUID() is missing on plain-HTTP origins, e.g. testing over a LAN)
 const REPO_URL = "https://github.com/MSSakib03/dark-pdf-converter";
 const MAX_BYTES = 300 * 1024 * 1024;
 const fmtSize = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
 const isDocx = (f: File) => /\.docx$/i.test(f.name);
 const outName = (f: File, kind: "pdf" | "docx") => f.name.replace(/\.(pdf|docx)$/i, "") + `-dark.${kind}`;
+const MIME = { pdf: "application/pdf", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" } as const;
+const PASSWORD_MESSAGE = "This PDF is password-protected. Enter the password to convert it.";
+const validThemeId = (id: string | null) => (id === "custom" || THEMES.some((t) => t.id === id) ? id! : DEFAULT_THEME_ID);
+/** A job needs (re)conversion when it was never converted, failed, or was converted with other settings. */
+const needsWork = (j: Job, key: string) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultThemeKey !== key);
+
+/** "a.pdf", "a.pdf" -> "a.pdf", "a (2).pdf": ZIP entries must have distinct names. */
+function uniqueName(name: string, used: Set<string>) {
+  let out = name;
+  for (let k = 2; used.has(out.toLowerCase()); k++) out = name.replace(/(\.[^.]+)?$/, ` (${k})$1`);
+  used.add(out.toLowerCase());
+  return out;
+}
 
 function download(data: ArrayBuffer | Uint8Array, name: string, type: string) {
   const url = URL.createObjectURL(new Blob([data as BlobPart], { type }));
@@ -36,7 +50,7 @@ function download(data: ArrayBuffer | Uint8Array, name: string, type: string) {
 
 export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [themeId, setThemeId] = useState<string>(() => { try { return localStorage.getItem("themeId") ?? DEFAULT_THEME_ID; } catch { return DEFAULT_THEME_ID; } });
+  const [themeId, setThemeId] = useState<string>(() => { try { return validThemeId(localStorage.getItem("themeId")); } catch { return DEFAULT_THEME_ID; } });
   const [custom, setCustom] = useState<ThemeColors>({ bg: "#1B1D22", text: "#E6E6E6" });
   const [imageMode, setImageMode] = useState<"smart" | "keep">("smart");
   const [selected, setSelected] = useState<string | null>(null);
@@ -46,6 +60,11 @@ export default function App() {
   const render = useRef<RenderClient | null>(null);
   if (!convert.current) convert.current = new ConvertClient();
   const cancelRequested = useRef(false);
+  const previewRef = useRef<HTMLElement>(null);
+  const running = useRef(false);
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
+  const [autoRun, setAutoRun] = useState<string | null>(null); // job to convert as soon as possible
 
   useEffect(() => { try { localStorage.setItem("themeId", themeId); } catch { /* storage unavailable */ } }, [themeId]);
 
@@ -56,7 +75,9 @@ export default function App() {
   }, [themeId, custom]);
   const themeKey = `${theme.bg}|${theme.text}|${imageMode}`;
   /** Settings fingerprint of a job: a finished job is outdated when this changes. */
-  const jobKey = (j: Job) => themeKey + "|" + JSON.stringify(j.pageModes ?? {});
+  const jobKey = (j: Job, tk = themeKey) => tk + "|" + JSON.stringify(j.pageModes ?? {});
+  const settings = useRef({ theme, imageMode, themeKey });
+  settings.current = { theme, imageMode, themeKey };
 
   const update = (id: string, patch: Partial<Job>) => setJobs((js) => js.map((j) => (j.id === id ? { ...j, ...patch } : j)));
 
@@ -66,7 +87,7 @@ export default function App() {
     for (const f of files) {
       if (!/\.(pdf|docx)$/i.test(f.name)) { rejected.push(`${f.name}: only PDF and DOCX files are supported.`); continue; }
       if (f.size > MAX_BYTES) { rejected.push(`${f.name}: larger than ${fmtSize(MAX_BYTES)}.`); continue; }
-      accepted.push({ id: crypto.randomUUID(), file: f, status: "queued" });
+      accepted.push({ id: `job-${++jobSeq}`, file: f, status: "queued" });
     }
     setNotice(rejected.length ? rejected.join(" ") : null);
     if (accepted.length) {
@@ -76,41 +97,78 @@ export default function App() {
     }
   }, []);
 
-  const runQueue = async () => {
+  // Files dropped anywhere on the page are added (instead of the browser opening them and leaving the app).
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+    const onOver = (e: DragEvent) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer!.dropEffect = "copy"; } };
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e) || e.defaultPrevented) return; // the drop zone handles its own drops
+      e.preventDefault();
+      addFiles([...e.dataTransfer!.files]);
+    };
+    window.addEventListener("dragover", onOver);
+    window.addEventListener("drop", onDrop);
+    return () => { window.removeEventListener("dragover", onOver); window.removeEventListener("drop", onDrop); };
+  }, [addFiles]);
+
+  /**
+   * Converts every job that needs it, one at a time. Settings are fixed when the run starts;
+   * files added (or unlocked) during the run are picked up, removed files are skipped.
+   */
+  const runQueue = async (only?: string) => {
+    if (running.current) return;
+    running.current = true;
     setBusy(true);
     cancelRequested.current = false;
-    // snapshot of jobs that need (re)conversion with the current settings
-    const todo = jobs.filter((j) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultThemeKey !== jobKey(j)));
-    for (const j of todo) {
-      if (cancelRequested.current) break;
-      update(j.id, { status: "converting", progress: { page: 0, total: 0, stage: "Loading" }, error: undefined });
-      try {
-        const bytes = await j.file.arrayBuffer();
-        const result = await convert.current.convert(j.id, j.file.name, bytes, theme, { imageMode, password: j.password, pageModes: j.pageModes }, (p) => update(j.id, { progress: p }));
-        update(j.id, { status: "done", result, resultThemeKey: jobKey(j), progress: undefined });
-      } catch (e) {
-        const err = e as Error & { code?: string };
-        if (err.code === "password-required" || err.code === "password-wrong") update(j.id, { status: "password", error: err.message, progress: undefined });
-        else if (err.code === "cancelled") update(j.id, { status: "queued", progress: undefined });
-        else update(j.id, { status: "error", error: err.message, progress: undefined });
+    const { theme: runTheme, imageMode: runImageMode, themeKey: runThemeKey } = settings.current;
+    const tried = new Set<string>();
+    try {
+      while (!cancelRequested.current) {
+        // a job is tried once per run and settings (a newly entered password counts as new settings)
+        const attempt = (x: Job) => `${x.id}|${jobKey(x, runThemeKey)}|${x.password ?? ""}`;
+        const j = jobsRef.current.find((x) => (!only || x.id === only) && needsWork(x, jobKey(x, runThemeKey)) && !tried.has(attempt(x)));
+        if (!j) break;
+        const key = jobKey(j, runThemeKey);
+        tried.add(attempt(j));
+        update(j.id, { status: "converting", progress: { page: 0, total: 0, stage: "Loading" }, error: undefined });
+        try {
+          const bytes = await j.file.arrayBuffer();
+          const result = await convert.current.convert(j.id, j.file.name, bytes, runTheme, { imageMode: runImageMode, password: j.password, pageModes: j.pageModes }, (p) => update(j.id, { progress: p }));
+          update(j.id, { status: "done", result, resultThemeKey: key, progress: undefined });
+        } catch (e) {
+          const err = e as Error & { code?: string };
+          if (err.code === "password-required" || err.code === "password-wrong") update(j.id, { status: "password", error: err.message, progress: undefined });
+          // a cancelled job goes back to its previous state (a converted file keeps its last result)
+          else if (err.code === "cancelled") update(j.id, { status: j.status === "done" ? "done" : "queued", progress: undefined });
+          else update(j.id, { status: "error", error: err.message || "Conversion failed.", progress: undefined });
+        }
       }
+    } finally {
+      running.current = false;
+      setBusy(false);
     }
-    setBusy(false);
   };
+
+  // after a password is entered, convert that file right away
+  useEffect(() => { if (autoRun && !busy) { setAutoRun(null); void runQueue(autoRun); } });
 
   const cancel = () => { cancelRequested.current = true; convert.current.cancel(); };
   const remove = (id: string) => {
-    setJobs((js) => js.filter((j) => j.id !== id));
-    setSelected((s) => (s === id ? null : s));
+    const i = jobs.findIndex((j) => j.id === id);
+    const rest = jobs.filter((j) => j.id !== id);
+    setJobs(rest);
+    // keep a file selected: the next one, else the previous one
+    setSelected((s) => (s === id ? (rest[Math.min(i, rest.length - 1)]?.id ?? null) : s));
   };
   const downloadAll = () => {
     const done = jobs.filter((j) => j.result);
     const files: Record<string, Uint8Array> = {};
-    for (const j of done) files[outName(j.file, j.result!.kind)] = new Uint8Array(j.result!.output);
+    const used = new Set<string>();
+    for (const j of done) files[uniqueName(outName(j.file, j.result!.kind), used)] = new Uint8Array(j.result!.output);
     download(zipSync(files, { level: 0 }), "dark-documents.zip", "application/zip");
   };
 
-  const pendingCount = jobs.filter((j) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultThemeKey !== jobKey(j))).length;
+  const pendingCount = jobs.filter((j) => needsWork(j, jobKey(j))).length;
   const doneCount = jobs.filter((j) => j.result).length;
   const selectedJob = jobs.find((j) => j.id === selected) ?? null;
   if (!render.current && typeof Worker !== "undefined") render.current = new RenderClient();
@@ -148,7 +206,7 @@ export default function App() {
             </div>
             <div className="grid grid-cols-4 sm:grid-cols-5 gap-2" role="radiogroup" aria-label="Dark theme">
               {THEMES.map((t) => (
-                <button key={t.id} role="radio" aria-checked={themeId === t.id} title={t.note ?? t.name} onClick={() => setThemeId(t.id)}
+                <button key={t.id} role="radio" aria-checked={themeId === t.id} aria-label={t.name} title={t.note ? `${t.name} — ${t.note}` : t.name} onClick={() => setThemeId(t.id)}
                   className={`swatch ${themeId === t.id ? "ring-2 ring-amber-300" : "ring-1 ring-white/10 hover:ring-white/30"}`} style={{ background: t.bg }}>
                   <span className="text-[13px] font-semibold" style={{ color: t.text }}>Aa</span>
                   <span className="absolute bottom-1 left-1.5 right-1.5 h-1 rounded-full" style={{ background: t.link }} />
@@ -191,15 +249,19 @@ export default function App() {
               <ul className="flex flex-col gap-2">
                 {jobs.map((j) => (
                   <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultThemeKey !== jobKey(j)}
-                    onSelect={() => setSelected(j.id)} onRemove={() => remove(j.id)}
-                    onPassword={(pw) => update(j.id, { password: pw, status: "queued", error: undefined })} />
+                    onSelect={() => {
+                      setSelected(j.id);
+                      // on narrow screens the preview sits below the file list: bring it into view
+                      if (!window.matchMedia("(min-width: 1024px)").matches) previewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }} onRemove={() => remove(j.id)}
+                    onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun(j.id); }} />
                 ))}
               </ul>
               <div className="mt-4 flex gap-2">
                 {busy ? (
                   <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
                 ) : (
-                  <button onClick={runQueue} disabled={pendingCount === 0} className="btn-primary flex-1">
+                  <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
                     <Icon name="moon" className="size-4" /> {pendingCount === 0 ? "All converted" : `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()}
                   </button>
                 )}
@@ -208,9 +270,10 @@ export default function App() {
           )}
         </section>
 
-        <section className="min-w-0 lg:sticky lg:top-[4.75rem] lg:self-start">
+        <section ref={previewRef} className="min-w-0 scroll-mt-16 lg:sticky lg:top-[4.75rem] lg:self-start">
           <Preview job={selectedJob} renderer={render.current}
-            onPageMode={(page, mode) => selectedJob && update(selectedJob.id, { pageModes: { ...(selectedJob.pageModes ?? {}), [page]: mode } })} />
+            onPageMode={(page, mode) => selectedJob && update(selectedJob.id, { pageModes: { ...(selectedJob.pageModes ?? {}), [page]: mode } })}
+            onLocked={(id) => setJobs((js) => js.map((j) => (j.id === id && j.status === "queued" && !j.password ? { ...j, status: "password", error: PASSWORD_MESSAGE } : j)))} />
         </section>
       </main>
 
@@ -241,17 +304,17 @@ function FileRow({ job, active, outdated, onSelect, onRemove, onPassword }: {
             <span className="block text-sm truncate">{job.file.name}</span>
             <span className="block text-xs text-zinc-500">
               {fmtSize(job.file.size)}
-              {job.status === "done" && job.result && <> · {job.result.report.pages ? `${job.result.report.pages} pages · ` : ""}{(job.result.report.ms / 1000).toFixed(1)}s{outdated ? " · settings changed" : ""}</>}
+              {job.status === "done" && job.result && <> · {job.result.report.pages ? `${job.result.report.pages} ${job.result.report.pages === 1 ? "page" : "pages"} · ` : ""}{(job.result.report.ms / 1000).toFixed(1)}s{outdated ? " · settings changed" : ""}</>}
               {job.status === "queued" && " · ready"}
               {job.status === "converting" && p && ` · ${p.stage}${p.total ? ` ${p.page}/${p.total}` : ""}`}
             </span>
           </span>
         </button>
         {job.status === "done" && job.result && (
-          <button onClick={() => download(job.result!.output, outName(job.file, job.result!.kind), job.result!.kind === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document")}
-            className="btn-icon text-amber-300" aria-label="Download"><Icon name="download" className="size-4.5" /></button>
+          <button onClick={() => download(job.result!.output, outName(job.file, job.result!.kind), MIME[job.result!.kind])}
+            className="btn-icon text-amber-300" aria-label={`Download ${outName(job.file, job.result.kind)}`} title="Download"><Icon name="download" className="size-4.5" /></button>
         )}
-        {job.status !== "converting" && <button onClick={onRemove} className="btn-icon text-zinc-500" aria-label="Remove"><Icon name="x" className="size-4" /></button>}
+        {job.status !== "converting" && <button onClick={onRemove} className="btn-icon text-zinc-500" aria-label={`Remove ${job.file.name}`} title="Remove"><Icon name="x" className="size-4" /></button>}
       </div>
       {job.status === "converting" && (
         <div className="mt-2 h-1.5 rounded-full bg-white/5 overflow-hidden" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
@@ -262,17 +325,18 @@ function FileRow({ job, active, outdated, onSelect, onRemove, onPassword }: {
       {job.result?.report.warnings?.map((w) => <p key={w} className="mt-2 text-xs text-amber-300">{w}</p>)}
       {job.status === "password" && (
         <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (pw) onPassword(pw); }}>
-          <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="PDF password" className="input flex-1" autoComplete="off" />
-          <button className="btn-secondary text-xs">Unlock</button>
-          <span className="sr-only">{job.error}</span>
+          <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="PDF password" aria-label={`Password for ${job.file.name}`} className="input flex-1 min-w-0" autoComplete="off" />
+          <button className="btn-secondary text-xs" disabled={!pw}>Unlock</button>
         </form>
       )}
-      {job.status === "password" && <p className="mt-1 text-xs text-amber-300">{job.error}</p>}
+      {job.status === "password" && <p className="mt-1 text-xs text-amber-300" role="status">{job.error}</p>}
     </li>
   );
 }
 
-function Preview({ job, renderer, onPageMode }: { job: Job | null; renderer: RenderClient | null; onPageMode: (page: number, mode: PageMode) => void }) {
+function Preview({ job, renderer, onPageMode, onLocked }: {
+  job: Job | null; renderer: RenderClient | null; onPageMode: (page: number, mode: PageMode) => void; onLocked: (id: string) => void;
+}) {
   const [page, setPage] = useState(0);
   const [count, setCount] = useState(0);
   const [openedKey, setOpenedKey] = useState(""); // set once the documents are open in the worker
@@ -280,45 +344,60 @@ function Preview({ job, renderer, onPageMode }: { job: Job | null; renderer: Ren
   const [err, setErr] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const keyA = job ? job.id + ":orig" : "";
-  const keyB = job?.result ? job.id + ":dark:" + job.resultThemeKey : "";
+  const keyB = job?.result?.kind === "pdf" ? job.id + ":dark:" + job.resultThemeKey : "";
+  const locked = job?.status === "password";
   const pageMode: PageMode = job?.pageModes?.[page + 1] ?? "auto";
   const pageType = job?.result?.report.pageReports?.find((r) => r.page === page + 1)?.type;
   const modesChanged = !!job?.result && !(job.resultThemeKey ?? "").endsWith("|" + JSON.stringify(job.pageModes ?? {}));
 
-  useEffect(() => { setPage(0); }, [job?.id]);
+  // a different file: forget the previous file's pages
+  useEffect(() => { setPage(0); setCount(0); setImgs({}); }, [job?.id]);
+  // object URLs are freed when they are replaced or the preview goes away
+  useEffect(() => () => { if (imgs.a) URL.revokeObjectURL(imgs.a); if (imgs.b) URL.revokeObjectURL(imgs.b); }, [imgs]);
 
-  // open documents in the preview worker
+  // open documents in the preview worker (only the shown file stays open there)
   useEffect(() => {
     let alive = true;
     setErr(null);
     setOpenedKey("");
-    if (!job || !renderer || isDocx(job.file) || job.status === "password") return;
+    if (!renderer) return;
+    if (!job || isDocx(job.file) || locked) { renderer.closeAllExcept([]); return; }
+    renderer.closeAllExcept(keyB ? [keyA, keyB] : [keyA]);
     (async () => {
       try {
-        const { pageCount } = await renderer.open(keyA, await job.file.arrayBuffer(), job.password);
-        if (job.result && job.result.kind === "pdf") await renderer.open(keyB, job.result.output);
+        const { pageCount } = await renderer.open(keyA, () => job.file.arrayBuffer(), job.password);
+        if (keyB && job.result) await renderer.open(keyB, job.result.output);
         if (alive) { setCount(pageCount); setOpenedKey(keyA + "|" + keyB); }
-      } catch { if (alive) setErr("This file cannot be previewed."); }
+      } catch (e) {
+        if (!alive) return;
+        if ((e as Error).message === "Password required" && !job.password) onLocked(job.id);
+        else setErr("This file cannot be previewed.");
+      }
     })();
     return () => { alive = false; };
-  }, [job?.id, keyB, job?.status, renderer]);
+  }, [keyA, keyB, job?.password, locked, renderer]);
 
   // render current page
   useEffect(() => {
     let alive = true;
-    const urls: string[] = [];
     if (!job || !renderer || isDocx(job.file) || !count || openedKey !== keyA + "|" + keyB) return;
+    setErr(null);
     const width = Math.min(1800, Math.round((box.current?.clientWidth ?? 800) * Math.min(2, window.devicePixelRatio || 1)));
     (async () => {
+      const urls: string[] = [];
+      const toUrl = (png: ArrayBuffer) => { const u = URL.createObjectURL(new Blob([png], { type: "image/png" })); urls.push(u); return u; };
       try {
         const a = await renderer.render(keyA, page, width);
-        const ua = URL.createObjectURL(new Blob([a.png], { type: "image/png" })); urls.push(ua);
-        let ub: string | undefined;
-        if (keyB) { const b = await renderer.render(keyB, page, width); ub = URL.createObjectURL(new Blob([b.png], { type: "image/png" })); urls.push(ub); }
+        const ua = toUrl(a.png);
+        const ub = keyB ? toUrl((await renderer.render(keyB, page, width)).png) : undefined;
         if (alive) setImgs({ a: ua, b: ub, ratio: a.height / a.width });
-      } catch { if (alive) setErr("This page could not be rendered."); }
+        else urls.forEach((u) => URL.revokeObjectURL(u));
+      } catch {
+        urls.forEach((u) => URL.revokeObjectURL(u));
+        if (alive) setErr("This page could not be rendered.");
+      }
     })();
-    return () => { alive = false; setTimeout(() => urls.forEach((u) => URL.revokeObjectURL(u)), 1000); };
+    return () => { alive = false; };
   }, [openedKey, page, count, renderer]);
 
   if (!job) {
@@ -342,6 +421,14 @@ function Preview({ job, renderer, onPageMode }: { job: Job | null; renderer: Ren
         <p>DOCX files are converted to a <b>dark DOCX</b>: colours change, the layout stays exactly as in Word. Open the result in Microsoft Word, LibreOffice or Google Docs.</p>
         <p className="mt-2 text-zinc-400">Want a dark PDF? In Word choose <i>File → Save as → PDF</i>, then add that PDF here.</p>
         {job.result && <p className="mt-3 text-emerald-300">Done — use the download button next to the file.</p>}
+      </div>
+    );
+  }
+  if (locked) {
+    return (
+      <div className="card text-sm text-zinc-300 leading-relaxed">
+        <h2 className="section-title mb-2 flex items-center gap-2"><Icon name="lock" className="size-4 text-amber-300" /> Password-protected PDF</h2>
+        <p>Enter the password next to the file to preview and convert it. The password is only used on this device.</p>
       </div>
     );
   }
