@@ -7,7 +7,8 @@ export function DropZone({ onFiles, compact }: { onFiles: (f: File[]) => void; c
   return (
     <div
       onDragOver={(e) => { e.preventDefault(); setOver(true); }}
-      onDragLeave={() => setOver(false)}
+      // leaving into a child element (icon, button) is not leaving the zone
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false); }}
       onDrop={(e) => { e.preventDefault(); setOver(false); onFiles([...e.dataTransfer.files]); }}
       className={`rounded-2xl border-2 border-dashed transition-colors ${over ? "border-amber-300 bg-amber-300/5" : "border-white/10 bg-white/[0.02]"} ${compact ? "p-4" : "p-8"}`}
     >

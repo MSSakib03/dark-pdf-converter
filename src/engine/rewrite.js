@@ -17,7 +17,27 @@ const mul = (a, b) => [
   a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5],
 ];
 const apply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
-const R = (o) => (o.isNull() ? o : o.resolve());
+// MuPDF resolves indirect references by itself in get()/is*()/as*()/forEach(). Calling resolve() on a
+// stream object (image, form, shading, ICC profile...) breaks it: after saving, the object is no longer
+// a stream (MuPDF.js 1.28.6), so images and forms vanish from the output. Never resolve explicitly.
+const R = (o) => o;
+/** Dictionary entry of a resources dictionary, or a null object when the dictionary or entry is missing. */
+const resGet = (resources, kind, name) => {
+  const d = resources && !resources.isNull() ? R(resources.get(kind)) : null;
+  return d && d.isDictionary() ? d.get(name) : null;
+};
+/** Name -> PDF name token, escaping bytes that are not allowed in a name as #xx. */
+const nameToken = (s) => "/" + s.replace(/[^\x21-\x7e]|[#()<>[\]{}/%]/g, (c) => "#" + c.charCodeAt(0).toString(16).padStart(2, "0"));
+
+/** CIE L*a*b* (D50 white point, as PDF Lab spaces usually are) -> sRGB in 0..1. */
+function labToRgb(L, a, b) {
+  const fy = (L + 16) / 116, fx = fy + a / 500, fz = fy - b / 200;
+  const f = (t) => (t > 6 / 29 ? t * t * t : 3 * (6 / 29) ** 2 * (t - 4 / 29));
+  const X = 0.9642 * f(fx), Y = f(fy), Z = 0.8249 * f(fz);
+  // Bradford-adapted D50 XYZ -> linear sRGB
+  const lin = [3.1339 * X - 1.6169 * Y - 0.4906 * Z, -0.9788 * X + 1.9161 * Y + 0.0335 * Z, 0.0719 * X - 0.2290 * Y + 1.4052 * Z];
+  return lin.map((v) => { v = Math.min(1, Math.max(0, v)); return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055; });
+}
 const rgbL = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 const cmykToRgb = (c, m, y, k) => [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
 
@@ -41,7 +61,8 @@ function colorSpaceFromObject(obj, resources) {
     const N = R(obj.get(1)).get("N").asNumber();
     return colorSpaceInfo(N === 1 ? "DeviceGray" : N === 4 ? "DeviceCMYK" : "DeviceRGB");
   }
-  if (family === "CalRGB" || family === "Lab") return colorSpaceInfo("DeviceRGB");
+  if (family === "CalRGB") return colorSpaceInfo("DeviceRGB");
+  if (family === "Lab") return { n: 3, conv: (c) => labToRgb(c[0], c[1], c[2]) };
   if (family === "CalGray") return colorSpaceInfo("DeviceGray");
   if (family === "Pattern") return { n: 0, pattern: true };
   if (family === "Indexed") {
@@ -66,6 +87,8 @@ function colorSpaceFromObject(obj, resources) {
 /** Map a sampled/exponential/stitching function's colour stops. Returns new direct dict or null. */
 function mapFunction(doc, fobj, n, fn) {
   const f = R(fobj);
+  // an array of 1-output functions (one per colour component) is valid too: kept as-is
+  if (!f.isDictionary()) return null;
   const type = f.get("FunctionType").asNumber();
   const d = doc.newDictionary();
   f.forEach((v, k) => d.put(k, v));
@@ -97,13 +120,15 @@ function mapFunction(doc, fobj, n, fn) {
 
 /** Create (cached) a colour-remapped copy of a shading pattern. Returns new resource name or null. */
 function remapPattern(ctx, resources, name, mode, fn) {
-  const pdict = resources.get("Pattern");
-  if (!pdict.isDictionary()) return null;
+  const pdict = resources && !resources.isNull() ? R(resources.get("Pattern")) : null;
+  if (!pdict || !pdict.isDictionary()) return null;
   const ref = pdict.get(name);
   if (ref.isNull()) return null;
-  const key = (ref.isIndirect() ? ref.asIndirect() : name) + "|" + mode;
+  // only indirect patterns can be shared between resource dictionaries: a direct one is
+  // identified by its name, which may mean a different pattern on another page
+  const key = ref.isIndirect() ? ref.asIndirect() + "|" + mode : null;
   const newName = name + "_dk" + mode;
-  if (ctx.patternCache.has(key)) {
+  if (key !== null && ctx.patternCache.has(key)) {
     const r = ctx.patternCache.get(key);
     if (r) pdict.put(newName, r);
     return r ? newName : null;
@@ -126,7 +151,7 @@ function remapPattern(ctx, resources, name, mode, fn) {
       }
     }
   }
-  ctx.patternCache.set(key, result);
+  if (key !== null) ctx.patternCache.set(key, result);
   if (!result) { ctx.stats.patternsKept++; return null; }
   pdict.put(newName, result);
   return newName;
@@ -172,7 +197,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
   };
   const emitPattern = (which, pname) => {
     const key = "pattern:" + pname;
-    const nm = { type: "name", raw: "/" + pname, value: pname };
+    const nm = { type: "name", raw: nameToken(pname), value: pname };
     const pat = { type: "name", raw: "/Pattern", value: "Pattern" };
     if (which === "fill") { if (gs.eFill === key) return; gs.eFill = key; out.push({ op: "cs", operands: [pat] }, { op: "scn", operands: [nm] }); }
     else { if (gs.eStroke === key) return; gs.eStroke = key; out.push({ op: "CS", operands: [pat] }, { op: "SCN", operands: [nm] }); }
@@ -289,18 +314,19 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
 
     switch (op) {
       case "q": stack.push({ ...gs }); out.push(ins); break;
-      case "Q": if (stack.length) gs = stack.pop(); out.push(ins); break;
+      // an unmatched Q would pop the page wrapper's q and reset colours behind our back: drop it
+      case "Q": if (stack.length) { gs = stack.pop(); out.push(ins); } break;
       case "cm": gs.ctm = mul(nums(operands), gs.ctm); out.push(ins); break;
 
       // ---- colour setting: record original, drop instruction ----
-      case "g": gs.fill = [operands[0].value, operands[0].value, operands[0].value]; gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceGray"); break;
-      case "G": gs.stroke = [operands[0].value, operands[0].value, operands[0].value]; gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceGray"); break;
+      case "g": { const v = nums(operands)[0] ?? 0; gs.fill = [v, v, v]; } gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceGray"); break;
+      case "G": { const v = nums(operands)[0] ?? 0; gs.stroke = [v, v, v]; } gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceGray"); break;
       case "rg": gs.fill = nums(operands); gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceRGB"); break;
       case "RG": gs.stroke = nums(operands); gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceRGB"); break;
       case "k": gs.fill = cmykToRgb(...nums(operands)); gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceCMYK"); break;
       case "K": gs.stroke = cmykToRgb(...nums(operands)); gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceCMYK"); break;
       case "cs": case "CS": {
-        const info = colorSpaceInfo(operands[0].value, resources);
+        const info = colorSpaceInfo(operands[0]?.value, resources);
         const fill = op === "cs";
         if (fill) { gs.fillCS = info; if (!info.pattern) { gs.fillPattern = null; gs.fill = [0, 0, 0]; } }
         else { gs.strokeCS = info; if (!info.pattern) { gs.strokePattern = null; gs.stroke = [0, 0, 0]; } }
@@ -326,9 +352,9 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       case "Td": { const [tx, ty] = nums(operands); tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; out.push(ins); break; }
       case "TD": { const [tx, ty] = nums(operands); gs.leading = -ty; tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; out.push(ins); break; }
       case "T*": tlm = mul([1, 0, 0, 1, 0, -gs.leading], tlm); tm = tlm; out.push(ins); break;
-      case "TL": gs.leading = operands[0].value; out.push(ins); break;
+      case "TL": gs.leading = nums(operands)[0] ?? 0; out.push(ins); break;
       case "Tf": gs.fontSize = operands[1]?.value ?? 1; out.push(ins); break;
-      case "Tr": gs.tr = operands[0].value; out.push(ins); break;
+      case "Tr": gs.tr = nums(operands)[0] ?? 0; out.push(ins); break;
       case "Tj": case "TJ": case "'": case '"': {
         if (op === "'" || op === '"') { tlm = mul([1, 0, 0, 1, 0, -gs.leading], tlm); tm = tlm; }
         const mode = gs.tr % 4;
@@ -340,9 +366,9 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
 
       // ---- XObjects ----
       case "Do": {
-        const name = operands[0].value;
-        const xo = resources.get("XObject").get(name);
-        if (xo.isNull()) { out.push(ins); break; }
+        const name = operands[0]?.value;
+        const xo = name === undefined ? null : resGet(resources, "XObject", name);
+        if (!xo || xo.isNull()) { out.push(ins); break; }
         const obj = R(xo);
         const sub = obj.get("Subtype").asName();
         if (sub === "Image") {

@@ -74,7 +74,7 @@ export function convertPdf(mupdf, input, options) {
     xo.forEach((ref, key) => {
       if (!ref.isIndirect()) return;
       const num = ref.asIndirect();
-      const obj = ref.resolve();
+      const obj = ref; // never resolve(): it breaks stream objects on save (see rewrite.js)
       const sub = obj.get("Subtype").asName();
       if (sub === "Form") { if (!seen.has(num)) { seen.add(num); processImages(obj.get("Resources"), seen); } return; }
       if (sub !== "Image" || obj.get("ImageMask").toString() === "true") return;
@@ -108,6 +108,9 @@ export function convertPdf(mupdf, input, options) {
           newRef = doc.addImage(ni);
           free(ni);
           const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
+          // an explicit stencil mask (a stream) still fits the new image; a colour-key mask (an array of
+          // sample ranges) does not, because the colours have changed
+          const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
         } else {
           sampler = transform(px, w, h, nc, "keep", lut);
         }

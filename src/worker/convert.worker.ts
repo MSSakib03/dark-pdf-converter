@@ -21,7 +21,7 @@ self.onmessage = (ev: MessageEvent<ToConvertWorker>) => {
     let result: { bytes: Uint8Array; report: ConversionReport };
     let kind: "pdf" | "docx";
     if (isZip) {
-      result = convertDocx(mupdf, fflate, input, { theme, onProgress }) as typeof result;
+      result = convertDocx(mupdf, fflate, input, { theme, imageMode: options.imageMode, onProgress }) as typeof result;
       kind = "docx";
     } else if (isPdf) {
       result = convertPdf(mupdf, input, { theme, password: options.password, imageMode: options.imageMode, pageModes: options.pageModes, onProgress }) as typeof result;
