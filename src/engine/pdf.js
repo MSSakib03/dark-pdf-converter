@@ -24,7 +24,7 @@ export class ConversionError extends Error {
  * @param {typeof import("mupdf")} mupdf
  * @param {Uint8Array} input
  * @param {{ theme: {bg: string, text: string}, password?: string, imageMode?: "smart"|"keep",
- *           pageModes?: Record<number, "auto"|"keep"|"invert">,
+ *           pageModes?: Record<number, "auto"|"keep"|"invert">, cover?: "convert"|"keep-front"|"keep-both",
  *           onProgress?: (p: {page: number, total: number, stage: string}) => void,
  *           shouldCancel?: () => boolean }} options
  */
@@ -32,7 +32,7 @@ export function convertPdf(mupdf, input, options) {
   const t0 = Date.now();
   const { theme, password, onProgress = () => {}, shouldCancel = () => false } = options;
   const imageMode = options.imageMode ?? "smart";
-  const pageModes = options.pageModes ?? {};
+  const pageModes = { ...(options.pageModes ?? {}) };
 
   let doc, origDoc, srcBuf;
   try {
@@ -138,6 +138,10 @@ export function convertPdf(mupdf, input, options) {
   }
 
   const n = doc.countPages();
+  // covers are left unchanged on request; a mode chosen for that page itself still wins
+  const coverPages = new Set();
+  if ((options.cover === "keep-front" || options.cover === "keep-both") && pageModes[1] === undefined) { pageModes[1] = "keep"; coverPages.add(1); }
+  if (options.cover === "keep-both" && n > 1 && pageModes[n] === undefined) { pageModes[n] = "keep"; coverPages.add(n); }
   for (let i = 0; i < n; i++) {
     if (shouldCancel()) throw new ConversionError("cancelled", "Conversion cancelled.");
     onProgress({ page: i + 1, total: n, stage: "Analysing page" });
@@ -145,7 +149,7 @@ export function convertPdf(mupdf, input, options) {
     const pobj = page.getObject();
     const res = pobj.getInheritable("Resources");
     const mode = pageModes[i + 1] ?? "auto";
-    if (mode === "keep") { free(page); pageReports.push({ page: i + 1, type: "kept (manual)" }); continue; }
+    if (mode === "keep") { free(page); pageReports.push({ page: i + 1, type: coverPages.has(i + 1) ? "kept (cover)" : "kept (manual)" }); continue; }
 
     const opage = origDoc.loadPage(i);
     const { darkFraction, p90 } = pageLuma(i);

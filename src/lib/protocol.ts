@@ -2,7 +2,15 @@
 
 export interface ThemeColors { bg: string; text: string }
 export type PageMode = "auto" | "keep" | "invert";
-export interface ConvertOptions { password?: string; imageMode: "smart" | "keep"; pageModes?: Record<number, PageMode> }
+export type CoverMode = "convert" | "keep-front" | "keep-both";
+export interface ConvertOptions { password?: string; imageMode: "smart" | "keep"; pageModes?: Record<number, PageMode>; cover?: CoverMode }
+
+/** Mode a page gets when none was chosen for it: covers may be kept. */
+export function defaultPageMode(page: number, pageCount: number, cover: CoverMode | undefined): PageMode {
+  if ((cover === "keep-front" || cover === "keep-both") && page === 1) return "keep";
+  if (cover === "keep-both" && page === pageCount && pageCount > 1) return "keep";
+  return "auto";
+}
 
 export type ToConvertWorker = { type: "convert"; jobId: string; name: string; bytes: ArrayBuffer; theme: ThemeColors; options: ConvertOptions };
 

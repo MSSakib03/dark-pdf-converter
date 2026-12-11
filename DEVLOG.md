@@ -181,6 +181,27 @@ caller's colour space; `/Separation /None` paints with the previous colour; page
 resources (images, forms) with converted pages also get the converted resources; the service worker
 cache keeps old hashed assets after updates.
 
+### Stage 3b — Scanned books on tinted/grey paper, cover option, responsive UI (2026-12-11)
+
+- **Scanned text pages were left unconverted** on a 132-page Bangla book (light grey-blue paper,
+  thick slightly blurred type, many stamps): photo detection flagged text blocks (thick type has many
+  mid-tone edge pixels), closing merged them into large "photo" regions, and 20-50 % "photo" made every
+  page a picture page that is only dimmed. A photo block now also needs almost no paper (<= 15 % of its
+  pixels near the local paper level); text blocks always show 20-45 % paper. Smooth continuous-tone areas
+  without paper (which the contrast test missed) count as photo blocks. Result on the book: 0 % photo on
+  text pages (was 19-50 %), all 132 pages dark; synthetic photos (smooth mid/dark/light, halftone) pasted
+  into a page are still detected (~21 % = their real area). 132 pages in 151 s (Node).
+- **Coloured ink** (red/purple stamps, red pen) faded into the dark paper because only darkness counted as
+  ink: saturation now counts too (`inkness = max(darkness, 2.4 x saturation)`).
+- **Cover option** (PDF): Convert / Keep front / Keep both (first and last page). A mode chosen for the
+  page in the preview still wins; the report says "kept (cover)". CLI: `--keep-cover`, `--keep-covers`.
+  Image and cover settings are remembered (localStorage); changing the cover setting does not mark DOCX
+  results as outdated.
+- **UI:** the empty state is centred in the visible height beside the settings; tablets (>= 768 px) get the
+  two-column layout with a sticky preview; theme swatches use 6/8/5/6 columns (phone/small tablet/tablet/
+  desktop) so they never get oversized; safe-area padding for notched phones; on phones choosing a file
+  scrolls to the preview.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page
