@@ -12,7 +12,7 @@ const HIGHLIGHT = { yellow: "FFFF00", green: "00FF00", cyan: "00FFFF", magenta: 
 const AFTER_COLOR = /<w:(?:spacing|w|kern|position|sz|szCs|highlight|u|effect|bdr|shd|fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath)\b/;
 const AFTER_SHD = /<w:(?:fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath)\b/;
 const insertBefore = (props, after, el) => { const m = after.exec(props); return m ? props.slice(0, m.index) + el + props.slice(m.index) : props + el; };
-const PARTS = /^word\/(document|styles|stylesWithEffects|header\d*|footer\d*|footnotes|endnotes|numbering|comments|charts\/chart\d*)\.xml$/;
+const PARTS = /^word\/(document|styles|stylesWithEffects|header\d*|footer\d*|footnotes|endnotes|numbering|comments|charts\/chart\d*|diagrams\/(?:data|drawing|colors)\d*)\.xml$/;
 
 /**
  * @param {any} mupdf
@@ -40,7 +40,16 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     xml = xml.replace(/<w:color\s+w:val="([0-9A-Fa-f]{6}|auto)"/g, (_, v) => { stats.color++; return `<w:color w:val="${v === "auto" ? textHex : hex(mapper.mapText(hexToRgb("#" + v)))}"`; });
     xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
     xml = xml.replace(/(<w:(?:top|bottom|left|right|start|end|insideH|insideV|between|bar)\b[^>]*?\bw:color=")([0-9A-Fa-f]{6}|auto)"/g, (_, pre, v) => { stats.border++; return `${pre}${v === "auto" ? borderAuto : hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
+    // Word 2010+ text effects (w14:textFill / textOutline) override w:color: they are text colours
+    xml = xml.replace(/<w14:text(Fill|Outline)\b[\s\S]*?<\/w14:text\1>/g, (block) =>
+      block.replace(/(<w14:srgbClr\s+w14:val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.color++; return `${pre}${hex(mapper.mapText(hexToRgb("#" + v)))}"`; }));
     xml = xml.replace(/(<a:srgbClr\s+val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.drawing++; return `${pre}${hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
+    // legacy VML shapes and text boxes
+    xml = xml.replace(/\b(fillcolor|strokecolor)="#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})\b([^"]*)"/g, (_, attr, v, rest) => {
+      const full = v.length === 3 ? v.replace(/./g, "$&$&") : v;
+      stats.drawing++;
+      return `${attr}="#${hex(mapper.mapPaint(hexToRgb("#" + full)))}${rest}"`;
+    });
     return xml.replace(/<w:rPr>([\s\S]*?)<\/w:rPr>/g, (m, inner) => {
       // an <w:rPrChange> holds the previous formatting (tracked changes): only the part before it is current
       const cut = inner.indexOf("<w:rPrChange");
@@ -72,12 +81,34 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     return col ? props.replace(col[0], el) : insertBefore(props, AFTER_COLOR, el);
   }
 
+  /** Default run colour in styles.xml, in schema order, creating docDefaults/rPrDefault/rPr if needed. */
+  function setDefaultTextColor(xml) {
+    const col = `<w:color w:val="${textHex}"/>`;
+    const def = /<w:rPrDefault>([\s\S]*?)<\/w:rPrDefault>|<w:rPrDefault\s*\/>/.exec(xml);
+    if (def) {
+      const inner = def[1] ?? "";
+      const rpr = /<w:rPr>([\s\S]*?)<\/w:rPr>|<w:rPr\s*\/>/.exec(inner);
+      let newInner;
+      if (!rpr) newInner = `<w:rPr>${col}</w:rPr>` + inner;
+      else if (/<w:color\b/.test(rpr[1] ?? "")) return xml; // already recoloured above
+      else newInner = inner.replace(rpr[0], `<w:rPr>${insertBefore(rpr[1] ?? "", AFTER_COLOR, col)}</w:rPr>`);
+      return xml.replace(def[0], `<w:rPrDefault>${newInner}</w:rPrDefault>`);
+    }
+    if (/<w:docDefaults>/.test(xml)) return xml.replace(/<w:docDefaults>/, `<w:docDefaults><w:rPrDefault><w:rPr>${col}</w:rPr></w:rPrDefault>`);
+    if (/<w:docDefaults\s*\/>/.test(xml)) return xml.replace(/<w:docDefaults\s*\/>/, `<w:docDefaults><w:rPrDefault><w:rPr>${col}</w:rPr></w:rPrDefault></w:docDefaults>`);
+    return xml.replace(/(<w:styles\b[^>]*>)/, `$1<w:docDefaults><w:rPrDefault><w:rPr>${col}</w:rPr></w:rPrDefault></w:docDefaults>`);
+  }
+
   onProgress({ page: 1, total: 2, stage: "Recolouring text and tables" });
   for (const name of Object.keys(files)) {
     if (!PARTS.test(name)) continue;
     let xml = recolor(dec.decode(files[name]));
-    if (name === "word/document.xml" && !/<w:background\b/.test(xml)) xml = xml.replace(/(<w:document\b[^>]*>)/, `$1<w:background w:color="${hex(mapper.bg)}"/>`);
-    if (name === "word/styles.xml") xml = xml.replace(/<w:rPrDefault>\s*<w:rPr>/, (m) => m + `<w:color w:val="${textHex}"/>`);
+    if (name === "word/document.xml") {
+      // the page colour: set it, or replace an existing one (usually white)
+      if (/<w:background\b/.test(xml)) xml = xml.replace(/(<w:background\b[^>]*?\bw:color=")[^"]*"/, `$1${hex(mapper.bg)}"`);
+      else xml = xml.replace(/(<w:document\b[^>]*>)/, `$1<w:background w:color="${hex(mapper.bg)}"/>`);
+    }
+    if (name === "word/styles.xml") xml = setDefaultTextColor(xml);
     files[name] = enc.encode(xml);
   }
   if (files["word/settings.xml"]) {
@@ -87,7 +118,9 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   }
   for (const name of Object.keys(files)) {
     if (!/^word\/theme\/theme\d*\.xml$/.test(name)) continue;
-    const t = dec.decode(files[name]).replace(/(<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)=")([0-9A-Fa-f]{6})"/g,
+    // a system colour (windowText / window) is resolved by Office from the system, not from lastClr:
+    // turn it into an explicit colour so the mapped value is used
+    const t = dec.decode(files[name]).replace(/<a:sysClr\s+val="[^"]*"\s+lastClr="([0-9A-Fa-f]{6})"\s*\/>/g, '<a:srgbClr val="$1"/>').replace(/(<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)=")([0-9A-Fa-f]{6})"/g,
       (_, pre, slot, v) => `${pre}${hex(slot.startsWith("dk") || slot.includes("lnk") ? mapper.mapText(hexToRgb("#" + v)) : mapper.mapPaint(hexToRgb("#" + v)))}"`);
     files[name] = enc.encode(t);
   }
