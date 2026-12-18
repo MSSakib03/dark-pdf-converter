@@ -1,0 +1,104 @@
+// Engine smoke test that needs no private sample files (run in CI on every pull request):
+// builds small PDFs and a DOCX in memory, converts them and checks the result by rendering.
+//   node tools/smoke.mjs
+import * as mupdf from "mupdf";
+import * as fflate from "fflate";
+import { convertPdf } from "../src/engine/pdf.js";
+import { convertDocx } from "../src/engine/docx.js";
+import { THEMES } from "../src/engine/themes.js";
+
+const theme = THEMES.find((t) => t.id === "word");
+let failed = 0;
+const check = (name, ok, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? "  " + detail : ""}`); if (!ok) failed++; };
+const luma = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+/** A PDF with one page per content stream (pages 300 x 300 pt). */
+function makePdf(pages) {
+  const doc = new mupdf.PDFDocument();
+  for (const { content, resources } of pages) {
+    const res = resources ? resources(doc) : doc.newDictionary();
+    if (!res.get("Font").isDictionary()) {
+      const font = doc.addSimpleFont(new mupdf.Font("Helvetica"));
+      const fonts = doc.newDictionary(); fonts.put("F1", font); res.put("Font", fonts);
+    }
+    doc.insertPage(-1, doc.addPage([0, 0, 300, 300], 0, res, content));
+  }
+  return doc.saveToBuffer("compress=yes").asUint8Array().slice();
+}
+function pixel(bytes, page, x, y) {
+  const d = mupdf.Document.openDocument(bytes, "application/pdf");
+  const pix = d.loadPage(page).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false);
+  const p = pix.getPixels(), i = (Math.round(300 - y) * pix.getWidth() + Math.round(x)) * 3; // PDF y is bottom-up
+  return [p[i], p[i + 1], p[i + 2]];
+}
+const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
+
+// 1. digital page: black text, a light-grey box, and a near-white gradient over the whole page drawn
+//    with sh (unconverted, it would leave the page light)
+{
+  const input = makePdf([{
+    content: "0.9 g 20 200 260 60 re f BT /F1 40 Tf 0 g 30 120 Td (Hello) Tj ET /Sh1 sh",
+    resources: (doc) => {
+      const fn = doc.newDictionary(); fn.put("FunctionType", 2); fn.put("N", 1);
+      const c0 = doc.newArray(); [1, 1, 1].forEach((v) => c0.push(v)); fn.put("C0", c0);
+      const c1 = doc.newArray(); [0.95, 0.95, 0.95].forEach((v) => c1.push(v)); fn.put("C1", c1);
+      const dom = doc.newArray(); [0, 1].forEach((v) => dom.push(v)); fn.put("Domain", dom);
+      const sh = doc.newDictionary(); sh.put("ShadingType", 2); sh.put("ColorSpace", doc.newName("DeviceRGB"));
+      const co = doc.newArray(); [0, 0, 300, 0].forEach((v) => co.push(v)); sh.put("Coords", co); sh.put("Function", fn);
+      const r = doc.newDictionary(); const shd = doc.newDictionary(); shd.put("Sh1", doc.addObject(sh)); r.put("Shading", shd);
+      return r;
+    },
+  }]);
+  const out = run(input);
+  check("digital page is dark", luma(pixel(out.bytes, 0, 10, 290)) < 60, JSON.stringify(pixel(out.bytes, 0, 10, 290)));
+  check("grey box stays darker than text", luma(pixel(out.bytes, 0, 25, 205)) < 120);
+  check("report: digital", out.report.pageReports[0].type === "digital");
+  check("text is still text", mupdf.Document.openDocument(out.bytes, "application/pdf").loadPage(0).toStructuredText().asText().includes("Hello"));
+  check("sh gradient remapped", (out.report.stats.shadingsRemapped ?? 0) === 1);
+}
+
+// 2. scanned page: a full-page greyish image with dark marks, and an invisible OCR text layer
+{
+  const w = 300, h = 300, px = new Uint8Array(w * h * 3);
+  for (let i = 0; i < w * h; i++) { const x = i % w, y = (i / w) | 0; const ink = y > 140 && y < 160 && x > 40 && x < 260; px.set(ink ? [30, 30, 30] : [228, 226, 215], i * 3); }
+  const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], false);
+  pix.getPixels().set(px);
+  const input = makePdf([{
+    content: "q 300 0 0 300 0 0 cm /Im1 Do Q BT 3 Tr /F1 12 Tf 40 150 Td (ocr text) Tj ET",
+    resources: (doc) => { const r = doc.newDictionary(); const xo = doc.newDictionary(); xo.put("Im1", doc.addImage(new mupdf.Image(pix))); r.put("XObject", xo); return r; },
+  }]);
+  const out = run(input);
+  check("searchable scan detected as scanned", out.report.pageReports[0].type === "scanned", out.report.pageReports[0].type);
+  check("scanned paper is dark", luma(pixel(out.bytes, 0, 10, 10)) < 60, JSON.stringify(pixel(out.bytes, 0, 10, 10)));
+}
+
+// 3. page modes, cover option, cancellation
+{
+  const page = { content: "BT /F1 20 Tf 0 g 30 150 Td (Page) Tj ET" };
+  const input = makePdf([page, page, page]);
+  const out = run(input, { cover: "keep-both", pageModes: { 2: "invert" } });
+  check("cover option", out.report.pageReports.map((p) => p.type).join() === "kept (cover),inverted (manual),kept (cover)", out.report.pageReports.map((p) => p.type).join());
+  let threw = null;
+  try { run(input, { shouldCancel: () => true }); } catch (e) { threw = e.code; }
+  check("cancel", threw === "cancelled");
+}
+
+// 4. DOCX: page colour, default text colour in schema order, w14 text fill
+{
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"';
+  const files = {
+    "[Content_Types].xml": enc.encode('<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'),
+    "word/document.xml": enc.encode(`<w:document ${W}><w:background w:color="FFFFFF"/><w:body><w:p><w:r><w:rPr><w14:textFill><w14:solidFill><w14:srgbClr w14:val="000000"/></w14:solidFill></w14:textFill></w:rPr><w:t>x</w:t></w:r></w:p></w:body></w:document>`),
+    "word/styles.xml": enc.encode(`<w:styles ${W}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>`),
+  };
+  const out = convertDocx(mupdf, fflate, fflate.zipSync(files), { theme });
+  const got = fflate.unzipSync(out.bytes);
+  const doc = dec.decode(got["word/document.xml"]), styles = dec.decode(got["word/styles.xml"]);
+  check("docx page colour replaced", !doc.includes('<w:background w:color="FFFFFF"'), doc.match(/<w:background[^>]*>/)?.[0]);
+  check("docx default colour after rFonts", /<w:rFonts[^>]*\/><w:color /.test(styles), styles.match(/<w:rPr>.*<\/w:rPr>/)?.[0]);
+  check("docx w14 text fill mapped", !doc.includes('w14:val="000000"'));
+}
+
+console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
+process.exit(failed ? 1 : 0);

@@ -1,7 +1,9 @@
 // Debug helper: dump paper / opened / solid masks of one image XObject as PNG.
 import * as mupdf from "mupdf"; import fs from "node:fs";
 import { _internal as I } from "../src/engine/images.js";
+// Usage: node tools/debug_mask.mjs file.pdf imageObjectNumber outPrefix
 const [, , file, objNum, outPrefix] = process.argv;
+if (!file || !objNum || !outPrefix) { console.error("Usage: node tools/debug_mask.mjs file.pdf imageObjectNumber outPrefix"); process.exit(2); }
 const doc = new mupdf.PDFDocument(fs.readFileSync(file));
 const img = doc.loadImage(doc.newIndirect(+objNum));
 let pix = img.toPixmap(); if (pix.getNumberOfComponents() !== 3) pix = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false);

@@ -14,7 +14,7 @@
 | **What** | A free, privacy-first web app that converts PDF, scanned PDF and DOCX documents to **Dark Mode**. Not a colour inverter: every element is recoloured by its role. |
 | **Live site** | https://mssakib03.github.io/dark-pdf-converter/ |
 | **Repository** | https://github.com/MSSakib03/dark-pdf-converter (public) |
-| **Deploy branch** | `main` (default branch). Every push to `main` builds and deploys to GitHub Pages automatically. |
+| **Deploy branch** | `main` (default branch). Work goes through pull requests (checked by `.github/workflows/check.yml`); every push/merge to `main` builds and deploys to GitHub Pages automatically. |
 | **Other branch** | `stage-0-prototypes`: historical, kept identical to `main`. New work goes to `main` (or a feature branch merged into `main`). |
 | **Status** | Feature-complete v1, deployed and working. |
 | **License** | AGPL-3.0-or-later (required by MuPDF.js). The site footer links to the source code; keep that link. |
@@ -60,8 +60,8 @@ npm run dev            # http://localhost:5173/dark-pdf-converter/
 Requirements: Node.js 20+ (CI uses 22). Then read `DEVLOG.md` (full history, measurements, decisions).
 
 To run the sample-based checks, ask the owner to upload test files and put them in `samples/`
-(the e2e test expects `samples/ch9.pdf`, `samples/handbook.pdf`, `samples/ch9.docx`; the regression check
-converts every PDF in `samples/`). Useful kinds of samples: a Word-exported PDF, an image-heavy Bangla PDF,
+(the e2e test uses every PDF/DOCX in `samples/` or the files given as arguments; the regression check
+converts every PDF in `samples/`). `tools/smoke.mjs` needs no samples and runs in CI. Useful kinds of samples: a Word-exported PDF, an image-heavy Bangla PDF,
 a Chrome-generated PDF with gradients and dark pages, scanned books (yellowed paper, stamps, coloured covers).
 
 ---
@@ -71,7 +71,11 @@ a Chrome-generated PDF with gradients and dark pages, scanned books (yellowed pa
 - **Static site, no backend.** Vite + React 18 + TypeScript + Tailwind CSS v4.
 - **PDF engine:** MuPDF.js `1.28.6` (WebAssembly, ~10 MB, ~4.8 MB gzipped). **ZIP (DOCX):** fflate `0.8.2`.
 - **Two Web Workers:** `convert.worker.ts` (conversion) and `render.worker.ts` (preview rendering), so the UI never blocks.
-- **Offline / PWA:** `public/sw.js` (network-first for the page, cache-first for hashed assets), `public/manifest.webmanifest`, icons.
+- **Offline / PWA:** `sw/sw.js` is a template; the build (`vite.config.ts`) writes `dist/sw.js` with the list of every
+  app file (cached on install, so conversion works offline) and a content-hash version (each deploy gets a new cache,
+  old ones are deleted). A new version waits; the page shows "A new version is ready — Update". Also
+  `public/manifest.webmanifest` (with `file_handlers`: "Open with" for the installed app), icons. The build also adds a
+  Content-Security-Policy meta tag and `licenses.txt` (licences of every shipped library).
 - **The same engine** is used by the web app, the CLI (`tools/cli.mjs`) and the regression check (`tools/regress.mjs`).
   The engine is plain ES modules (JS with JSDoc); the MuPDF module is passed in as a parameter, so it runs in workers and Node.
 
@@ -95,8 +99,9 @@ src/
   components/     Compare.tsx (before/after slider), DropZone.tsx, Icon.tsx
   App.tsx         whole UI (themes, options, file list, preview, per-page Auto/Keep/Invert)
   main.tsx, index.css
-public/           favicon.svg, icons, manifest.webmanifest, sw.js
-tools/            cli.mjs, regress.mjs, e2e.mjs, bench.mjs, make_big.mjs, inspect.mjs, probe.mjs, debug_mask.mjs
+public/           favicon.svg, icons, manifest.webmanifest
+sw/sw.js          service-worker template (filled in by the build)
+tools/            cli.mjs, regress.mjs, smoke.mjs, e2e.mjs, bench.mjs, make_big.mjs, inspect.mjs, probe.mjs, debug_mask.mjs
 .github/workflows/deploy.yml   build + deploy to GitHub Pages on push to main
 DEVLOG.md         development log with all measurements and decisions
 ```
@@ -145,6 +150,7 @@ DEVLOG.md         development log with all measurements and decisions
 
 ```bash
 npm run build                          # must pass before pushing
+npm run smoke                          # sample-free engine checks (also run by CI on every PR)
 node tools/regress.mjs samples         # every PDF: convert, verify extracted text and link counts unchanged
 npx vite preview --port 4173 &         # then:
 node tools/e2e.mjs                     # Chromium, desktop + iPhone 13: convert, preview, downloads,
@@ -153,7 +159,7 @@ node tools/cli.mjs in.pdf out.pdf word # single conversion from the terminal
 node tools/bench.mjs big.pdf           # time and peak memory (tools/make_big.mjs builds large test files)
 ```
 
-Last recorded results (see `DEVLOG.md`): 5/5 sample PDFs pass regression (text and links identical);
+Last recorded results (see `DEVLOG.md`): all sample PDFs pass regression (text and links identical);
 e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29 s (peak ~760 MB, Node);
 128-page scanned book in ~155 s (peak ~720 MB).
 
@@ -161,13 +167,14 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 
 ## 7. Deployment
 
-- Push to `main` -> `.github/workflows/deploy.yml` runs `npm ci && npm run build` and deploys `dist/` to GitHub Pages.
+- Pull request -> `.github/workflows/check.yml` runs `npm ci && npm run build && npm run smoke`.
+- Push/merge to `main` -> `.github/workflows/deploy.yml` runs the same and deploys `dist/` to GitHub Pages.
 - Repository settings already configured: Pages source = **GitHub Actions**, default branch = `main`,
   `github-pages` environment allows `main`. (If deploy fails with "Branch … is not allowed to deploy to github-pages",
   add the branch under Settings -> Environments -> github-pages -> Deployment branches.)
 - `vite.config.ts` uses `base: "/dark-pdf-converter/"` (override with `BASE_PATH` if the repo is renamed).
-- After a deploy, users get the new version on the next page load (service worker: page is network-first).
-  If you change caching behaviour in `public/sw.js`, bump the `CACHE` name.
+- After a deploy (GitHub Pages caches files for up to 10 minutes), open pages find the new service worker on their next
+  load or hourly check and show "Update"; the new version takes over when the user clicks it. No manual cache bump.
 
 ---
 
@@ -177,8 +184,10 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 - DOCX -> dark PDF is not supported in the browser (dark DOCX is produced instead).
 - Faded halftone photos inside scanned *text* pages are not always detected (users can set the page to Keep).
 - Very large scanned books may run out of memory on low-RAM phones.
-- Not handled yet: annotation appearance streams, transparency groups / blend modes (e.g. Multiply highlights),
-  Type3 glyph colours, tiling patterns, sampled-function (type 0/4) shadings, exact Separation/DeviceN tint transforms.
+- Not handled yet: annotation appearance streams, blend modes (e.g. Multiply highlights), Type3 glyph colours,
+  tiling patterns, sampled-function (type 0/4) and mesh (4-7) shadings, inline images (BI/ID/EI), exact
+  Separation/DeviceN tint transforms. Pages with tens of thousands of objects are slow (backdrop lookups are linear).
+- The dark copy of a password-protected PDF has no password (a warning says so).
 
 ---
 
@@ -194,7 +203,10 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 6. **Live theme preview before conversion** (convert only the visible page in the worker).
 7. **Exact spot colours:** evaluate Separation/DeviceN tint transforms instead of the current approximation.
 8. **Tiling patterns and type 0/4 shadings.**
-9. Unit tests for `color.js` / `tokenizer.js` and a CI job that runs them (no private samples in CI).
+9. Unit tests for `color.js` / `tokenizer.js` (CI already runs `tools/smoke.mjs`).
+10. **Inline images** (BI/ID/EI): convert like image XObjects. **Spatial index** (grid) for backdrop regions and text
+    points, for very dense pages.
 
 For each item: implement -> test (regression + e2e, plus visual check of before/after renders) -> fix -> retest ->
-update `DEVLOG.md` -> commit as MSSakib03 (no AI attribution) -> push to `main` -> confirm the deploy run succeeded.
+update `DEVLOG.md` -> commit as MSSakib03 (no AI attribution) on a branch -> pull request (CI must pass) -> merge ->
+confirm the deploy run succeeded.

@@ -1,4 +1,5 @@
-// Stage 0 prototype: inspect PDF structure (color spaces, operators, images, fonts).
+// Debug helper: inspect PDF structure (colour spaces, operators, images, fonts).
+// Usage: node tools/inspect.mjs file.pdf
 import * as mupdf from "mupdf";
 import fs from "node:fs";
 

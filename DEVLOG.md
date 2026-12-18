@@ -210,6 +210,67 @@ cache keeps old hashed assets after updates.
   ExtGStates (it only has a meaning for CMYK and spot inks). Not reproducible in Chrome (PDFium ignores
   both); Acrobat was not available to test.
 
+### Stage 4 — Second deep audit (2026-12-19)
+
+Three independent reviews (engine, front-end, packaging), every finding reproduced before fixing.
+
+**Engine (PDF)**
+- Gradients drawn with the `sh` operator were never recoloured (56 in the Biology textbook); CMYK and ICC N=4
+  gradients were never recoloured at all (`mapFunction` gave up on 4 components). Both now map their stops
+  (through the shading's own colour space, so Lab/ICC work too) and write DeviceRGB; `/Background` and `/Range`
+  are handled.
+- Forms were rewritten in place: a form also used by a luminosity soft mask had its mask inverted (masked artwork
+  disappeared), and kept pages / annotations that reuse the form changed too. Converted forms are now copies under
+  a new name (`X1_dk`).
+- Found while fixing that: when two objects share one *direct* dictionary (e.g. a copied form and its original
+  both holding the same `/Resources`), MuPDF's `garbage=compact` renumbers it twice and references inside point at
+  unrelated objects (an image turned into an outline item). `copyDict()` moves such values into indirect objects
+  first; used for every copied pattern, shading, function and form.
+- Searchable scans (scan + invisible OCR text, render mode 3) counted as digital and got a yellowish page: only
+  painted text counts now. Scans stored as several image strips are recognised (large images are summed).
+- Converted images keep `/OC` (hidden layers stayed hidden), `/StructParent`, `/Interpolate`, `/Intent`.
+- Indexed colour spaces start with lookup entry 0, not black. A warning says that the dark copy of a protected PDF
+  has no password.
+
+**DOCX**: an existing white page colour is replaced; the default text colour goes into `rPrDefault` in schema order
+(and docDefaults/rPrDefault/rPr are created when missing); Word 2010+ `w14:textFill`/`textOutline` colours,
+theme system colours (`sysClr`), SmartArt parts and VML `fillcolor`/`strokecolor` are recoloured.
+
+**App**
+- Preview: page-number field ("go to page") and ←/→/PageUp/PageDown; "Full width" toggle; "Open the dark PDF in a
+  new tab" (browser viewer: zoom, search); pages flipped quickly render only the page you stop on; re-rendered
+  sharp after resizes/rotation; recovers after the preview worker crashed.
+- Phones: a vertical swipe over the before/after slider scrolls the page (it was swallowed); horizontal drag or tap
+  moves the divider.
+- Outdated results: the Download button says it is the version made with the previous settings, the ZIP only
+  contains up-to-date files, and a note asks to press Convert. Re-choosing a page's default mode no longer marks the
+  file as changed.
+- "Leave page?" warning during a conversion or with results not downloaded; Cancel works while a large file is
+  being read; a cancelled failed file keeps its error; custom colours are remembered.
+- ZIP is built in a worker (no UI freeze); download links live 60 s (slow/iOS downloads).
+- Folders can be dropped (read recursively), files pasted with Ctrl+V, "Clear" removes all files, "converting 2 of 5"
+  and progress in the tab title.
+- Accessibility: status announcements (converted / failed / password), named progress bars, visible text no longer
+  replaced by aria-labels, small grey text raised to AA contrast, reduced-motion respected, dismissable notices.
+
+**PWA / build**
+- "Works offline after the first visit" was not true: the workers and the 10 MB WASM were only cached once used.
+  The build now writes `dist/sw.js` from `sw/sw.js` with every app file (precached on install) and a content-hash
+  version (old caches deleted on each deploy, so the cache no longer grows). A new version waits and the page offers
+  "Update". Page requests time out after 3 s to the cached copy; only complete (200) responses are cached.
+  Tested: offline reload with the server stopped, then a conversion and preview, all from the cache; update banner
+  and cache clean-up after a rebuild.
+- Content-Security-Policy meta tag (build only); conversion, preview and ZIP tested under it.
+- `licenses.txt` built from the shipped libraries' licence files (MuPDF AGPL, fflate/React MIT); "Source code" links
+  to the deployed commit.
+- CI on pull requests (`check.yml`: build + `tools/smoke.mjs`, a sample-free engine test of 12 checks). The deploy
+  workflow runs the smoke test too.
+- Manifest: `id`, `lang`, `file_handlers` ("Open with" for the installed app, via `launchQueue`); `color-scheme`,
+  Open Graph and canonical tags. Old tools fail with a clear message instead of hanging (`e2e.mjs` takes any sample).
+
+Not done (backlog): converting inline images; a spatial index for very dense pages (40k objects ≈ 10 s).
+Not tested: DOCX output in Microsoft Word; swipe gestures on a real phone (logic only, mouse-emulated here).
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page
