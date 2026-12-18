@@ -67,6 +67,8 @@ export class RenderClient {
   private seq = 0;
   private waiting = new Map<number | string, Waiter>();
   private opened = new Map<string, { password?: string; result: Promise<{ pageCount: number }> }>();
+  /** Called after the worker crashed and was restarted: every document must be opened again. */
+  onRestart: (() => void) | null = null;
 
   constructor() { this.start(); }
 
@@ -89,6 +91,7 @@ export class RenderClient {
       this.opened.clear();
       this.start();
       for (const x of waiters) x.reject(new Error("The preview stopped unexpectedly."));
+      this.onRestart?.();
     };
     this.worker = w;
   }

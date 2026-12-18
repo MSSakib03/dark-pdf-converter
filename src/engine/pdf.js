@@ -3,7 +3,8 @@
 //   const { bytes, report } = await convertPdf(mupdf, inputBytes, { theme, password, onProgress });
 //
 // Per page, the analyser picks one of:
-//   - "scanned": one image covers >= 85% of the page, no visible text, paper not pure white
+//   - "scanned": images (one, or several strips) cover >= 85% of the page, no visible text (an
+//                invisible OCR layer does not count), paper not pure white
 //   - "already-dark": > 50% dark pixels -> left untouched
 //   - "digital": vector content-stream rewrite + per-image policies
 
@@ -55,6 +56,7 @@ export function convertPdf(mupdf, input, options) {
   if (!acro.isNull() && (acro.get("SigFlags").isNumber() ? acro.get("SigFlags").asNumber() : 0) & 1) {
     warnings.push("This PDF contains digital signatures. Changing colours invalidates them.");
   }
+  if (!doc.getTrailer().get("Encrypt").isNull()) warnings.push("The dark copy is not password-protected or restricted like the original.");
   if (doc.wasRepaired()) warnings.push("The PDF was damaged and has been repaired; check the result carefully.");
 
   const mapper = createMapper(theme);
@@ -83,7 +85,7 @@ export function convertPdf(mupdf, input, options) {
       for (const k of ["OP", "op"]) if (g.get(k).toString() === "true") { g.put(k, false); stats.overprintOff = (stats.overprintOff ?? 0) + 1; }
     });
   };
-  const ctx = { mapper, doc, stats, formCache: new Set(), patternCache: new Map(), imageRegions: new Map(), regions: [], readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint };
+  const ctx = { mapper, doc, stats, formCache: new Map(), patternCache: new Map(), imageRegions: new Map(), regions: [], readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint };
   const replaced = new Map();
   const pageReports = [];
   let scanMode = false;
@@ -137,6 +139,11 @@ export function convertPdf(mupdf, input, options) {
           sampler = transform(px, w, h, nc, "keep", lut);
         }
         free(pix);
+        // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
+        // smoothing and rendering intent
+        if (newRef) for (const k of ["OC", "StructParent", "Interpolate", "Intent", "Metadata", "Name", "ID"]) {
+          const v = obj.get(k); if (!v.isNull()) newRef.put(k, v);
+        }
         replaced.set(num, { newRef, cls });
         ctx.imageRegions.set(num, { sample: sampler });
         if (newRef) ctx.imageRegions.set(newRef.asIndirect(), { sample: sampler });
@@ -177,16 +184,25 @@ export function convertPdf(mupdf, input, options) {
     const { darkFraction, p90 } = pageLuma(i);
     const b = opage.getBounds();
     const pageArea = (b[2] - b[0]) * (b[3] - b[1]);
-    let maxImg = 0;
-    const dev = new mupdf.Device({ fillImage(img, m) { maxImg = Math.max(maxImg, Math.abs(m[0] * m[3] - m[1] * m[2])); } });
+    // Image coverage: scanners and PDF tools often store one page as several strips, so large images
+    // are summed. Text: only painted text counts; the invisible OCR layer of a searchable scan
+    // (render mode 3) reaches the device as ignoreText and is not visible text.
+    let maxImg = 0, bigImg = 0, visibleText = 0;
+    const dev = new mupdf.Device({
+      fillImage(img, m) {
+        const a = Math.abs(m[0] * m[3] - m[1] * m[2]);
+        maxImg = Math.max(maxImg, a);
+        if (a >= pageArea * 0.05) bigImg += a;
+      },
+      fillText() { visibleText++; },
+      strokeText() { visibleText++; },
+    });
     opage.run(dev, mupdf.Matrix.identity);
-    dev.close(); free(dev);
-    const st = opage.toStructuredText();
-    const visibleText = st.asText().trim().length;
-    free(st, opage);
+    dev.close(); free(dev, opage);
 
     invertMode = mode === "invert";
-    scanMode = !invertMode && maxImg / pageArea >= 0.85 && visibleText === 0 && p90 < 0.975;
+    const imgCover = Math.min(1, maxImg >= pageArea * 0.2 ? bigImg / pageArea : maxImg / pageArea);
+    scanMode = !invertMode && imgCover >= 0.85 && visibleText === 0 && p90 < 0.975;
     if (!scanMode && !invertMode && darkFraction > 0.5) { free(page); pageReports.push({ page: i + 1, type: "already dark (kept)" }); continue; }
 
     onProgress({ page: i + 1, total: n, stage: scanMode ? "Processing scanned page" : "Converting page" });

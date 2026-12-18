@@ -1,9 +1,14 @@
 import { useRef, useState } from "react";
 
-/** Before/after slider. Drag anywhere (mouse or touch) or use the keyboard on the handle. */
-export function Compare({ before, after, ratio }: { before: string; after: string; ratio: number }) {
+/**
+ * Before/after slider. Mouse: press anywhere and drag. Touch: a mostly horizontal drag (or a tap)
+ * moves the divider, a vertical swipe scrolls the page as usual. Keyboard: arrows on the handle.
+ * fit: the page fits the visible height; otherwise it uses the full width (for reading details).
+ */
+export function Compare({ before, after, ratio, fit = true }: { before: string; after: string; ratio: number; fit?: boolean }) {
   const [pos, setPos] = useState(50);
   const ref = useRef<HTMLDivElement>(null);
+  const gesture = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null);
   const move = (clientX: number) => {
     const r = ref.current?.getBoundingClientRect();
     if (r) setPos(Math.min(100, Math.max(0, ((clientX - r.left) / r.width) * 100)));
@@ -11,10 +16,32 @@ export function Compare({ before, after, ratio }: { before: string; after: strin
   return (
     <div
       ref={ref}
-      className="relative mx-auto select-none touch-none rounded shadow-2xl overflow-hidden"
-      style={{ aspectRatio: `1 / ${ratio}`, maxWidth: `min(100%, calc((100dvh - 11rem) / ${ratio}))` }}
-      onPointerDown={(e) => { (e.target as HTMLElement).setPointerCapture?.(e.pointerId); move(e.clientX); }}
-      onPointerMove={(e) => { if (e.buttons) move(e.clientX); }}
+      className="relative mx-auto select-none touch-pan-y rounded shadow-2xl overflow-hidden"
+      style={{ aspectRatio: `1 / ${ratio}`, maxWidth: fit ? `min(100%, calc((100dvh - 11rem) / ${ratio}))` : "100%" }}
+      onPointerDown={(e) => {
+        const onHandle = !!(e.target as HTMLElement).closest("[role=slider]");
+        const dragging = e.pointerType === "mouse" || onHandle;
+        gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY, dragging };
+        if (dragging) { e.currentTarget.setPointerCapture?.(e.pointerId); move(e.clientX); }
+      }}
+      onPointerMove={(e) => {
+        const g = gesture.current;
+        if (!g || g.id !== e.pointerId) return;
+        if (!g.dragging) {
+          const dx = Math.abs(e.clientX - g.x), dy = Math.abs(e.clientY - g.y);
+          if (dx > 8 && dx > dy * 1.5) { g.dragging = true; e.currentTarget.setPointerCapture?.(e.pointerId); }
+          else if (dy > 8) { gesture.current = null; return; } // a scroll: leave it to the browser
+          else return;
+        }
+        move(e.clientX);
+      }}
+      onPointerUp={(e) => {
+        const g = gesture.current;
+        gesture.current = null;
+        // a tap (no drag) puts the divider where it was tapped
+        if (g && !g.dragging && Math.abs(e.clientX - g.x) < 8 && Math.abs(e.clientY - g.y) < 8) move(e.clientX);
+      }}
+      onPointerCancel={() => { gesture.current = null; }}
     >
       <img src={after} alt="Converted page" className="absolute inset-0 size-full" draggable={false} />
       <img src={before} alt="Original page" className="absolute inset-0 size-full" draggable={false} style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }} />
@@ -23,9 +50,9 @@ export function Compare({ before, after, ratio }: { before: string; after: strin
           aria-label="Before / after position" role="slider" aria-valuenow={Math.round(pos)} aria-valuetext={`${Math.round(pos)}% original`} aria-valuemin={0} aria-valuemax={100}
           onKeyDown={(e) => {
             const next = { ArrowLeft: pos - 5, ArrowDown: pos - 5, ArrowRight: pos + 5, ArrowUp: pos + 5, PageDown: pos - 25, PageUp: pos + 25, Home: 0, End: 100 }[e.key];
-            if (next !== undefined) { e.preventDefault(); setPos(Math.min(100, Math.max(0, next))); }
+            if (next !== undefined) { e.preventDefault(); e.stopPropagation(); setPos(Math.min(100, Math.max(0, next))); }
           }}
-          className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 size-9 rounded-full bg-amber-300 text-black grid place-items-center shadow-lg"
+          className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 size-9 rounded-full bg-amber-300 text-black grid place-items-center shadow-lg touch-none"
         >
           <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M9 6l-6 6 6 6M15 6l6 6-6 6" /></svg>
         </button>

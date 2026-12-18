@@ -20,3 +20,8 @@ body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
   .input { @apply rounded-lg bg-black/30 ring-1 ring-white/10 px-3 h-10 text-sm outline-none focus:ring-amber-300; }
 }
 :focus-visible { outline: 2px solid #fcd34d; outline-offset: 2px; }
+
+/* people who ask for less motion get none: no transitions, no smooth scrolling */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
+}

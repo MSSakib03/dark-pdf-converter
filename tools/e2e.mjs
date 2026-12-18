@@ -1,14 +1,20 @@
 // End-to-end check of the built site in Chromium (run `npm run build && npx vite preview` first).
-// Uses local samples (git-ignored). Usage: node tools/e2e.mjs [baseUrl] [outDir]
+// Usage: node tools/e2e.mjs [baseUrl] [outDir] [files...]   (files default to samples/*.pdf, *.docx;
+// samples/ is private and git-ignored). Needs Playwright: npm i -g playwright && npx playwright install chromium
 import { createRequire } from "node:module";
-const { chromium, devices } = createRequire(import.meta.url)("playwright"); // installed globally (not a project dependency)
 import fs from "node:fs";
 import path from "node:path";
+let pw;
+try { pw = createRequire(import.meta.url)("playwright"); } catch { console.error("Playwright is not installed: npm i -g playwright && npx playwright install chromium"); process.exit(2); }
+const { chromium, devices } = pw;
 
 const base = process.argv[2] ?? "http://localhost:4173/dark-pdf-converter/";
 const outDir = process.argv[3] ?? "out/e2e";
 fs.mkdirSync(outDir, { recursive: true });
-const files = ["samples/ch9.pdf", "samples/handbook.pdf", "samples/ch9.docx"].filter((f) => fs.existsSync(f));
+const given = process.argv.slice(4);
+const files = (given.length ? given : fs.existsSync("samples") ? fs.readdirSync("samples").filter((f) => /\.(pdf|docx)$/i.test(f) && !/locked/i.test(f)).map((f) => "samples/" + f) : [])
+  .filter((f) => fs.existsSync(f));
+if (!files.length) { console.error("No input files: put PDFs/DOCX in samples/ or pass them as arguments."); process.exit(2); }
 
 const browser = await chromium.launch();
 const errors = [];
@@ -56,7 +62,7 @@ async function run(name, contextOpts) {
     await ctx.setOffline(true);
     await page.reload();
     await page.getByText("Drop PDF or Word files here").waitFor({ timeout: 15_000 });
-    await page.setInputFiles('input[type="file"]', ["samples/ch9.pdf"]);
+    await page.setInputFiles('input[type="file"]', [files.find((f) => /\.pdf$/i.test(f)) ?? files[0]]);
     await page.getByRole("button", { name: /^Convert/ }).click();
     await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 120_000 });
     console.log(`${name}: offline reload + conversion OK`);

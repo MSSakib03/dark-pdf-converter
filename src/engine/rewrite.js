@@ -26,6 +26,23 @@ const resGet = (resources, kind, name) => {
   const d = resources && !resources.isNull() ? R(resources.get(kind)) : null;
   return d && d.isDictionary() ? d.get(name) : null;
 };
+/**
+ * Shallow copy of a dictionary into a new direct dictionary, skipping some keys. A direct dictionary
+ * or array value that two objects share breaks MuPDF's garbage=compact (it is renumbered twice, so
+ * references inside it end up pointing at unrelated objects): such values are first turned into
+ * indirect objects, in the source as well, and both dictionaries then share the reference.
+ */
+export function copyDict(doc, src, skip = []) {
+  const d = doc.newDictionary();
+  const moved = [];
+  src.forEach((v, k) => {
+    if (skip.includes(k)) return;
+    if (!v.isIndirect() && (v.isDictionary() || v.isArray())) { const ref = doc.addObject(v); moved.push([k, ref]); d.put(k, ref); }
+    else d.put(k, v);
+  });
+  for (const [k, ref] of moved) src.put(k, ref);
+  return d;
+}
 /** Name -> PDF name token, escaping bytes that are not allowed in a name as #xx. */
 const nameToken = (s) => "/" + s.replace(/[^\x21-\x7e]|[#()<>[\]{}/%]/g, (c) => "#" + c.charCodeAt(0).toString(16).padStart(2, "0"));
 
@@ -70,7 +87,7 @@ function colorSpaceFromObject(obj, resources) {
     const hival = obj.get(2).asNumber();
     const lookupRef = obj.get(3);
     const bytes = R(lookupRef).isString() ? R(lookupRef).asByteString() : lookupRef.readStream().asUint8Array();
-    return { n: 1, conv: (c) => { const i = Math.max(0, Math.min(hival, Math.round(c[0]))); const comps = []; for (let k = 0; k < base.n; k++) comps.push(bytes[i * base.n + k] / 255); return base.conv(comps); } };
+    return { n: 1, indexed: true, conv: (c) => { const i = Math.max(0, Math.min(hival, Math.round(c[0]))); const comps = []; for (let k = 0; k < base.n; k++) comps.push(bytes[i * base.n + k] / 255); return base.conv(comps); } };
   }
   if (family === "Separation" || family === "DeviceN") {
     // Approximation: treat tint as ink coverage on white (exact tint transforms: later stage).
@@ -84,26 +101,30 @@ function colorSpaceFromObject(obj, resources) {
 
 // ---------------------------------------------------------------- shading patterns
 
-/** Map a sampled/exponential/stitching function's colour stops. Returns new direct dict or null. */
-function mapFunction(doc, fobj, n, fn) {
+/**
+ * Map an exponential/stitching function's colour stops. Input components are converted with the
+ * shading's colour space (conv); the output is grey for 1 component, otherwise RGB (the caller then
+ * switches the shading to DeviceRGB). Returns a new direct dict, or null when it cannot be mapped.
+ */
+function mapFunction(doc, fobj, n, fn, conv) {
   const f = R(fobj);
   // an array of 1-output functions (one per colour component) is valid too: kept as-is
   if (!f.isDictionary()) return null;
   const type = f.get("FunctionType").asNumber();
-  const d = doc.newDictionary();
-  f.forEach((v, k) => d.put(k, v));
+  const d = copyDict(doc, f, ["Functions"]);
+  // the optional /Range describes the old outputs (4 for CMYK, Lab bounds...): drop it
+  d.delete("Range");
   if (type === 2) {
     for (const key of ["C0", "C1"]) {
       const arr = f.get(key);
       const comps = arr.isArray() ? [...Array(arr.length).keys()].map((i) => arr.get(i).asNumber()) : (key === "C0" ? [0] : [1]);
       if (comps.length !== n) return null;
-      const rgb = n === 1 ? [comps[0], comps[0], comps[0]] : n === 3 ? comps : n === 4 ? cmykToRgb(...comps) : null;
+      const rgb = conv(comps);
       if (!rgb) return null;
       const m = fn(rgb);
       const outArr = doc.newArray();
       if (n === 1) outArr.push((m[0] + m[1] + m[2]) / 3);
-      else if (n === 3) m.forEach((v) => outArr.push(v));
-      else return null; // CMYK output not supported in prototype
+      else m.forEach((v) => outArr.push(v)); // RGB, and CMYK input written as RGB
       d.put(key, outArr);
     }
     return d;
@@ -111,11 +132,51 @@ function mapFunction(doc, fobj, n, fn) {
   if (type === 3) {
     const fs = f.get("Functions");
     const arr = doc.newArray();
-    for (let i = 0; i < fs.length; i++) { const sub = mapFunction(doc, fs.get(i), n, fn); if (!sub) return null; arr.push(sub); }
+    for (let i = 0; i < fs.length; i++) { const sub = mapFunction(doc, fs.get(i), n, fn, conv); if (!sub) return null; arr.push(sub); }
     d.put("Functions", arr);
     return d;
   }
   return null; // sampled (0) / PostScript (4): kept as-is
+}
+
+/** Colour-remapped copy of an axial/radial shading dictionary (new indirect object), or null. */
+function remapShading(ctx, sh, resources, fn) {
+  const doc = ctx.doc;
+  const csInfo = colorSpaceFromObject(sh.get("ColorSpace").isName() ? sh.get("ColorSpace") : R(sh.get("ColorSpace")), resources);
+  const st = sh.get("ShadingType").asNumber();
+  if (!((st === 2 || st === 3) && !sh.get("Function").isNull() && !csInfo.unknown && !csInfo.approx && csInfo.n >= 1)) return null;
+  const nf = mapFunction(doc, sh.get("Function"), csInfo.n, fn, csInfo.conv);
+  if (!nf) return null;
+  const nsh = copyDict(doc, sh, ["Function", "ColorSpace", "Background"]); nsh.put("Function", nf);
+  nsh.put("ColorSpace", doc.newName(csInfo.n === 1 ? "DeviceGray" : "DeviceRGB"));
+  const bg = sh.get("Background");
+  if (bg.isArray() && bg.length === csInfo.n) {
+    const m = fn(csInfo.conv([...Array(bg.length).keys()].map((i) => bg.get(i).asNumber())));
+    const arr = doc.newArray();
+    if (csInfo.n === 1) arr.push((m[0] + m[1] + m[2]) / 3); else m.forEach((v) => arr.push(v));
+    nsh.put("Background", arr);
+  }
+  return doc.addObject(nsh);
+}
+
+/** Create (cached) a colour-remapped copy of a shading resource used by the sh operator. Returns new name or null. */
+function remapShadingResource(ctx, resources, name, fn) {
+  const sdict = resources && !resources.isNull() ? R(resources.get("Shading")) : null;
+  if (!sdict || !sdict.isDictionary()) return null;
+  const ref = sdict.get(name);
+  if (ref.isNull() || !ref.isDictionary()) return null;
+  const key = ref.isIndirect() ? "sh" + ref.asIndirect() : null;
+  const newName = name + "_dkS";
+  let result;
+  if (key !== null && ctx.patternCache.has(key)) result = ctx.patternCache.get(key);
+  else {
+    result = remapShading(ctx, R(ref), resources, fn);
+    if (key !== null) ctx.patternCache.set(key, result);
+    if (result) ctx.stats.shadingsRemapped = (ctx.stats.shadingsRemapped ?? 0) + 1;
+  }
+  if (!result) return null;
+  sdict.put(newName, result);
+  return newName;
 }
 
 /** Create (cached) a colour-remapped copy of a shading pattern. Returns new resource name or null. */
@@ -137,18 +198,11 @@ function remapPattern(ctx, resources, name, mode, fn) {
   let result = null;
   const p = R(ref);
   if (p.get("PatternType").toString() === "2") {
-    const sh = R(p.get("Shading"));
-    const csInfo = colorSpaceFromObject(sh.get("ColorSpace").isName() ? sh.get("ColorSpace") : R(sh.get("ColorSpace")), resources);
-    const st = sh.get("ShadingType").asNumber();
-    if ((st === 2 || st === 3) && !sh.get("Function").isNull() && !csInfo.unknown && !csInfo.approx) {
-      const nf = mapFunction(doc, sh.get("Function"), csInfo.n, fn);
-      if (nf) {
-        const nsh = doc.newDictionary(); sh.forEach((v, k) => nsh.put(k, v)); nsh.put("Function", nf);
-        if (csInfo.n === 4) nsh.put("ColorSpace", doc.newName("DeviceRGB"));
-        const np = doc.newDictionary(); p.forEach((v, k) => np.put(k, v)); np.put("Shading", doc.addObject(nsh));
-        result = doc.addObject(np);
-        ctx.stats.patternsRemapped++;
-      }
+    const nsh = remapShading(ctx, R(p.get("Shading")), resources, fn);
+    if (nsh) {
+      const np = copyDict(doc, p, ["Shading"]); np.put("Shading", nsh);
+      result = doc.addObject(np);
+      ctx.stats.patternsRemapped++;
     }
   }
   if (key !== null) ctx.patternCache.set(key, result);
@@ -328,8 +382,10 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       case "cs": case "CS": {
         const info = colorSpaceInfo(operands[0]?.value, resources);
         const fill = op === "cs";
-        if (fill) { gs.fillCS = info; if (!info.pattern) { gs.fillPattern = null; gs.fill = [0, 0, 0]; } }
-        else { gs.strokeCS = info; if (!info.pattern) { gs.strokePattern = null; gs.stroke = [0, 0, 0]; } }
+        // initial colour: black, except Indexed (entry 0 of the lookup table)
+        const init = info.indexed ? info.conv([0]) : [0, 0, 0];
+        if (fill) { gs.fillCS = info; if (!info.pattern) { gs.fillPattern = null; gs.fill = init; } }
+        else { gs.strokeCS = info; if (!info.pattern) { gs.strokePattern = null; gs.stroke = init; } }
         if (info.approx) ctx.stats.approxColor++;
         break;
       }
@@ -381,21 +437,34 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
             regions.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), sample: (x, y) => { const [u, v] = apply(inv, x, y); return reg.sample(u, 1 - v); } });
           }
         } else if (sub === "Form") {
-          const key = xo.isIndirect() ? xo.asIndirect() : -1;
-          if (!ctx.analyze && !ctx.formCache.has(key)) {
-            ctx.formCache.add(key);
-            const fmo = obj.get("Matrix");
-            const fm = fmo.isArray() ? [0, 1, 2, 3, 4, 5].map((k) => fmo.get(k).asNumber()) : IDENT;
-            const fres = obj.get("Resources").isNull() ? resources : obj.get("Resources");
-            const s = rewriteStream(ctx.readStream(xo), fres, ctx, mul(fm, gs.ctm), true);
-            xo.writeStream(ctx.toBytes(s));
-            ctx.rgbGroup?.(obj);
-            ctx.noOverprint?.(fres);
-            ctx.stats.forms++;
-          }
+          // Copy-on-write: the converted form is a new object under a new name. The original may also
+          // be used by a soft mask (whose luminosity must not change), a kept page or an annotation.
+          if (!ctx.analyze && xo.isIndirect()) {
+            const key = xo.asIndirect();
+            let nref = ctx.formCache.get(key);
+            if (nref === undefined) {
+              const fmo = obj.get("Matrix");
+              const fm = fmo.isArray() ? [0, 1, 2, 3, 4, 5].map((k) => fmo.get(k).asNumber()) : IDENT;
+              const fres = obj.get("Resources").isNull() ? resources : obj.get("Resources");
+              const s = rewriteStream(ctx.readStream(xo), fres, ctx, mul(fm, gs.ctm), true);
+              const nd = copyDict(ctx.doc, obj, ["Length", "Filter", "DecodeParms", "Group"]);
+              const grp = obj.get("Group");
+              if (grp.isDictionary()) nd.put("Group", copyDict(ctx.doc, grp));
+              nref = ctx.doc.addStream(ctx.toBytes(s), nd);
+              ctx.rgbGroup?.(nref);
+              ctx.noOverprint?.(fres);
+              ctx.formCache.set(key, nref);
+              ctx.stats.forms++;
+            }
+            const xd = R(resources.get("XObject"));
+            const nn = name + "_dk";
+            xd.put(nn, nref);
+            out.push({ op: "Do", operands: [{ type: "name", raw: nameToken(nn), value: nn }] });
+          } else out.push(ins);
           // the form paints with whatever is currently in effect: make sure mapped colours are
           if (gs.fill && !gs.fillPattern) emitRgb("fill", ctx.mapper.mapPaint(gs.fill));
           if (gs.stroke && !gs.strokePattern) emitRgb("stroke", ctx.mapper.mapPaint(gs.stroke));
+          break;
         }
         out.push(ins);
         break;
@@ -406,7 +475,13 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         out.push(ins);
         break;
       }
-      case "sh": ctx.stats.shadings++; out.push(ins); break;
+      case "sh": {
+        ctx.stats.shadings++;
+        const name = operands[0]?.value;
+        const nn = ctx.analyze || name === undefined ? null : remapShadingResource(ctx, resources, name, (c) => ctx.mapper.mapPaint(c));
+        out.push(nn ? { op: "sh", operands: [{ type: "name", raw: nameToken(nn), value: nn }] } : ins);
+        break;
+      }
       default: out.push(ins);
     }
   }

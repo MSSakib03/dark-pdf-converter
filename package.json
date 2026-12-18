@@ -15,6 +15,7 @@
     "build": "tsc --noEmit -p . && vite build",
     "preview": "vite preview",
     "regress": "node tools/regress.mjs",
+    "smoke": "node tools/smoke.mjs",
     "convert": "node tools/cli.mjs"
   },
   "dependencies": {

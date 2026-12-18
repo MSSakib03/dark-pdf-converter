@@ -14,7 +14,8 @@ Convert PDF, scanned PDF and Word (DOCX) documents to **Dark Mode** — free, pr
 - **Word documents** are converted to a dark DOCX: colours change, the layout stays exactly as in Word.
 - **15 themes + custom colours**, including a theme calibrated against Microsoft Word's own dark mode.
 - **Per-page control.** Every page can be set to *Auto*, *Keep* (leave unchanged, e.g. covers) or *Invert*.
-- **Works offline** after the first visit and can be installed as an app (PWA) on phones and desktops.
+- **Works offline** after the first visit (every app file is cached on install) and can be installed as an app (PWA)
+  on phones and desktops; the installed app can open PDF/DOCX files directly ("Open with").
 - **Private by design.** No uploads, no server, no tracking. Processing runs locally with WebAssembly
   ([MuPDF](https://mupdf.com/)) inside Web Workers.
 

@@ -1,0 +1,67 @@
+// Service worker: makes the app work offline. Built by vite.config.ts, which fills in the build's
+// version and the list of every file the app needs (page, JS, CSS, workers, WASM, icons).
+//
+// - install: every app file is cached up front, so conversion works offline even if nothing was
+//   converted during the first visit. The new version waits until the page lets it take over.
+// - activate: caches of older versions are deleted (no growth across deploys).
+// - fetch: the page is network-first (3 s timeout, then the cached copy); hashed files are
+//   cache-first; other files (manifest, icons) are served from cache and refreshed in the background.
+// Documents are never sent anywhere: conversion happens in the page, this only caches app files.
+const VERSION = "__VERSION__";
+const ASSETS = __ASSETS__;
+const CACHE = `dark-pdf-${VERSION}`;
+const PAGE = new URL("./", self.location).href;
+const HASHED = /\/assets\/.+-[A-Za-z0-9_-]{8,}\.\w+$/;
+
+self.addEventListener("install", (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    await cache.addAll(ASSETS.map((a) => new URL(a, self.location).href));
+    // first install (no older version controls a page): take over right away
+    if (!self.registration.active) await self.skipWaiting();
+  })());
+});
+
+// the page asks the waiting version to take over when the user chooses to reload
+self.addEventListener("message", (event) => { if (event.data === "skip-waiting") self.skipWaiting(); });
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    for (const key of await caches.keys()) if (key.startsWith("dark-pdf-") && key !== CACHE) await caches.delete(key);
+    await self.clients.claim();
+  })());
+});
+
+const store = (event, req, res) => {
+  // only complete responses: a partial (206) or failed response must not replace a good copy
+  if (res.status !== 200) return;
+  const copy = res.clone();
+  event.waitUntil(caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {}));
+};
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  const url = new URL(req.url);
+  if (req.method !== "GET" || url.origin !== self.location.origin) return;
+
+  if (req.mode === "navigate") {
+    event.respondWith((async () => {
+      try {
+        const res = await Promise.race([fetch(req), new Promise((_, fail) => setTimeout(() => fail(new Error("timeout")), 3000))]);
+        if (url.href.split(/[?#]/)[0] === PAGE) store(event, PAGE, res);
+        return res;
+      } catch {
+        return (await caches.match(PAGE)) || Response.error();
+      }
+    })());
+    return;
+  }
+
+  event.respondWith((async () => {
+    const hit = await caches.match(req);
+    if (hit && HASHED.test(url.pathname)) return hit;
+    const network = fetch(req).then((res) => { store(event, req, res); return res; });
+    if (hit) { event.waitUntil(network.catch(() => {})); return hit; } // refresh in the background
+    return network;
+  })());
+});

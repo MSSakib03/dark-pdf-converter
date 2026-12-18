@@ -1,5 +1,5 @@
 // Debug helper: list everything painted over a point (PDF user space, y measured from top) on a page.
-// Usage: node prototypes/probe.mjs file.pdf pageIndex x yFromTop
+// Usage: node tools/probe.mjs file.pdf pageIndex x yFromTop
 import * as mupdf from "mupdf"; import fs from "node:fs";
 const [, , file, pi, px, py] = process.argv;
 const doc = new mupdf.PDFDocument(fs.readFileSync(file));
