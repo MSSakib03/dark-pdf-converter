@@ -35,6 +35,7 @@ export type ToRenderWorker =
   | { type: "close"; key: string };
 
 export type FromRenderWorker =
+  | { type: "ready" }
   | { type: "opened"; key: string; pageCount: number }
   | { type: "rendered"; reqId: number; png: ArrayBuffer; width: number; height: number }
   | { type: "render-error"; reqId?: number; key?: string; message: string };

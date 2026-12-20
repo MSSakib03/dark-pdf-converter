@@ -72,10 +72,16 @@ export class RenderClient {
 
   constructor() { this.start(); }
 
+  /** Resolves once the worker has loaded MuPDF: messages posted while it loads can be lost. */
+  private ready: Promise<void> = Promise.resolve();
+
   private start() {
     const w = new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" });
+    let markReady!: () => void;
+    this.ready = new Promise<void>((r) => (markReady = r));
     w.onmessage = (ev: MessageEvent<FromRenderWorker>) => {
       const m = ev.data;
+      if (m.type === "ready") { markReady(); return; }
       const key = m.type === "opened" ? "open:" + m.key : m.type === "rendered" ? m.reqId : m.reqId ?? "open:" + m.key;
       const waiter = this.waiting.get(key);
       if (!waiter) return;
@@ -96,6 +102,12 @@ export class RenderClient {
     this.worker = w;
   }
 
+  /** Post once the worker is ready (to the worker that is current then, e.g. after a restart). */
+  private post(msg: ToRenderWorker, transfer: Transferable[] = []) {
+    const w = this.worker;
+    void this.ready.then(() => { if (this.worker === w) w.postMessage(msg, transfer); });
+  }
+
   /** An ArrayBuffer is copied (the caller keeps it); a loader's fresh buffer is transferred. */
   open(key: string, bytes: ArrayBuffer | (() => Promise<ArrayBuffer>), password?: string): Promise<{ pageCount: number }> {
     const cached = this.opened.get(key);
@@ -109,7 +121,7 @@ export class RenderClient {
       return new Promise<{ pageCount: number }>((resolve, reject) => {
         this.waiting.set("open:" + key, { resolve, reject });
         const copy = typeof bytes === "function" ? data : data.slice(0);
-        this.worker.postMessage({ type: "open", key, bytes: copy, password } satisfies ToRenderWorker, [copy]);
+        this.post({ type: "open", key, bytes: copy, password }, [copy]);
       });
     })();
     entry.result = result;
@@ -121,13 +133,13 @@ export class RenderClient {
     const reqId = ++this.seq;
     return new Promise((resolve, reject) => {
       this.waiting.set(reqId, { resolve, reject });
-      this.worker.postMessage({ type: "render", reqId, key, page, width } satisfies ToRenderWorker);
+      this.post({ type: "render", reqId, key, page, width });
     });
   }
 
   close(key: string) {
     this.opened.delete(key);
-    this.worker.postMessage({ type: "close", key } satisfies ToRenderWorker);
+    this.post({ type: "close", key });
   }
 
   /** Free every open document except the given ones (keeps the worker's memory to one file). */

@@ -43,3 +43,6 @@ self.onmessage = (ev: MessageEvent<ToRenderWorker>) => {
     post({ type: "render-error", reqId: "reqId" in msg ? msg.reqId : undefined, key: "key" in msg ? msg.key : undefined, message: (e as Error).message });
   }
 };
+
+// the WASM module is loaded (top-level await in the import): requests posted before this could be lost
+post({ type: "ready" });
