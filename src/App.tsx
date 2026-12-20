@@ -70,6 +70,21 @@ const loadCustom = (): ThemeColors => {
   return { bg: "#1B1D22", text: "#E6E6E6" };
 };
 const reduceMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+/**
+ * Arrow keys in a radio group (ARIA pattern): move to the previous/next option and select it.
+ * Home/End go to the first/last option.
+ */
+const radioKeys = (e: React.KeyboardEvent<HTMLElement>) => {
+  const radios = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')];
+  const i = radios.indexOf(document.activeElement as HTMLElement);
+  if (i < 0) return;
+  const step = ({ ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 } as Record<string, number>)[e.key];
+  const next = e.key === "Home" ? 0 : e.key === "End" ? radios.length - 1 : step ? (i + step + radios.length) % radios.length : -1;
+  if (next < 0) return;
+  e.preventDefault();
+  radios[next].focus();
+  radios[next].click();
+};
 
 export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -361,7 +376,7 @@ export default function App() {
                 Contrast {ratio.toFixed(1)}:1
               </span>
             </div>
-            <div className="grid grid-cols-6 sm:grid-cols-8 md:grid-cols-5 lg:grid-cols-6 gap-2" role="radiogroup" aria-label="Dark theme">
+            <div className="grid grid-cols-6 sm:grid-cols-8 md:grid-cols-5 lg:grid-cols-6 gap-2" role="radiogroup" onKeyDown={radioKeys} aria-label="Dark theme">
               {THEMES.map((t) => (
                 <button key={t.id} role="radio" aria-checked={themeId === t.id} aria-label={t.name} title={t.note ? `${t.name} — ${t.note}` : t.name} onClick={() => setThemeId(t.id)}
                   className={`swatch ${themeId === t.id ? "ring-2 ring-amber-300" : "ring-1 ring-white/10 hover:ring-white/30"}`} style={{ background: t.bg }}>
@@ -388,7 +403,7 @@ export default function App() {
           <div className="card flex flex-col gap-4">
             <div>
               <h2 className="section-title mb-2.5">Images</h2>
-              <div className="seg" role="radiogroup" aria-label="Image handling">
+              <div className="seg" role="radiogroup" onKeyDown={radioKeys} aria-label="Image handling">
                 <button role="radio" aria-checked={imageMode === "smart"} onClick={() => setImageMode("smart")} className={imageMode === "smart" ? "on" : ""}>Smart</button>
                 <button role="radio" aria-checked={imageMode === "keep"} onClick={() => setImageMode("keep")} className={imageMode === "keep" ? "on" : ""}>Keep original</button>
               </div>
@@ -398,7 +413,7 @@ export default function App() {
             </div>
             <div>
               <h2 className="section-title mb-2.5">Cover <span className="font-normal text-zinc-400">(PDF)</span></h2>
-              <div className="seg !grid-cols-3" role="radiogroup" aria-label="Cover pages">
+              <div className="seg !grid-cols-3" role="radiogroup" onKeyDown={radioKeys} aria-label="Cover pages">
                 {COVER_MODES.map((c) => (
                   <button key={c.id} role="radio" aria-checked={cover === c.id} onClick={() => setCover(c.id)} className={cover === c.id ? "on" : ""}>{c.label}</button>
                 ))}
@@ -644,7 +659,7 @@ function Preview({ job, renderer, renderGen, cover, onPageMode, onLocked }: {
       {count > 0 && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 border-b border-white/5">
           <span className="text-xs text-zinc-400">This page</span>
-          <div className="seg !grid-cols-3 min-w-[15rem]" role="radiogroup" aria-label={`Conversion for page ${page + 1}`}>
+          <div className="seg !grid-cols-3 min-w-[15rem]" role="radiogroup" onKeyDown={radioKeys} aria-label={`Conversion for page ${page + 1}`}>
             {(["auto", "keep", "invert"] as const).map((m) => (
               <button key={m} role="radio" aria-checked={pageMode === m} onClick={() => onPageMode(page + 1, m, m === defaultPageMode(page + 1, count, cover))} className={pageMode === m ? "on" : ""}
                 title={m === "auto" ? "Detect automatically" : m === "keep" ? "Leave this page unchanged (e.g. covers, photos)" : "Force full dark conversion"}>
