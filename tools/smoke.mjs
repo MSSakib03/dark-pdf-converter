@@ -57,6 +57,15 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("sh gradient remapped", (out.report.stats.shadingsRemapped ?? 0) === 1);
 }
 
+// 1b. white text on a dark table header keeps its colour (the dark header is kept as designed)
+{
+  const input = makePdf([{ content: "0.12 0.22 0.39 rg 20 200 260 40 re f BT /F1 20 Tf 1 g 30 212 Td (Header) Tj ET" }]);
+  const page = mupdf.Document.openDocument(run(input).bytes, "application/pdf").loadPage(0);
+  let col = null;
+  page.toStructuredText().walk({ onChar(c, o, f, s, q, color) { col ??= color; } });
+  check("white text on a dark header stays white", !!col && Math.min(...col) > 0.97, JSON.stringify(col));
+}
+
 // 2. scanned page: a full-page greyish image with dark marks, and an invisible OCR text layer
 {
   const w = 300, h = 300, px = new Uint8Array(w * h * 3);
