@@ -217,7 +217,7 @@ const PATH_OPS = new Set(["m", "l", "c", "v", "y", "h", "re", "W", "W*"]);
 const PAINT_OPS = new Set(["f", "F", "f*", "B", "B*", "b", "b*", "S", "s", "n"]);
 
 /**
- * @param ctx { mapper, doc, regions, imageRegions, stats, formCache, patternCache, readStream, toBytes }
+ * @param ctx { mapper, doc, regions, stats, formCache, patternCache, readStream, toBytes, convertImage }
  */
 export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = false) {
   const instrs = tokenize(src);
@@ -428,13 +428,21 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         const obj = R(xo);
         const sub = obj.get("Subtype").asName();
         if (sub === "Image") {
-          if (obj.get("ImageMask").toString() === "true") paintFill("fill");
-          const reg = ctx.imageRegions.get(xo.isIndirect() ? xo.asIndirect() : -1);
-          if (reg) { // unit square -> device space bbox, with pixel sampler for text backdrop
+          if (obj.get("ImageMask").toString() === "true") { paintFill("fill"); out.push(ins); break; }
+          // converted copy (made on first use), drawn under a new name: the original image and every
+          // other page or form that uses it stay unchanged
+          const conv = ctx.analyze || !ctx.convertImage ? null : ctx.convertImage(xo);
+          if (conv) { // unit square -> device space bbox, with pixel sampler for text backdrop
             const m = gs.ctm; const pts = [apply(m, 0, 0), apply(m, 1, 0), apply(m, 0, 1), apply(m, 1, 1)];
             const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
             const inv = invert(m);
-            regions.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), sample: (x, y) => { const [u, v] = apply(inv, x, y); return reg.sample(u, 1 - v); } });
+            regions.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), sample: (x, y) => { const [u, v] = apply(inv, x, y); return conv.sample(u, 1 - v); } });
+          }
+          if (conv?.newRef) {
+            const nn = name + "_dkI";
+            R(resources.get("XObject")).put(nn, conv.newRef);
+            out.push({ op: "Do", operands: [{ type: "name", raw: nameToken(nn), value: nn }] });
+            break;
           }
         } else if (sub === "Form") {
           // Copy-on-write: the converted form is a new object under a new name. The original may also

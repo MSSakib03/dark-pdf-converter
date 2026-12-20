@@ -83,6 +83,22 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("cancel", threw === "cancelled");
 }
 
+// 3b. two pages share one resources dictionary (common in generated PDFs): keeping the first page
+//     must not change its image, while the second page's copy of the image is converted
+{
+  const w = 100, h = 100, pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], false);
+  const px = pix.getPixels();
+  for (let i = 0; i < w * h; i++) { const y = (i / w) | 0; px.fill(y > 45 && y < 55 ? 0 : 255, i * 3, i * 3 + 3); }
+  const doc = new mupdf.PDFDocument();
+  const res = doc.newDictionary(), xo = doc.newDictionary();
+  xo.put("Im1", doc.addImage(new mupdf.Image(pix))); res.put("XObject", xo);
+  const shared = doc.addObject(res);
+  for (let k = 0; k < 2; k++) doc.insertPage(-1, doc.addPage([0, 0, 300, 300], 0, shared, "q 200 0 0 200 50 50 cm /Im1 Do Q"));
+  const out = run(doc.saveToBuffer("compress=yes").asUint8Array().slice(), { cover: "keep-front" });
+  check("kept page keeps a shared image", luma(pixel(out.bytes, 0, 60, 60)) > 240, JSON.stringify(pixel(out.bytes, 0, 60, 60)));
+  check("converted page converts the shared image", luma(pixel(out.bytes, 1, 60, 60)) < 60, JSON.stringify(pixel(out.bytes, 1, 60, 60)));
+}
+
 // 4. DOCX: page colour, default text colour in schema order, w14 text fill
 {
   const enc = new TextEncoder(), dec = new TextDecoder();

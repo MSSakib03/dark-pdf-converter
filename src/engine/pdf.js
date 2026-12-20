@@ -85,72 +85,67 @@ export function convertPdf(mupdf, input, options) {
       for (const k of ["OP", "op"]) if (g.get(k).toString() === "true") { g.put(k, false); stats.overprintOff = (stats.overprintOff ?? 0) + 1; }
     });
   };
-  const ctx = { mapper, doc, stats, formCache: new Map(), patternCache: new Map(), imageRegions: new Map(), regions: [], readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint };
+  const ctx = { mapper, doc, stats, formCache: new Map(), patternCache: new Map(), regions: [], readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint, convertImage: (ref) => convertImage(ref) };
   const replaced = new Map();
   const pageReports = [];
   let scanMode = false;
   let invertMode = false;
 
-  function processImages(res, seen) {
-    if (!res || res.isNull()) return;
-    const xo = res.get("XObject");
-    if (!xo.isDictionary()) return;
-    xo.forEach((ref, key) => {
-      if (!ref.isIndirect()) return;
-      const num = ref.asIndirect();
-      const obj = ref; // never resolve(): it breaks stream objects on save (see rewrite.js)
-      const sub = obj.get("Subtype").asName();
-      if (sub === "Form") { if (!seen.has(num)) { seen.add(num); processImages(obj.get("Resources"), seen); } return; }
-      if (sub !== "Image" || obj.get("ImageMask").toString() === "true") return;
-      if (!replaced.has(num)) {
-        const img = doc.loadImage(ref);
-        let pix = img.toPixmap();
-        free(img);
-        if (pix.getColorSpace()?.getName?.() !== "DeviceRGB" || pix.getNumberOfComponents() !== 3) {
-          const rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true);
-          free(pix);
-          pix = rgb;
-        }
-        const w = pix.getWidth(), h = pix.getHeight(), nc = pix.getStride() / w;
-        const px = pix.getPixels();
-        let cls;
-        if (scanMode) cls = "scan";
-        else if (invertMode) cls = "diagram";
-        else if (imageMode === "keep") cls = "photo";
-        else cls = classify(px, w, h, nc).cls;
-        let sampler, newRef = null;
-        if (cls === "scan") {
-          processScan(px, w, h, nc, mapper, lut, IMG.lutApply);
-          const ni = new mupdf.Image(pix.asJPEG(82));
-          newRef = doc.addImage(ni);
-          free(ni);
-          sampler = () => ({ color: mapper.bg, changed: true });
-        } else if (cls !== "photo") {
-          sampler = transform(px, w, h, nc, cls, lut);
-          const wasJpeg = /DCTDecode/.test(obj.get("Filter").toString());
-          const ni = wasJpeg ? new mupdf.Image(pix.asJPEG(88)) : new mupdf.Image(pix);
-          newRef = doc.addImage(ni);
-          free(ni);
-          const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
-          // an explicit stencil mask (a stream) still fits the new image; a colour-key mask (an array of
-          // sample ranges) does not, because the colours have changed
-          const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
-        } else {
-          sampler = transform(px, w, h, nc, "keep", lut);
-        }
-        free(pix);
-        // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
-        // smoothing and rendering intent
-        if (newRef) for (const k of ["OC", "StructParent", "Interpolate", "Intent", "Metadata", "Name", "ID"]) {
-          const v = obj.get(k); if (!v.isNull()) newRef.put(k, v);
-        }
-        replaced.set(num, { newRef, cls });
-        ctx.imageRegions.set(num, { sample: sampler });
-        if (newRef) ctx.imageRegions.set(newRef.asIndirect(), { sample: sampler });
-      }
-      const r = replaced.get(num);
-      if (r.newRef) xo.put(key, r.newRef);
-    });
+  /**
+   * Converted copy of an image XObject, made when a converted page (or a form on it) draws the image.
+   * The original stays as it is: the rewriter draws the copy under a new name, so a kept page, an
+   * already-dark page or a soft mask that uses the same image (even through a shared resources
+   * dictionary) is not changed, and images that the page does not draw are not processed at all.
+   * Returns { newRef, sample } (newRef null when the image is kept), or null for stencil masks.
+   */
+  function convertImage(ref) {
+    if (!ref.isIndirect() || ref.get("ImageMask").toString() === "true") return null;
+    const num = ref.asIndirect();
+    const cls0 = scanMode ? "scan" : invertMode ? "diagram" : imageMode === "keep" ? "photo" : "auto";
+    const key = num + "|" + cls0;
+    const hit = replaced.get(key);
+    if (hit) return hit;
+    const obj = ref; // never resolve(): it breaks stream objects on save (see rewrite.js)
+    const img = doc.loadImage(ref);
+    let pix = img.toPixmap();
+    free(img);
+    if (pix.getColorSpace()?.getName?.() !== "DeviceRGB" || pix.getNumberOfComponents() !== 3) {
+      const rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true);
+      free(pix);
+      pix = rgb;
+    }
+    const w = pix.getWidth(), h = pix.getHeight(), nc = pix.getStride() / w;
+    const px = pix.getPixels();
+    const cls = cls0 === "auto" ? classify(px, w, h, nc).cls : cls0;
+    let sample, newRef = null;
+    if (cls === "scan") {
+      processScan(px, w, h, nc, mapper, lut, IMG.lutApply);
+      const ni = new mupdf.Image(pix.asJPEG(82));
+      newRef = doc.addImage(ni);
+      free(ni);
+      sample = () => ({ color: mapper.bg, changed: true });
+    } else if (cls !== "photo") {
+      sample = transform(px, w, h, nc, cls, lut);
+      const wasJpeg = /DCTDecode/.test(obj.get("Filter").toString());
+      const ni = wasJpeg ? new mupdf.Image(pix.asJPEG(88)) : new mupdf.Image(pix);
+      newRef = doc.addImage(ni);
+      free(ni);
+      const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
+      // an explicit stencil mask (a stream) still fits the new image; a colour-key mask (an array of
+      // sample ranges) does not, because the colours have changed
+      const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
+    } else {
+      sample = transform(px, w, h, nc, "keep", lut);
+    }
+    free(pix);
+    // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
+    // smoothing and rendering intent
+    if (newRef) for (const k of ["OC", "StructParent", "Interpolate", "Intent", "Metadata", "Name", "ID"]) {
+      const v = obj.get(k); if (!v.isNull()) newRef.put(k, v);
+    }
+    const r = { newRef, sample };
+    replaced.set(key, r);
+    return r;
   }
 
   function pageLuma(i) {
@@ -206,7 +201,6 @@ export function convertPdf(mupdf, input, options) {
     if (!scanMode && !invertMode && darkFraction > 0.5) { free(page); pageReports.push({ page: i + 1, type: "already dark (kept)" }); continue; }
 
     onProgress({ page: i + 1, total: n, stage: scanMode ? "Processing scanned page" : "Converting page" });
-    processImages(res, new Set());
     const c = pobj.get("Contents");
     let src = "";
     if (c.isArray()) for (let k = 0; k < c.length; k++) src += readStream(c.get(k)) + "\n";
