@@ -16,6 +16,11 @@ const files = (given.length ? given : fs.existsSync("samples") ? fs.readdirSync(
   .filter((f) => fs.existsSync(f));
 if (!files.length) { console.error("No input files: put PDFs/DOCX in samples/ or pass them as arguments."); process.exit(2); }
 
+// the preview and per-page checks use the first PDF given (any name)
+const firstPdf = files.find((f) => /\.pdf$/i.test(f));
+if (!firstPdf) { console.error("The end-to-end check needs at least one PDF."); process.exit(2); }
+const previewButton = new RegExp("Preview (PDF )?" + path.basename(firstPdf).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+
 const browser = await chromium.launch();
 const errors = [];
 async function run(name, contextOpts) {
@@ -31,7 +36,7 @@ async function run(name, contextOpts) {
   await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 180_000 });
   console.log(`${name}: converted ${files.length} files in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   // preview of the first file (before/after)
-  await page.getByRole("button", { name: /Preview ch9.pdf/ }).click();
+  await page.getByRole("button", { name: previewButton }).click();
   await page.locator('img[alt="Converted page"]').waitFor({ timeout: 30_000 });
   await page.waitForTimeout(500);
   await page.screenshot({ path: path.join(outDir, `${name}-done.png`), fullPage: false });
@@ -46,7 +51,7 @@ async function run(name, contextOpts) {
   console.log(`${name}: downloads -> ${dl.join(", ")}`);
 
   // per-page override: keep page 1 unchanged, convert again, check the report
-  await page.getByRole("button", { name: /Preview ch9.pdf/ }).click();
+  await page.getByRole("button", { name: previewButton }).click();
   await page.getByRole("radio", { name: "Keep", exact: true }).click();
   await page.getByText("Press Convert to apply").waitFor({ timeout: 10_000 });
   await page.getByRole("button", { name: /^Convert/ }).click();
