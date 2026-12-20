@@ -217,7 +217,7 @@ const PATH_OPS = new Set(["m", "l", "c", "v", "y", "h", "re", "W", "W*"]);
 const PAINT_OPS = new Set(["f", "F", "f*", "B", "B*", "b", "b*", "S", "s", "n"]);
 
 /**
- * @param ctx { mapper, doc, regions, imageRegions, stats, formCache, patternCache, readStream, toBytes }
+ * @param ctx { mapper, doc, regions, stats, formCache, patternCache, readStream, toBytes, convertImage }
  */
 export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = false) {
   const instrs = tokenize(src);
@@ -263,7 +263,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) {
         if (r.keep) return { keep: true };
         if (r.sample) return r.sample(x, y); // { color, changed }
-        return { color: r.color, changed: true };
+        return { color: r.color, changed: r.changed !== false };
       }
     }
     return null; // page background
@@ -288,10 +288,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     }
     if (gs.fillPattern) {
       // Patterns over unchanged content (photo overlays) stay; otherwise remap the gradient stops.
-      if (unchanged(bd)) {
-        if (process.env.DEBUG_PATTERNS) console.error("pattern kept (unchanged backdrop)", gs.fillPattern, role, JSON.stringify(pathBox), JSON.stringify(bd));
-        emitPattern("fill", gs.fillPattern); return { keep: true };
-      }
+      if (unchanged(bd)) { emitPattern("fill", gs.fillPattern); return { keep: true }; }
       const back = bd ? bd.color : null;
       const pname = role === "text"
         ? remapPattern(ctx, resources, gs.fillPattern, "T", (c) => ctx.mapper.mapText(c, back))
@@ -299,7 +296,6 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       emitPattern("fill", pname || gs.fillPattern);
       // Unmappable patterns (tiling textures, sampled functions) are often translucent overlays:
       // do not register them as backdrop.
-      if (!pname && process.env.DEBUG_PATTERNS) console.error("pattern not remappable", gs.fillPattern, role, JSON.stringify(pathBox));
       return { mappedPattern: !!pname };
     }
     if (gs.fill === undefined || gs.fill === null) return null;
@@ -313,6 +309,8 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       const surface = pathBox && pathBox.x1 - pathBox.x0 >= 12 && pathBox.y1 - pathBox.y0 >= 12 &&
         (ctx.textPoints || []).some(([x, y]) => x >= pathBox.x0 && x <= pathBox.x1 && y >= pathBox.y0 && y <= pathBox.y1);
       rgb = surface ? ctx.mapper.mapSurface(gs.fill) : ctx.mapper.mapPaint(gs.fill);
+      // a dark surface kept as designed: text on it keeps its colour too (white stays white)
+      if (rgb === gs.fill) { emitRgb("fill", rgb); return { rgb, kept: true }; }
     }
     emitRgb("fill", rgb);
     return { rgb };
@@ -354,10 +352,10 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         else if (res.rgb && !pathOther) {
           for (const [x, y, w, h] of pathRects) {
             const p1 = apply(gs.ctm, x, y), p2 = apply(gs.ctm, x + w, y + h);
-            regions.push({ x0: Math.min(p1[0], p2[0]), y0: Math.min(p1[1], p2[1]), x1: Math.max(p1[0], p2[0]), y1: Math.max(p1[1], p2[1]), color: res.rgb });
+            regions.push({ x0: Math.min(p1[0], p2[0]), y0: Math.min(p1[1], p2[1]), x1: Math.max(p1[0], p2[0]), y1: Math.max(p1[1], p2[1]), color: res.rgb, changed: !res.kept });
           }
         } else if (res.rgb && (pathBox.x1 - pathBox.x0) * (pathBox.y1 - pathBox.y0) > 400) {
-          regions.push({ ...pathBox, color: res.rgb }); // e.g. rounded cards: bbox approximation
+          regions.push({ ...pathBox, color: res.rgb, changed: !res.kept }); // e.g. rounded cards: bbox approximation
         }
       }
       flushPath();
@@ -428,13 +426,21 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         const obj = R(xo);
         const sub = obj.get("Subtype").asName();
         if (sub === "Image") {
-          if (obj.get("ImageMask").toString() === "true") paintFill("fill");
-          const reg = ctx.imageRegions.get(xo.isIndirect() ? xo.asIndirect() : -1);
-          if (reg) { // unit square -> device space bbox, with pixel sampler for text backdrop
+          if (obj.get("ImageMask").toString() === "true") { paintFill("fill"); out.push(ins); break; }
+          // converted copy (made on first use), drawn under a new name: the original image and every
+          // other page or form that uses it stay unchanged
+          const conv = ctx.analyze || !ctx.convertImage ? null : ctx.convertImage(xo);
+          if (conv) { // unit square -> device space bbox, with pixel sampler for text backdrop
             const m = gs.ctm; const pts = [apply(m, 0, 0), apply(m, 1, 0), apply(m, 0, 1), apply(m, 1, 1)];
             const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
             const inv = invert(m);
-            regions.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), sample: (x, y) => { const [u, v] = apply(inv, x, y); return reg.sample(u, 1 - v); } });
+            regions.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), sample: (x, y) => { const [u, v] = apply(inv, x, y); return conv.sample(u, 1 - v); } });
+          }
+          if (conv?.newRef) {
+            const nn = name + "_dkI";
+            R(resources.get("XObject")).put(nn, conv.newRef);
+            out.push({ op: "Do", operands: [{ type: "name", raw: nameToken(nn), value: nn }] });
+            break;
           }
         } else if (sub === "Form") {
           // Copy-on-write: the converted form is a new object under a new name. The original may also

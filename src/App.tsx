@@ -70,6 +70,21 @@ const loadCustom = (): ThemeColors => {
   return { bg: "#1B1D22", text: "#E6E6E6" };
 };
 const reduceMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+/**
+ * Arrow keys in a radio group (ARIA pattern): move to the previous/next option and select it.
+ * Home/End go to the first/last option.
+ */
+const radioKeys = (e: React.KeyboardEvent<HTMLElement>) => {
+  const radios = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')];
+  const i = radios.indexOf(document.activeElement as HTMLElement);
+  if (i < 0) return;
+  const step = ({ ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 } as Record<string, number>)[e.key];
+  const next = e.key === "Home" ? 0 : e.key === "End" ? radios.length - 1 : step ? (i + step + radios.length) % radios.length : -1;
+  if (next < 0) return;
+  e.preventDefault();
+  radios[next].focus();
+  radios[next].click();
+};
 
 export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -99,6 +114,9 @@ export default function App() {
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
   const [autoRun, setAutoRun] = useState<string | null>(null); // job to convert as soon as possible
+  // the running batch: files finished in it and the settings it uses (for "converting 2 of 3")
+  const [runDone, setRunDone] = useState(0);
+  const runSettings = useRef<{ themeKey: string; cover: CoverMode; only?: string; tried: Set<string> } | null>(null);
 
   useEffect(() => { saveSetting("themeId", themeId); }, [themeId]);
   useEffect(() => { saveSetting("imageMode", imageMode); }, [imageMode]);
@@ -173,6 +191,8 @@ export default function App() {
     cancelRequested.current = false;
     const { theme: runTheme, imageMode: runImageMode, themeKey: runThemeKey, cover: runCover } = settings.current;
     const tried = new Set<string>();
+    runSettings.current = { themeKey: runThemeKey, cover: runCover, only, tried: new Set() };
+    setRunDone(0);
     try {
       while (!cancelRequested.current) {
         // a job is tried once per run and settings (a newly entered password counts as new settings)
@@ -181,6 +201,7 @@ export default function App() {
         if (!j) break;
         const key = jobKey(j, runThemeKey, runCover);
         tried.add(attempt(j));
+        runSettings.current.tried.add(j.id);
         setAutoRun((a) => (a === j.id ? null : a)); // picked up by this run: no second run for it
         // a cancelled job goes back to its previous state (a converted file keeps its last result, a
         // failed one its error)
@@ -198,6 +219,7 @@ export default function App() {
           else if (err.code === "cancelled") update(j.id, restore);
           else { update(j.id, { status: "error", error: err.message || "Conversion failed.", progress: undefined }); setAnnounce(`${j.file.name} could not be converted.`); }
         }
+        if (!cancelRequested.current) setRunDone((n) => n + 1);
       }
     } finally {
       running.current = false;
@@ -237,11 +259,14 @@ export default function App() {
   };
 
   const pendingCount = jobs.filter((j) => needsWork(j, jobKey(j))).length;
+  const lockedCount = jobs.filter((j) => j.status === "password").length; // waiting for a password
   const doneCount = jobs.filter(current).length;
   const outdatedCount = jobs.filter((j) => j.status === "done" && !current(j)).length;
   const unsaved = jobs.some((j) => j.result && !j.downloaded);
-  const runningIdx = jobs.findIndex((j) => j.status === "converting");
-  const runningJob = runningIdx >= 0 ? jobs[runningIdx] : null;
+  const runningJob = jobs.find((j) => j.status === "converting") ?? null;
+  // files of this batch: the finished ones, the one converting and those still waiting for it
+  const rs = runSettings.current;
+  const runWaiting = rs ? jobs.filter((j) => (!rs.only || j.id === rs.only) && !rs.tried.has(j.id) && needsWork(j, jobKey(j, rs.themeKey, rs.cover))).length : 0;
   const runPct = runningJob?.progress?.total ? Math.max(0, Math.round(((runningJob.progress.page - 1) / runningJob.progress.total) * 100)) : 0;
 
   // leaving the page during a conversion, or with results that were never saved, loses them
@@ -303,64 +328,13 @@ export default function App() {
           )}
           <p className="sr-only" role="status" aria-live="polite">{announce}</p>
 
-          <div className="card">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="section-title">Theme</h2>
-              <span className={`text-xs ${ratio >= 7 ? "text-emerald-300" : ratio >= 4.5 ? "text-zinc-400" : "text-amber-300"}`} title="Text contrast (WCAG)">
-                Contrast {ratio.toFixed(1)}:1
-              </span>
-            </div>
-            <div className="grid grid-cols-6 sm:grid-cols-8 md:grid-cols-5 lg:grid-cols-6 gap-2" role="radiogroup" aria-label="Dark theme">
-              {THEMES.map((t) => (
-                <button key={t.id} role="radio" aria-checked={themeId === t.id} aria-label={t.name} title={t.note ? `${t.name} — ${t.note}` : t.name} onClick={() => setThemeId(t.id)}
-                  className={`swatch ${themeId === t.id ? "ring-2 ring-amber-300" : "ring-1 ring-white/10 hover:ring-white/30"}`} style={{ background: t.bg }}>
-                  <span className="text-[13px] font-semibold" style={{ color: t.text }}>Aa</span>
-                  <span className="absolute bottom-1 left-1.5 right-1.5 h-1 rounded-full" style={{ background: t.link }} />
-                </button>
-              ))}
-              <button role="radio" aria-checked={themeId === "custom"} onClick={() => setThemeId("custom")} title="Custom colours" aria-label="Custom colours"
-                className={`swatch ${themeId === "custom" ? "ring-2 ring-amber-300" : "ring-1 ring-white/10 hover:ring-white/30"}`} style={{ background: custom.bg }}>
-                <Icon name="palette" className="size-4" style={{ color: custom.text }} />
-              </button>
-            </div>
-            <p className="mt-2 text-sm text-zinc-300">{themeId === "custom" ? "Custom" : THEMES.find((t) => t.id === themeId)?.name}
-              <span className="text-zinc-400">{themeId !== "custom" && THEMES.find((t) => t.id === themeId)?.note ? ` — ${THEMES.find((t) => t.id === themeId)?.note}` : ""}</span>
-            </p>
-            {themeId === "custom" && (
-              <div className="mt-3 grid grid-cols-2 gap-3">
-                <label className="field">Background<input type="color" value={custom.bg} onChange={(e) => setCustom({ ...custom, bg: e.target.value.toUpperCase() })} /></label>
-                <label className="field">Text<input type="color" value={custom.text} onChange={(e) => setCustom({ ...custom, text: e.target.value.toUpperCase() })} /></label>
-              </div>
-            )}
-          </div>
-
-          <div className="card flex flex-col gap-4">
-            <div>
-              <h2 className="section-title mb-2.5">Images</h2>
-              <div className="seg" role="radiogroup" aria-label="Image handling">
-                <button role="radio" aria-checked={imageMode === "smart"} onClick={() => setImageMode("smart")} className={imageMode === "smart" ? "on" : ""}>Smart</button>
-                <button role="radio" aria-checked={imageMode === "keep"} onClick={() => setImageMode("keep")} className={imageMode === "keep" ? "on" : ""}>Keep original</button>
-              </div>
-              <p className="mt-2 text-xs text-zinc-400 leading-relaxed">
-                {imageMode === "smart" ? "Diagrams and white backgrounds inside images turn dark; photos stay as they are." : "Images are left untouched (like Microsoft Word)."}
-              </p>
-            </div>
-            <div>
-              <h2 className="section-title mb-2.5">Cover <span className="font-normal text-zinc-400">(PDF)</span></h2>
-              <div className="seg !grid-cols-3" role="radiogroup" aria-label="Cover pages">
-                {COVER_MODES.map((c) => (
-                  <button key={c.id} role="radio" aria-checked={cover === c.id} onClick={() => setCover(c.id)} className={cover === c.id ? "on" : ""}>{c.label}</button>
-                ))}
-              </div>
-              <p className="mt-2 text-xs text-zinc-400 leading-relaxed">{COVER_MODES.find((c) => c.id === cover)?.hint} You can still choose any page's mode in the preview.</p>
-            </div>
-          </div>
-
+          {/* the files and the Convert button come right after the drop zone: on a phone they were below
+              every setting, a long scroll away from where the files were added */}
           {jobs.length > 0 && (
             <div className="card">
               <div className="flex items-center gap-2 mb-3">
                 <h2 className="section-title">Files</h2>
-                <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runningIdx + 1} of ${jobs.length}` : jobs.length}</span>
+                <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runDone + 1} of ${runDone + 1 + runWaiting}` : jobs.length}</span>
                 <div className="ml-auto flex items-center gap-1">
                   {doneCount > 1 && (
                     <button onClick={downloadAll} disabled={zipping} className="btn-ghost text-xs disabled:opacity-50" title={outdatedCount ? "Only files converted with the current settings are included" : undefined}>
@@ -387,12 +361,67 @@ export default function App() {
                   <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
                 ) : (
                   <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
-                    <Icon name="moon" className="size-4" /> {pendingCount === 0 ? "All converted" : `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()}
+                    <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
+                      : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "All converted"}
                   </button>
                 )}
               </div>
             </div>
           )}
+
+          <div className="card">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="section-title">Theme</h2>
+              <span className={`text-xs ${ratio >= 7 ? "text-emerald-300" : ratio >= 4.5 ? "text-zinc-400" : "text-amber-300"}`} title="Text contrast (WCAG)">
+                Contrast {ratio.toFixed(1)}:1
+              </span>
+            </div>
+            <div className="grid grid-cols-6 sm:grid-cols-8 md:grid-cols-5 lg:grid-cols-6 gap-2" role="radiogroup" onKeyDown={radioKeys} aria-label="Dark theme">
+              {THEMES.map((t) => (
+                <button key={t.id} role="radio" aria-checked={themeId === t.id} aria-label={t.name} title={t.note ? `${t.name} — ${t.note}` : t.name} onClick={() => setThemeId(t.id)}
+                  className={`swatch ${themeId === t.id ? "ring-2 ring-amber-300" : "ring-1 ring-white/10 hover:ring-white/30"}`} style={{ background: t.bg }}>
+                  <span className="text-[13px] font-semibold" style={{ color: t.text }}>Aa</span>
+                  <span className="absolute bottom-1 left-1.5 right-1.5 h-1 rounded-full" style={{ background: t.link }} />
+                </button>
+              ))}
+              <button role="radio" aria-checked={themeId === "custom"} onClick={() => setThemeId("custom")} title="Custom colours" aria-label="Custom colours"
+                className={`swatch ${themeId === "custom" ? "ring-2 ring-amber-300" : "ring-1 ring-white/10 hover:ring-white/30"}`} style={{ background: custom.bg }}>
+                <Icon name="palette" className="size-4" style={{ color: custom.text }} />
+              </button>
+            </div>
+            <p className="mt-2 text-sm text-zinc-300">{themeId === "custom" ? "Custom" : THEMES.find((t) => t.id === themeId)?.name}
+              <span className="text-zinc-400">{themeId !== "custom" && THEMES.find((t) => t.id === themeId)?.note ? ` — ${THEMES.find((t) => t.id === themeId)?.note}` : ""}</span>
+            </p>
+            {themeId === "custom" && (
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                <label className="field">Background<input type="color" value={custom.bg} onChange={(e) => setCustom({ ...custom, bg: e.target.value.toUpperCase() })} /></label>
+                <label className="field">Text<input type="color" value={custom.text} onChange={(e) => setCustom({ ...custom, text: e.target.value.toUpperCase() })} /></label>
+              </div>
+            )}
+          </div>
+
+          <div className="card flex flex-col gap-4">
+            <div>
+              <h2 className="section-title mb-2.5">Images</h2>
+              <div className="seg" role="radiogroup" onKeyDown={radioKeys} aria-label="Image handling">
+                <button role="radio" aria-checked={imageMode === "smart"} onClick={() => setImageMode("smart")} className={imageMode === "smart" ? "on" : ""}>Smart</button>
+                <button role="radio" aria-checked={imageMode === "keep"} onClick={() => setImageMode("keep")} className={imageMode === "keep" ? "on" : ""}>Keep original</button>
+              </div>
+              <p className="mt-2 text-xs text-zinc-400 leading-relaxed">
+                {imageMode === "smart" ? "Diagrams and white backgrounds inside images turn dark; photos stay as they are." : "Images are left untouched (like Microsoft Word)."}
+              </p>
+            </div>
+            <div>
+              <h2 className="section-title mb-2.5">Cover <span className="font-normal text-zinc-400">(PDF)</span></h2>
+              <div className="seg !grid-cols-3" role="radiogroup" onKeyDown={radioKeys} aria-label="Cover pages">
+                {COVER_MODES.map((c) => (
+                  <button key={c.id} role="radio" aria-checked={cover === c.id} onClick={() => setCover(c.id)} className={cover === c.id ? "on" : ""}>{c.label}</button>
+                ))}
+              </div>
+              <p className="mt-2 text-xs text-zinc-400 leading-relaxed">{COVER_MODES.find((c) => c.id === cover)?.hint} You can still choose any page's mode in the preview.</p>
+            </div>
+          </div>
+
         </section>
 
         <section ref={previewRef} className="min-w-0 scroll-mt-16 md:sticky md:top-[4.75rem] md:self-start">
@@ -630,7 +659,7 @@ function Preview({ job, renderer, renderGen, cover, onPageMode, onLocked }: {
       {count > 0 && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 border-b border-white/5">
           <span className="text-xs text-zinc-400">This page</span>
-          <div className="seg !grid-cols-3 min-w-[15rem]" role="radiogroup" aria-label={`Conversion for page ${page + 1}`}>
+          <div className="seg !grid-cols-3 min-w-[15rem]" role="radiogroup" onKeyDown={radioKeys} aria-label={`Conversion for page ${page + 1}`}>
             {(["auto", "keep", "invert"] as const).map((m) => (
               <button key={m} role="radio" aria-checked={pageMode === m} onClick={() => onPageMode(page + 1, m, m === defaultPageMode(page + 1, count, cover))} className={pageMode === m ? "on" : ""}
                 title={m === "auto" ? "Detect automatically" : m === "keep" ? "Leave this page unchanged (e.g. covers, photos)" : "Force full dark conversion"}>
@@ -645,7 +674,7 @@ function Preview({ job, renderer, renderGen, cover, onPageMode, onLocked }: {
       <div ref={box} className="bg-[#0b0c0e] p-3 sm:p-5">
         {err && <p className="text-sm text-rose-300">{err}</p>}
         {!err && imgs.a && (imgs.b ? <Compare before={imgs.a} after={imgs.b} ratio={imgs.ratio ?? 1.4} fit={!expanded} />
-          : <img src={imgs.a} alt={`Page ${page + 1}`} className="mx-auto max-w-full rounded shadow-2xl" style={expanded ? undefined : { maxHeight: "calc(100dvh - 11rem)" }} />)}
+          : <img src={imgs.a} alt={`Page ${page + 1}`} className="mx-auto max-w-full rounded shadow-2xl" style={expanded ? undefined : { maxHeight: "var(--fit-h)" }} />)}
         {!err && !imgs.a && <div className="aspect-[3/4] max-h-[70vh] mx-auto rounded bg-white/[0.03] motion-safe:animate-pulse" />}
         {!job.result && imgs.a && <p className="mt-3 text-center text-xs text-zinc-400">Press <b>Convert</b> to see the dark version.</p>}
       </div>

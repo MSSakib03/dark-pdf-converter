@@ -1,0 +1,158 @@
+// Annotations of a converted page: comments, shapes, stamps, highlights and form fields.
+//
+// An annotation is drawn from its appearance stream (/AP), which is separate from the page content,
+// so it needs its own conversion: otherwise typed comments keep black text (invisible on the dark
+// page), white boxes and form fields stay bright white, and highlights (Multiply blend) vanish.
+//
+// - Appearance streams are rewritten like forms and stored as new objects (the original stays for
+//   any kept page that shares it).
+// - Multiply/Darken appearances (highlights, highlighter pens) are drawn with Screen instead, with
+//   colours chosen so that the band is a dimmed tint of the original colour and the light text
+//   underneath stays light.
+// - What a viewer uses to redraw an annotation (/DA text colour, form-field /MK colours, FreeText
+//   /DS style) is mapped too, so an edited form field keeps the dark look.
+
+import { rewriteStream, copyDict } from "./rewrite.js";
+import { tokenize } from "./tokenizer.js";
+
+const IDENT = [1, 0, 0, 1, 0, 0];
+const SKIP = new Set(["Link", "Popup"]);
+const DARKEN = new Set(["Multiply", "Darken", "ColorBurn"]);
+
+/** Colour components of an annotation array (/C, /MK BG...) -> rgb, or null. */
+function arrayRgb(arr) {
+  if (!arr?.isArray?.()) return null;
+  const v = [...Array(arr.length).keys()].map((i) => arr.get(i).asNumber());
+  if (v.length === 1) return [v[0], v[0], v[0]];
+  if (v.length === 3) return v;
+  if (v.length === 4) return [(1 - v[0]) * (1 - v[3]), (1 - v[1]) * (1 - v[3]), (1 - v[2]) * (1 - v[3])];
+  return null;
+}
+const f4 = (v) => (Math.round(v * 10000) / 10000).toString();
+
+/**
+ * @param pobj the page object
+ * @param env { doc, mapper, ctx (rewriter context), readStream, stats, acroDA (AcroForm /DA string or null) }
+ */
+export function convertAnnotations(pobj, env) {
+  const annots = pobj.get("Annots");
+  if (!annots.isArray()) return 0;
+  const { doc, mapper } = env;
+  let count = 0;
+
+  // Screen blend: result = 1 - (1 - backdrop)(1 - C). Choosing C so that the page background turns
+  // into a dimmed tint D of the original colour keeps light text light and makes the band visible.
+  const screenColor = (rgb) => mapper.bg.map((b, i) => {
+    const d = b + (rgb[i] - b) * 0.4;
+    return Math.min(1, Math.max(0, 1 - (1 - d) / Math.max(0.05, 1 - b)));
+  });
+  const screenMapper = { ...mapper, mapPaint: screenColor, mapSurface: screenColor, mapText: (c) => screenColor(c) };
+
+  const mapDA = (da) => {
+    // "/Helv 12 Tf 0 g" -> the same with the colour operator replaced by the mapped text colour
+    const ins = tokenize(da);
+    let rgb = null;
+    const kept = [];
+    for (const x of ins) {
+      const n = x.operands.filter((o) => o.type === "number").map((o) => o.value);
+      if (x.op === "g" && n.length === 1) rgb = [n[0], n[0], n[0]];
+      else if (x.op === "rg" && n.length === 3) rgb = n;
+      else if (x.op === "k" && n.length === 4) rgb = [(1 - n[0]) * (1 - n[3]), (1 - n[1]) * (1 - n[3]), (1 - n[2]) * (1 - n[3])];
+      else { kept.push(x.operands.map((o) => o.raw).concat(x.op).join(" ")); continue; }
+    }
+    const m = mapper.mapText(rgb ?? [0, 0, 0], null);
+    return kept.concat(`${m.map(f4).join(" ")} rg`).join(" ");
+  };
+
+  const cache = env.ctx.annotCache ?? (env.ctx.annotCache = new Map());
+  /** Converted copy of one appearance stream (indirect reference). */
+  const convertAppearance = (ref) => {
+    if (!ref.isIndirect() || !ref.isStream()) return ref;
+    const num = ref.asIndirect();
+    if (cache.has(num)) return cache.get(num);
+    let res = ref.get("Resources");
+    // appearance with a Multiply-like blend: copy its graphics states with Screen instead
+    let screen = false;
+    if (res.isDictionary()) {
+      const eg = res.get("ExtGState");
+      if (eg.isDictionary()) {
+        const blends = [];
+        eg.forEach((g, k) => {
+          if (!g.isDictionary()) return;
+          const bm = g.get("BM");
+          const names = bm.isArray() ? [...Array(bm.length).keys()].map((i) => bm.get(i).asName?.()) : [bm.asName?.()];
+          if (names.some((x) => DARKEN.has(x))) blends.push(k);
+        });
+        if (blends.length) {
+          screen = true;
+          res = copyDict(doc, res);
+          const neg = copyDict(doc, eg);
+          for (const k of blends) { const ng = copyDict(doc, eg.get(k)); ng.put("BM", doc.newName("Screen")); neg.put(k, doc.addObject(ng)); }
+          res.put("ExtGState", doc.addObject(neg));
+        }
+      }
+    }
+    const sctx = { ...env.ctx, regions: [], textPoints: [], analyze: false, ...(screen ? { mapper: screenMapper, patternCache: new Map(), formCache: new Map() } : {}) };
+    // an appearance starts with the default graphics state (black): not inherited from the page
+    const body = rewriteStream(env.readStream(ref), res.isNull() ? null : res, sctx, IDENT, false);
+    const nd = copyDict(doc, ref, ["Length", "Filter", "DecodeParms", "Group", "Resources"]);
+    if (!res.isNull()) nd.put("Resources", res);
+    const grp = ref.get("Group");
+    if (grp.isDictionary()) nd.put("Group", copyDict(doc, grp));
+    const nref = doc.addStream(env.ctx.toBytes(body), nd);
+    env.ctx.rgbGroup?.(nref);
+    if (!res.isNull()) env.ctx.noOverprint?.(res);
+    cache.set(num, nref);
+    return nref;
+  };
+
+  for (let k = 0; k < annots.length; k++) {
+    const a = annots.get(k);
+    if (!a.isDictionary()) continue;
+    const sub = a.get("Subtype").isName() ? a.get("Subtype").asName() : "";
+    if (SKIP.has(sub)) continue;
+
+    const ap = a.get("AP");
+    if (ap.isDictionary()) {
+      const nap = doc.newDictionary();
+      ap.forEach((v, key) => {
+        if (v.isIndirect() && v.isStream()) nap.put(key, convertAppearance(v));
+        else if (v.isDictionary()) { // appearance states (check boxes, radio buttons)
+          const states = doc.newDictionary();
+          v.forEach((sv, sk) => states.put(sk, sv.isIndirect() && sv.isStream() ? convertAppearance(sv) : sv));
+          nap.put(key, states);
+        } else nap.put(key, v);
+      });
+      a.put("AP", nap);
+      count++;
+    }
+
+    // what viewers use to redraw the annotation (form fields when edited, FreeText comments)
+    if (sub === "Widget" || sub === "FreeText") {
+      let da = null;
+      for (let o = a, d = 0; o && o.isDictionary() && d < 10; o = o.get("Parent"), d++) { const v = o.get("DA"); if (v.isString()) { da = v.asString(); break; } }
+      da ??= env.acroDA;
+      if (da) a.put("DA", doc.newString(mapDA(da)));
+      const ds = a.get("DS");
+      if (ds.isString()) {
+        a.put("DS", doc.newString(ds.asString().replace(/color\s*:\s*#([0-9a-f]{6})/gi, (_, h) => {
+          const m = mapper.mapText([0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255), null);
+          return "color:#" + m.map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
+        })));
+      }
+    }
+    const mk = a.get("MK");
+    if (mk.isDictionary()) {
+      const nmk = copyDict(doc, mk);
+      for (const key of ["BG", "BC"]) {
+        const rgb = arrayRgb(mk.get(key));
+        if (!rgb) continue;
+        const arr = doc.newArray();
+        (key === "BG" ? mapper.mapSurface(rgb) : mapper.mapPaint(rgb)).forEach((v) => arr.push(v));
+        nmk.put(key, arr);
+      }
+      a.put("MK", nmk);
+    }
+  }
+  return count;
+}

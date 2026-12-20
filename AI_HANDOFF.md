@@ -86,6 +86,7 @@ src/
   engine/
     pdf.js        convertPdf(mupdf, bytes, {theme, password, imageMode, pageModes, onProgress}) -> {bytes, report}
                   page analyser (digital / scanned / already-dark), image processing, saving, warnings
+    annots.js     annotation appearance streams, highlights (Screen blend), form-field /DA and /MK
     rewrite.js    content-stream rewriter: graphics-state tracking, lazy colour emission, path buffering,
                   backdrop model, shading/gradient remapping, dark "surfaces", two-pass analysis
     tokenizer.js  binary-safe content-stream lexer/serializer (inline images, dicts, arrays, strings)
@@ -116,7 +117,8 @@ DEVLOG.md         development log with all measurements and decisions
   Text over unchanged content (photos, overlays) keeps its colour. Dark containers that carry light text keep their colour.
   A dark background rectangle is inserted under each page. Fonts, text positions, links and bookmarks are untouched.
 - **Already-dark pages** (> 50 % dark pixels at 20 dpi) are left as they are.
-- **Images:** diagrams are fully remapped; "photo-on-paper" images get only their paper area (plus text drawn on it)
+- **Images:** converted when a converted page draws them, and drawn under a new name (the original stays for kept
+  pages and soft masks); diagrams are fully remapped; "photo-on-paper" images get only their paper area (plus text drawn on it)
   remapped; photos are kept. Detection uses border-connected paper, morphological opening and textured components.
 - **Scanned pages** (one image >= 85 % of the page, no visible text, paper not pure white): paper/illumination map ->
   normalisation -> ink alpha -> despeckle (small *and* pale components) -> theme LUT. Coloured ink keeps its hue.
@@ -184,7 +186,7 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 - DOCX -> dark PDF is not supported in the browser (dark DOCX is produced instead).
 - Faded halftone photos inside scanned *text* pages are not always detected (users can set the page to Keep).
 - Very large scanned books may run out of memory on low-RAM phones.
-- Not handled yet: annotation appearance streams, blend modes (e.g. Multiply highlights), Type3 glyph colours,
+- Not handled yet: blend modes in page content (annotation highlights are handled), Type3 glyph colours,
   tiling patterns, sampled-function (type 0/4) and mesh (4-7) shadings, inline images (BI/ID/EI), exact
   Separation/DeviceN tint transforms. Pages with tens of thousands of objects are slow (backdrop lookups are linear).
 - The dark copy of a password-protected PDF has no password (a warning says so).
@@ -193,8 +195,8 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 
 ## 9. Backlog (priority order)
 
-1. **Annotations and highlights:** remap annotation appearance streams (`/AP`), handle Multiply-blend highlights so they
-   stay visible on dark backgrounds.
+1. ~~Annotations and highlights~~ (done 2026-12-20, `src/engine/annots.js`). Annotations without an appearance
+   stream (drawn by the viewer itself) are still left as they are.
 2. **Transparency groups / blend modes** in content streams (ExtGState `BM`, soft masks) without breaking masks.
 3. **Memory on phones:** process scanned pages in tiles or downscale when `navigator.deviceMemory` is low; show a warning
    before converting very large files.

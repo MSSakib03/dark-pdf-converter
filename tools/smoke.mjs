@@ -57,6 +57,15 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("sh gradient remapped", (out.report.stats.shadingsRemapped ?? 0) === 1);
 }
 
+// 1b. white text on a dark table header keeps its colour (the dark header is kept as designed)
+{
+  const input = makePdf([{ content: "0.12 0.22 0.39 rg 20 200 260 40 re f BT /F1 20 Tf 1 g 30 212 Td (Header) Tj ET" }]);
+  const page = mupdf.Document.openDocument(run(input).bytes, "application/pdf").loadPage(0);
+  let col = null;
+  page.toStructuredText().walk({ onChar(c, o, f, s, q, color) { col ??= color; } });
+  check("white text on a dark header stays white", !!col && Math.min(...col) > 0.97, JSON.stringify(col));
+}
+
 // 2. scanned page: a full-page greyish image with dark marks, and an invisible OCR text layer
 {
   const w = 300, h = 300, px = new Uint8Array(w * h * 3);
@@ -83,6 +92,44 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("cancel", threw === "cancelled");
 }
 
+// 3b. two pages share one resources dictionary (common in generated PDFs): keeping the first page
+//     must not change its image, while the second page's copy of the image is converted
+{
+  const w = 100, h = 100, pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], false);
+  const px = pix.getPixels();
+  for (let i = 0; i < w * h; i++) { const y = (i / w) | 0; px.fill(y > 45 && y < 55 ? 0 : 255, i * 3, i * 3 + 3); }
+  const doc = new mupdf.PDFDocument();
+  const res = doc.newDictionary(), xo = doc.newDictionary();
+  xo.put("Im1", doc.addImage(new mupdf.Image(pix))); res.put("XObject", xo);
+  const shared = doc.addObject(res);
+  for (let k = 0; k < 2; k++) doc.insertPage(-1, doc.addPage([0, 0, 300, 300], 0, shared, "q 200 0 0 200 50 50 cm /Im1 Do Q"));
+  const out = run(doc.saveToBuffer("compress=yes").asUint8Array().slice(), { cover: "keep-front" });
+  check("kept page keeps a shared image", luma(pixel(out.bytes, 0, 60, 60)) > 240, JSON.stringify(pixel(out.bytes, 0, 60, 60)));
+  check("converted page converts the shared image", luma(pixel(out.bytes, 1, 60, 60)) < 60, JSON.stringify(pixel(out.bytes, 1, 60, 60)));
+}
+
+// 3c. annotations: a typed comment must not stay black, a white box must not stay white, a highlight
+//     (Multiply blend) must stay visible, and the page that is kept keeps its annotations
+{
+  const doc = mupdf.Document.openDocument(makePdf([{ content: "BT /F1 20 Tf 0 g 30 250 Td (Marked) Tj ET" }]), "application/pdf");
+  const page = doc.loadPage(0);
+  const hl = page.createAnnotation("Highlight"); hl.setColor([1, 1, 0]); hl.setQuadPoints([[28, 25, 120, 25, 28, 55, 120, 55]]); hl.update();
+  const ft = page.createAnnotation("FreeText"); ft.setRect([30, 140, 250, 190]); ft.setContents("Comment"); ft.setDefaultAppearance("Helv", 14, [0, 0, 0]); ft.update();
+  const sq = page.createAnnotation("Square"); sq.setRect([200, 220, 280, 280]); sq.setColor([1, 0, 0]); sq.setInteriorColor([1, 1, 1]); sq.update();
+  const input = doc.saveToBuffer("compress=yes").asUint8Array().slice();
+  const out = run(input);
+  // brightest pixel inside the comment box: its text
+  const pix = mupdf.Document.openDocument(out.bytes, "application/pdf").loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true);
+  let brightest = 0;
+  for (let y = 300 - 190; y < 300 - 140; y++) for (let x = 30; x < 250; x++) { const i = (y * pix.getWidth() + x) * 3; brightest = Math.max(brightest, luma([...pix.getPixels().subarray(i, i + 3)])); }
+  check("comment text is light", brightest > 200, String(Math.round(brightest)));
+  check("white annotation box is dark", luma(pixel(out.bytes, 0, 240, 50)) < 80, JSON.stringify(pixel(out.bytes, 0, 240, 50)));
+  const band = luma(pixel(out.bytes, 0, 115, 260));
+  check("highlight stays visible", band > 60 && band < 180, JSON.stringify(pixel(out.bytes, 0, 115, 260)));
+  const kept = run(input, { cover: "keep-front" });
+  check("kept page keeps its annotations", luma(pixel(kept.bytes, 0, 240, 50)) > 240);
+}
+
 // 4. DOCX: page colour, default text colour in schema order, w14 text fill
 {
   const enc = new TextEncoder(), dec = new TextDecoder();
@@ -98,6 +145,21 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("docx page colour replaced", !doc.includes('<w:background w:color="FFFFFF"'), doc.match(/<w:background[^>]*>/)?.[0]);
   check("docx default colour after rFonts", /<w:rFonts[^>]*\/><w:color /.test(styles), styles.match(/<w:rPr>.*<\/w:rPr>/)?.[0]);
   check("docx w14 text fill mapped", !doc.includes('w14:val="000000"'));
+}
+
+// 4b. DOCX tables: white text on a dark header cell stays white on the kept fill; black text on a
+//     light cell turns light while the cell turns dark
+{
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  const cell = (fill, color, text) => `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${fill}"/></w:tcPr><w:p><w:r><w:rPr><w:color w:val="${color}"/></w:rPr><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+  const files = {
+    "word/document.xml": enc.encode(`<w:document ${W}><w:body><w:tbl><w:tr>${cell("1F3864", "FFFFFF", "Head")}${cell("D9E2F3", "000000", "Body")}</w:tr></w:tbl></w:body></w:document>`),
+  };
+  const doc = dec.decode(fflate.unzipSync(convertDocx(mupdf, fflate, fflate.zipSync(files), { theme }).bytes)["word/document.xml"]);
+  check("docx dark header keeps fill and white text", /w:fill="1F3864"\/><\/w:tcPr><w:p><w:r><w:rPr><w:color w:val="FFFFFF"/.test(doc), doc.match(/<w:tc>.*?Head/)?.[0]);
+  const body = /w:fill="([0-9A-F]{6})"\/><\/w:tcPr><w:p><w:r><w:rPr><w:color w:val="([0-9A-F]{6})"\/><\/w:rPr><w:t>Body/.exec(doc);
+  check("docx light cell turns dark with light text", !!body && parseInt(body[1].slice(0, 2), 16) < 90 && parseInt(body[2].slice(0, 2), 16) > 200, body?.slice(1).join(" "));
 }
 
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");

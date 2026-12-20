@@ -1,6 +1,12 @@
 @import "tailwindcss";
 
-:root { color-scheme: dark; }
+:root {
+  color-scheme: dark;
+  /* height a previewed page may take to fit on screen: the viewport minus the sticky header, the
+     preview's two toolbars, its padding and the margin below (the toolbars were not counted before,
+     so the bottom of the page or the page controls were cut off) */
+  --fit-h: max(16rem, calc(100dvh - 17rem));
+}
 html, body { background: #111214; color: #e7e7ea; }
 body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Bengali", sans-serif; -webkit-tap-highlight-color: transparent; }
 
