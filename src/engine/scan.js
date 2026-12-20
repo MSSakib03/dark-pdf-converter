@@ -128,7 +128,6 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   photoBlk = I.morph(I.morph(photoBlk, BW, BH, 3, "max"), BW, BH, 3, "min");
   photoBlk = keepLarge(photoBlk, BW, BH, Math.max(6, (BW * BH) / 25)); // stamps / bold headings are smaller
   photoBlk = fillHoles(photoBlk, BW, BH);
-  if (process.env.DEBUG_SCAN) { let g = ""; for (let y = 0; y < BH; y += 2) { for (let x = 0; x < BW; x++) g += photoBlk[y * BW + x] ? "#" : (rawBlk[y * BW + x] ? "+" : "."); g += "\n"; } console.error(g); }
   let photoPx = 0; for (let j = 0; j < BW * BH; j++) photoPx += photoBlk[j];
   const photoFrac = photoPx / (BW * BH);
   // Picture pages (covers, plates): partial masks look broken, keep the whole page (dimmed).

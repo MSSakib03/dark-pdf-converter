@@ -288,10 +288,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     }
     if (gs.fillPattern) {
       // Patterns over unchanged content (photo overlays) stay; otherwise remap the gradient stops.
-      if (unchanged(bd)) {
-        if (process.env.DEBUG_PATTERNS) console.error("pattern kept (unchanged backdrop)", gs.fillPattern, role, JSON.stringify(pathBox), JSON.stringify(bd));
-        emitPattern("fill", gs.fillPattern); return { keep: true };
-      }
+      if (unchanged(bd)) { emitPattern("fill", gs.fillPattern); return { keep: true }; }
       const back = bd ? bd.color : null;
       const pname = role === "text"
         ? remapPattern(ctx, resources, gs.fillPattern, "T", (c) => ctx.mapper.mapText(c, back))
@@ -299,7 +296,6 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       emitPattern("fill", pname || gs.fillPattern);
       // Unmappable patterns (tiling textures, sampled functions) are often translucent overlays:
       // do not register them as backdrop.
-      if (!pname && process.env.DEBUG_PATTERNS) console.error("pattern not remappable", gs.fillPattern, role, JSON.stringify(pathBox));
       return { mappedPattern: !!pname };
     }
     if (gs.fill === undefined || gs.fill === null) return null;
