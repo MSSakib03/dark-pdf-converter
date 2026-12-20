@@ -108,6 +108,28 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("converted page converts the shared image", luma(pixel(out.bytes, 1, 60, 60)) < 60, JSON.stringify(pixel(out.bytes, 1, 60, 60)));
 }
 
+// 3c. annotations: a typed comment must not stay black, a white box must not stay white, a highlight
+//     (Multiply blend) must stay visible, and the page that is kept keeps its annotations
+{
+  const doc = mupdf.Document.openDocument(makePdf([{ content: "BT /F1 20 Tf 0 g 30 250 Td (Marked) Tj ET" }]), "application/pdf");
+  const page = doc.loadPage(0);
+  const hl = page.createAnnotation("Highlight"); hl.setColor([1, 1, 0]); hl.setQuadPoints([[28, 25, 120, 25, 28, 55, 120, 55]]); hl.update();
+  const ft = page.createAnnotation("FreeText"); ft.setRect([30, 140, 250, 190]); ft.setContents("Comment"); ft.setDefaultAppearance("Helv", 14, [0, 0, 0]); ft.update();
+  const sq = page.createAnnotation("Square"); sq.setRect([200, 220, 280, 280]); sq.setColor([1, 0, 0]); sq.setInteriorColor([1, 1, 1]); sq.update();
+  const input = doc.saveToBuffer("compress=yes").asUint8Array().slice();
+  const out = run(input);
+  // brightest pixel inside the comment box: its text
+  const pix = mupdf.Document.openDocument(out.bytes, "application/pdf").loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true);
+  let brightest = 0;
+  for (let y = 300 - 190; y < 300 - 140; y++) for (let x = 30; x < 250; x++) { const i = (y * pix.getWidth() + x) * 3; brightest = Math.max(brightest, luma([...pix.getPixels().subarray(i, i + 3)])); }
+  check("comment text is light", brightest > 200, String(Math.round(brightest)));
+  check("white annotation box is dark", luma(pixel(out.bytes, 0, 240, 50)) < 80, JSON.stringify(pixel(out.bytes, 0, 240, 50)));
+  const band = luma(pixel(out.bytes, 0, 115, 260));
+  check("highlight stays visible", band > 60 && band < 180, JSON.stringify(pixel(out.bytes, 0, 115, 260)));
+  const kept = run(input, { cover: "keep-front" });
+  check("kept page keeps its annotations", luma(pixel(kept.bytes, 0, 240, 50)) > 240);
+}
+
 // 4. DOCX: page colour, default text colour in schema order, w14 text fill
 {
   const enc = new TextEncoder(), dec = new TextDecoder();

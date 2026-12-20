@@ -10,6 +10,7 @@
 
 import { createMapper } from "./color.js";
 import { rewriteStream } from "./rewrite.js";
+import { convertAnnotations } from "./annots.js";
 import { bytesToLatin1, latin1ToBytes } from "./tokenizer.js";
 import { buildLut, classify, transform, _internal as IMG } from "./images.js";
 import { processScan } from "./scan.js";
@@ -56,6 +57,7 @@ export function convertPdf(mupdf, input, options) {
   if (!acro.isNull() && (acro.get("SigFlags").isNumber() ? acro.get("SigFlags").asNumber() : 0) & 1) {
     warnings.push("This PDF contains digital signatures. Changing colours invalidates them.");
   }
+  const acroDA = !acro.isNull() && acro.get("DA").isString() ? acro.get("DA").asString() : null;
   if (!doc.getTrailer().get("Encrypt").isNull()) warnings.push("The dark copy is not password-protected or restricted like the original.");
   if (doc.wasRepaired()) warnings.push("The PDF was damaged and has been repaired; check the result carefully.");
 
@@ -217,6 +219,8 @@ export function convertPdf(mupdf, input, options) {
     pobj.put("Contents", doc.addStream(latin1ToBytes(bgOp + "q\n" + body + "\nQ\n"), {}));
     rgbGroup(pobj);
     noOverprint(res);
+    // comments, shapes, stamps, highlights and form fields are drawn from their own appearance streams
+    stats.annots = (stats.annots ?? 0) + convertAnnotations(pobj, { doc, mapper, ctx, readStream, acroDA });
     free(page);
     pageReports.push({ page: i + 1, type: scanMode ? "scanned" : invertMode ? "inverted (manual)" : "digital" });
   }
