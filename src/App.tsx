@@ -237,6 +237,7 @@ export default function App() {
   };
 
   const pendingCount = jobs.filter((j) => needsWork(j, jobKey(j))).length;
+  const lockedCount = jobs.filter((j) => j.status === "password").length; // waiting for a password
   const doneCount = jobs.filter(current).length;
   const outdatedCount = jobs.filter((j) => j.status === "done" && !current(j)).length;
   const unsaved = jobs.some((j) => j.result && !j.downloaded);
@@ -387,7 +388,8 @@ export default function App() {
                   <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
                 ) : (
                   <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
-                    <Icon name="moon" className="size-4" /> {pendingCount === 0 ? "All converted" : `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()}
+                    <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
+                      : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "All converted"}
                   </button>
                 )}
               </div>
