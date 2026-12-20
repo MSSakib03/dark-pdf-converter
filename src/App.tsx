@@ -99,6 +99,9 @@ export default function App() {
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
   const [autoRun, setAutoRun] = useState<string | null>(null); // job to convert as soon as possible
+  // the running batch: files finished in it and the settings it uses (for "converting 2 of 3")
+  const [runDone, setRunDone] = useState(0);
+  const runSettings = useRef<{ themeKey: string; cover: CoverMode; only?: string; tried: Set<string> } | null>(null);
 
   useEffect(() => { saveSetting("themeId", themeId); }, [themeId]);
   useEffect(() => { saveSetting("imageMode", imageMode); }, [imageMode]);
@@ -173,6 +176,8 @@ export default function App() {
     cancelRequested.current = false;
     const { theme: runTheme, imageMode: runImageMode, themeKey: runThemeKey, cover: runCover } = settings.current;
     const tried = new Set<string>();
+    runSettings.current = { themeKey: runThemeKey, cover: runCover, only, tried: new Set() };
+    setRunDone(0);
     try {
       while (!cancelRequested.current) {
         // a job is tried once per run and settings (a newly entered password counts as new settings)
@@ -181,6 +186,7 @@ export default function App() {
         if (!j) break;
         const key = jobKey(j, runThemeKey, runCover);
         tried.add(attempt(j));
+        runSettings.current.tried.add(j.id);
         setAutoRun((a) => (a === j.id ? null : a)); // picked up by this run: no second run for it
         // a cancelled job goes back to its previous state (a converted file keeps its last result, a
         // failed one its error)
@@ -198,6 +204,7 @@ export default function App() {
           else if (err.code === "cancelled") update(j.id, restore);
           else { update(j.id, { status: "error", error: err.message || "Conversion failed.", progress: undefined }); setAnnounce(`${j.file.name} could not be converted.`); }
         }
+        if (!cancelRequested.current) setRunDone((n) => n + 1);
       }
     } finally {
       running.current = false;
@@ -241,8 +248,10 @@ export default function App() {
   const doneCount = jobs.filter(current).length;
   const outdatedCount = jobs.filter((j) => j.status === "done" && !current(j)).length;
   const unsaved = jobs.some((j) => j.result && !j.downloaded);
-  const runningIdx = jobs.findIndex((j) => j.status === "converting");
-  const runningJob = runningIdx >= 0 ? jobs[runningIdx] : null;
+  const runningJob = jobs.find((j) => j.status === "converting") ?? null;
+  // files of this batch: the finished ones, the one converting and those still waiting for it
+  const rs = runSettings.current;
+  const runWaiting = rs ? jobs.filter((j) => (!rs.only || j.id === rs.only) && !rs.tried.has(j.id) && needsWork(j, jobKey(j, rs.themeKey, rs.cover))).length : 0;
   const runPct = runningJob?.progress?.total ? Math.max(0, Math.round(((runningJob.progress.page - 1) / runningJob.progress.total) * 100)) : 0;
 
   // leaving the page during a conversion, or with results that were never saved, loses them
@@ -310,7 +319,7 @@ export default function App() {
             <div className="card">
               <div className="flex items-center gap-2 mb-3">
                 <h2 className="section-title">Files</h2>
-                <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runningIdx + 1} of ${jobs.length}` : jobs.length}</span>
+                <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runDone + 1} of ${runDone + 1 + runWaiting}` : jobs.length}</span>
                 <div className="ml-auto flex items-center gap-1">
                   {doneCount > 1 && (
                     <button onClick={downloadAll} disabled={zipping} className="btn-ghost text-xs disabled:opacity-50" title={outdatedCount ? "Only files converted with the current settings are included" : undefined}>
