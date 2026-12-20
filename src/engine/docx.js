@@ -3,7 +3,7 @@
 //
 //   const { bytes, report } = convertDocx(mupdf, fflate, inputBytes, { theme });
 
-import { createMapper, hexToRgb, rgbToHex, contrast } from "./color.js";
+import { createMapper, hexToRgb, rgbToHex, contrast, rgbToOklab } from "./color.js";
 import { buildLut, classify, transform } from "./images.js";
 import { ConversionError } from "./pdf.js";
 
@@ -35,10 +35,73 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   const borderAuto = hex(mapper.bg.map((v, i) => v + (mapper.text[i] - v) * 0.55));
   const dec = new TextDecoder(), enc = new TextEncoder();
 
+  /** A fill that keeps (about) its colour: dark surfaces and vivid mid-tones (headers, banners). */
+  const keptFill = (v) => {
+    const rgb = hexToRgb("#" + v);
+    const m = mapper.mapSurface(rgb);
+    return m.every((c, i) => Math.abs(c - rgb[i]) < 0.1);
+  };
+  const fillOf = (block) => {
+    // the current properties only: a tracked change (<w:...PrChange>) holds the previous ones
+    const cut = block.search(/<w:(?:tcPrChange|pPrChange|rPrChange)\b/);
+    return /<w:shd\b[^>]*?\bw:fill="([0-9A-Fa-f]{6})"/.exec(cut < 0 ? block : block.slice(0, cut))?.[1] ?? null;
+  };
+  // Text colour that sits on a kept fill was chosen for that fill (white on a dark-blue header row):
+  // it keeps its colour. Mapping it like text on paper turned it grey on the unchanged fill.
+  const KEEP = "keep-";
+  // Light text on any fill was chosen for that fill too: mapped fills are dark or keep their colour,
+  // so it stays readable. Dark text on a light fill that turns dark is mapped as usual.
+  const keepColor = (rPrInner, fill) => {
+    const cut = rPrInner.indexOf("<w:rPrChange");
+    const head = cut < 0 ? rPrInner : rPrInner.slice(0, cut);
+    const kept = keptFill(fill);
+    const marked = head.replace(/(<w:color\s+w:val=")([0-9A-Fa-f]{6})"/, (m, pre, v) => (kept || rgbToOklab(hexToRgb("#" + v))[0] > 0.8 ? `${pre}${KEEP}${v}"` : m));
+    return marked === head ? rPrInner : marked + (cut < 0 ? "" : rPrInner.slice(cut));
+  };
+
+  /** Document parts: runs inside a table cell or paragraph with a kept fill keep their colour. */
+  function markKept(xml) {
+    const cells = [], paras = [];
+    const TOKEN = /<w:tc(?=[\s>])[^>]*>|<\/w:tc>|<w:p(?=[\s>/])[^>]*>|<\/w:p>|<w:tcPr>[\s\S]*?<\/w:tcPr>|<w:pPr>[\s\S]*?<\/w:pPr>|(<w:r(?=[\s>])[^>]*>\s*<w:rPr>)([\s\S]*?)(<\/w:rPr>)/g;
+    return xml.replace(TOKEN, (m, rOpen, rInner, rClose) => {
+      if (rOpen !== undefined) {
+        const own = fillOf(rInner);
+        const fill = own ?? paras.at(-1) ?? cells.at(-1) ?? null;
+        return fill ? rOpen + keepColor(rInner, fill) + rClose : m;
+      }
+      if (m.startsWith("<w:tcPr>")) { if (cells.length) cells[cells.length - 1] = fillOf(m); return m; }
+      if (m.startsWith("<w:pPr>")) { if (paras.length) paras[paras.length - 1] = fillOf(m); return m; }
+      if (m === "</w:tc>") { cells.pop(); return m; }
+      if (m === "</w:p>") { paras.pop(); return m; }
+      if (m.startsWith("<w:tc")) { cells.push(null); return m; }
+      if (!m.endsWith("/>")) paras.push(null); // <w:p ...> (an empty <w:p/> has no runs)
+      return m;
+    });
+  }
+
+  /** styles.xml: a style, or a table style's conditional part, with a kept fill keeps its text colour. */
+  function markKeptStyles(xml) {
+    const mark = (block) => {
+      const fill = fillOf(/<w:tcPr>[\s\S]*?<\/w:tcPr>/.exec(block)?.[0] ?? /<w:pPr>[\s\S]*?<\/w:pPr>/.exec(block)?.[0] ?? /<w:rPr>[\s\S]*?<\/w:rPr>/.exec(block)?.[0] ?? "");
+      if (!fill) return block;
+      return block.replace(/<w:rPr>([\s\S]*?)<\/w:rPr>/, (_, inner) => `<w:rPr>${keepColor(inner, fill)}</w:rPr>`);
+    };
+    xml = xml.replace(/<w:tblStylePr\b[^>]*>[\s\S]*?<\/w:tblStylePr>/g, mark);
+    // the style's own properties: the part before its first conditional part
+    return xml.replace(/(<w:style\b[^>]*>)([\s\S]*?)(<\/w:style>)/g, (m, open, body, close) => {
+      const cut = body.indexOf("<w:tblStylePr");
+      const head = cut < 0 ? body : body.slice(0, cut);
+      const marked = mark(head);
+      return marked === head ? m : open + marked + (cut < 0 ? "" : body.slice(cut)) + close;
+    });
+  }
+
   function recolor(xml) {
     xml = xml.replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, "");
     xml = xml.replace(/<w:color\s+w:val="([0-9A-Fa-f]{6}|auto)"/g, (_, v) => { stats.color++; return `<w:color w:val="${v === "auto" ? textHex : hex(mapper.mapText(hexToRgb("#" + v)))}"`; });
-    xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
+    // shading (cells, paragraphs, runs): a dark fill is a surface designed for light text and keeps
+    // its colour, like a dark header row in Word's own dark mode; light fills turn dark
+    xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${hex(mapper.mapSurface(hexToRgb("#" + v)))}"`; });
     xml = xml.replace(/(<w:(?:top|bottom|left|right|start|end|insideH|insideV|between|bar)\b[^>]*?\bw:color=")([0-9A-Fa-f]{6}|auto)"/g, (_, pre, v) => { stats.border++; return `${pre}${v === "auto" ? borderAuto : hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
     // Word 2010+ text effects (w14:textFill / textOutline) override w:color: they are text colours
     xml = xml.replace(/<w14:text(Fill|Outline)\b[\s\S]*?<\/w14:text\1>/g, (block) =>
@@ -102,7 +165,10 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   onProgress({ page: 1, total: 2, stage: "Recolouring text and tables" });
   for (const name of Object.keys(files)) {
     if (!PARTS.test(name)) continue;
-    let xml = recolor(dec.decode(files[name]));
+    let xml = dec.decode(files[name]);
+    // the theme attributes go first: a kept colour must not be overridden by its theme colour
+    xml = xml.replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, "");
+    xml = recolor(name === "word/styles.xml" ? markKeptStyles(xml) : markKept(xml)).replaceAll(`w:val="${KEEP}`, 'w:val="');
     if (name === "word/document.xml") {
       // the page colour: set it, or replace an existing one (usually white)
       if (/<w:background\b/.test(xml)) xml = xml.replace(/(<w:background\b[^>]*?\bw:color=")[^"]*"/, `$1${hex(mapper.bg)}"`);

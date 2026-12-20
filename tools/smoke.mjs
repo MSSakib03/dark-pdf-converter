@@ -147,5 +147,20 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("docx w14 text fill mapped", !doc.includes('w14:val="000000"'));
 }
 
+// 4b. DOCX tables: white text on a dark header cell stays white on the kept fill; black text on a
+//     light cell turns light while the cell turns dark
+{
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  const cell = (fill, color, text) => `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${fill}"/></w:tcPr><w:p><w:r><w:rPr><w:color w:val="${color}"/></w:rPr><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+  const files = {
+    "word/document.xml": enc.encode(`<w:document ${W}><w:body><w:tbl><w:tr>${cell("1F3864", "FFFFFF", "Head")}${cell("D9E2F3", "000000", "Body")}</w:tr></w:tbl></w:body></w:document>`),
+  };
+  const doc = dec.decode(fflate.unzipSync(convertDocx(mupdf, fflate, fflate.zipSync(files), { theme }).bytes)["word/document.xml"]);
+  check("docx dark header keeps fill and white text", /w:fill="1F3864"\/><\/w:tcPr><w:p><w:r><w:rPr><w:color w:val="FFFFFF"/.test(doc), doc.match(/<w:tc>.*?Head/)?.[0]);
+  const body = /w:fill="([0-9A-F]{6})"\/><\/w:tcPr><w:p><w:r><w:rPr><w:color w:val="([0-9A-F]{6})"\/><\/w:rPr><w:t>Body/.exec(doc);
+  check("docx light cell turns dark with light text", !!body && parseInt(body[1].slice(0, 2), 16) < 90 && parseInt(body[2].slice(0, 2), 16) > 200, body?.slice(1).join(" "));
+}
+
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 process.exit(failed ? 1 : 0);
