@@ -271,6 +271,39 @@ theme system colours (`sysClr`), SmartArt parts and VML `fillcolor`/`strokecolor
 Not done (backlog): converting inline images; a spatial index for very dense pages (40k objects ≈ 10 s).
 Not tested: DOCX output in Microsoft Word; swipe gestures on a real phone (logic only, mouse-emulated here).
 
+## Stage 4 — Third audit (2026-12-20)
+
+Checked by converting generated test files (reportlab report with tables, forms and annotations, Word
+table styles via python-docx + LibreOffice, a diagram and a photo, a 6-page tinted scan) and by using
+the live site (desktop and narrow window).
+
+Engine
+- **Annotations and form fields** (`src/engine/annots.js`): appearance streams of converted pages are
+  rewritten like forms (new objects, originals kept for kept pages). Multiply/Darken appearances
+  (highlights, highlighter pens) are drawn with Screen and a colour that turns the page background into
+  a dimmed tint, so the text underneath stays light. `/DA`, `/MK` and FreeText `/DS` are mapped so a
+  field edited in a viewer stays dark. Before: typed comments black on dark, white boxes, white fields.
+- **Images are converted on use** (in the rewriter's `Do`) and drawn under a new name (`<name>_dkI`).
+  Before, every image in a page's resources was converted and replaced in that dictionary: with a shared
+  resources dictionary a Keep/cover/already-dark page showed converted images. Cache key: image + mode.
+- **Text on kept dark surfaces keeps its colour** (white on a dark header row stayed #A1A1A1 before).
+- **DOCX**: dark shading keeps its colour (`mapSurface`); text on a kept fill keeps its colour and light
+  text on any fill stays light, decided from cell/paragraph/run shading and from table styles and their
+  conditional parts. Before: white header text became #8C8C8C on a lightened fill (~1.4:1).
+
+App
+- "Fit page to screen" counts both preview toolbars (`--fit-h`); before, ~40 px of the page or the page
+  controls were cut off on desktops.
+- Preview worker waits for MuPDF (`ready`), like the conversion worker.
+- File list and Convert button right below the drop zone; batch counter counts the batch; locked files
+  no longer read "All converted"; arrow keys work in the option groups.
+- `tools/e2e.mjs` uses the first PDF given; debug logging removed from the engine.
+
+Checks: `npm run build`, `npm run smoke` (new checks for shared resources, header text, annotations and
+DOCX tables), `tools/regress.mjs` on the generated files (text and links unchanged), bench on a 320-page
+file (same time as before, 1.4 s). Not run: `tools/e2e.mjs` (no browser could be installed in this
+environment); the UI changes were checked by type-check and build only.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page
@@ -287,12 +320,12 @@ node tools/e2e.mjs               # browser test against `npx vite preview` (need
 ```
 
 `samples/` is git-ignored on purpose (private test documents). Recreate it locally with your own files
-(the e2e test expects `ch9.pdf`, `handbook.pdf`, `ch9.docx`).
+(the e2e test uses every PDF/DOCX there and previews the first PDF).
 
 Code map: engine `src/engine/` (pdf.js, docx.js, rewrite.js, tokenizer.js, color.js, images.js, scan.js,
 themes.js), workers `src/worker/`, UI `src/App.tsx` + `src/components/`, offline `public/sw.js`,
 deploy `.github/workflows/deploy.yml`, tools `tools/`.
 
-Possible next steps: annotation appearance streams and transparency groups/blend modes, Type3 glyph
+Possible next steps: transparency groups/blend modes in page content, Type3 glyph
 colours, tiling patterns, OCR text layer (tesseract.js), better photo detection inside scanned text pages,
 memory reduction for very large scanned books on phones.
