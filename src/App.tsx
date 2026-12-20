@@ -304,6 +304,47 @@ export default function App() {
           )}
           <p className="sr-only" role="status" aria-live="polite">{announce}</p>
 
+          {/* the files and the Convert button come right after the drop zone: on a phone they were below
+              every setting, a long scroll away from where the files were added */}
+          {jobs.length > 0 && (
+            <div className="card">
+              <div className="flex items-center gap-2 mb-3">
+                <h2 className="section-title">Files</h2>
+                <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runningIdx + 1} of ${jobs.length}` : jobs.length}</span>
+                <div className="ml-auto flex items-center gap-1">
+                  {doneCount > 1 && (
+                    <button onClick={downloadAll} disabled={zipping} className="btn-ghost text-xs disabled:opacity-50" title={outdatedCount ? "Only files converted with the current settings are included" : undefined}>
+                      <Icon name="download" className="size-3.5" /> {zipping ? "Zipping…" : `All (ZIP, ${doneCount})`}
+                    </button>
+                  )}
+                  {!busy && <button onClick={clearAll} className="btn-ghost text-xs">Clear</button>}
+                </div>
+              </div>
+              <ul className="flex flex-col gap-2">
+                {jobs.map((j) => (
+                  <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultThemeKey !== jobKey(j)}
+                    onSelect={() => {
+                      setSelected(j.id);
+                      // on narrow screens the preview sits below the file list: bring it into view
+                      if (!window.matchMedia("(min-width: 768px)").matches) previewRef.current?.scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
+                    }} onRemove={() => remove(j.id)} onDownloaded={() => update(j.id, { downloaded: true })}
+                    onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun(j.id); }} />
+                ))}
+              </ul>
+              {outdatedCount > 0 && !busy && <p className="mt-3 text-xs text-amber-300">{outdatedCount === 1 ? "1 file was" : `${outdatedCount} files were`} converted with other settings. Press Convert to update.</p>}
+              <div className="mt-4 flex gap-2">
+                {busy ? (
+                  <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
+                ) : (
+                  <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
+                    <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
+                      : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "All converted"}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="card">
             <div className="flex items-center justify-between mb-3">
               <h2 className="section-title">Theme</h2>
@@ -357,44 +398,6 @@ export default function App() {
             </div>
           </div>
 
-          {jobs.length > 0 && (
-            <div className="card">
-              <div className="flex items-center gap-2 mb-3">
-                <h2 className="section-title">Files</h2>
-                <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runningIdx + 1} of ${jobs.length}` : jobs.length}</span>
-                <div className="ml-auto flex items-center gap-1">
-                  {doneCount > 1 && (
-                    <button onClick={downloadAll} disabled={zipping} className="btn-ghost text-xs disabled:opacity-50" title={outdatedCount ? "Only files converted with the current settings are included" : undefined}>
-                      <Icon name="download" className="size-3.5" /> {zipping ? "Zipping…" : `All (ZIP, ${doneCount})`}
-                    </button>
-                  )}
-                  {!busy && <button onClick={clearAll} className="btn-ghost text-xs">Clear</button>}
-                </div>
-              </div>
-              <ul className="flex flex-col gap-2">
-                {jobs.map((j) => (
-                  <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultThemeKey !== jobKey(j)}
-                    onSelect={() => {
-                      setSelected(j.id);
-                      // on narrow screens the preview sits below the file list: bring it into view
-                      if (!window.matchMedia("(min-width: 768px)").matches) previewRef.current?.scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
-                    }} onRemove={() => remove(j.id)} onDownloaded={() => update(j.id, { downloaded: true })}
-                    onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun(j.id); }} />
-                ))}
-              </ul>
-              {outdatedCount > 0 && !busy && <p className="mt-3 text-xs text-amber-300">{outdatedCount === 1 ? "1 file was" : `${outdatedCount} files were`} converted with other settings. Press Convert to update.</p>}
-              <div className="mt-4 flex gap-2">
-                {busy ? (
-                  <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
-                ) : (
-                  <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
-                    <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
-                      : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "All converted"}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
         </section>
 
         <section ref={previewRef} className="min-w-0 scroll-mt-16 md:sticky md:top-[4.75rem] md:self-start">
