@@ -645,7 +645,7 @@ function Preview({ job, renderer, renderGen, cover, onPageMode, onLocked }: {
       <div ref={box} className="bg-[#0b0c0e] p-3 sm:p-5">
         {err && <p className="text-sm text-rose-300">{err}</p>}
         {!err && imgs.a && (imgs.b ? <Compare before={imgs.a} after={imgs.b} ratio={imgs.ratio ?? 1.4} fit={!expanded} />
-          : <img src={imgs.a} alt={`Page ${page + 1}`} className="mx-auto max-w-full rounded shadow-2xl" style={expanded ? undefined : { maxHeight: "calc(100dvh - 11rem)" }} />)}
+          : <img src={imgs.a} alt={`Page ${page + 1}`} className="mx-auto max-w-full rounded shadow-2xl" style={expanded ? undefined : { maxHeight: "var(--fit-h)" }} />)}
         {!err && !imgs.a && <div className="aspect-[3/4] max-h-[70vh] mx-auto rounded bg-white/[0.03] motion-safe:animate-pulse" />}
         {!job.result && imgs.a && <p className="mt-3 text-center text-xs text-zinc-400">Press <b>Convert</b> to see the dark version.</p>}
       </div>

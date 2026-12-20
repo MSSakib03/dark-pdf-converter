@@ -17,7 +17,7 @@ export function Compare({ before, after, ratio, fit = true }: { before: string; 
     <div
       ref={ref}
       className="relative mx-auto select-none touch-pan-y rounded shadow-2xl overflow-hidden"
-      style={{ aspectRatio: `1 / ${ratio}`, maxWidth: fit ? `min(100%, calc((100dvh - 11rem) / ${ratio}))` : "100%" }}
+      style={{ aspectRatio: `1 / ${ratio}`, maxWidth: fit ? `min(100%, calc(var(--fit-h) / ${ratio}))` : "100%" }}
       onPointerDown={(e) => {
         const onHandle = !!(e.target as HTMLElement).closest("[role=slider]");
         const dragging = e.pointerType === "mouse" || onHandle;
