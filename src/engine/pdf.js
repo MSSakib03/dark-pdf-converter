@@ -10,7 +10,7 @@
 
 import { createMapper } from "./color.js";
 import { ConversionError } from "./errors.js";
-import { rewriteStream } from "./rewrite.js";
+import { CMYK_STEPS, rewriteStream, setCmykTable } from "./rewrite.js";
 import { convertAnnotations } from "./annots.js";
 import { bytesToLatin1, latin1ToBytes } from "./tokenizer.js";
 import { buildLut, shrink, classify, classifyMasked, transform, _internal as IMG } from "./images.js";
@@ -29,8 +29,22 @@ const SAVER_PIXELS = 4e6; // memory saver: larger images are reduced (A4 at abou
 
 export { ConversionError };
 
-/** MuPDF save options for the chosen compression and password. */
-export const saveOptions = ({ compress, outputPassword }) => "garbage=compact,compress=yes" + (COMPRESSION[compress] ? ",objstms=yes" : "")
+/** RGB values of a regular CMYK grid, converted by MuPDF (the same way it draws them). */
+function cmykGrid(mupdf) {
+  const N = CMYK_STEPS, pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceCMYK, [0, 0, N * N, N * N], false), p = pix.getPixels(), st = pix.getStride();
+  for (let k = 0; k < N ** 4; k++) for (let d = 0, v = k; d < 4; d++, v = Math.floor(v / N)) p[Math.floor(k / (N * N)) * st + (k % (N * N)) * 4 + 3 - d] = Math.round(((v % N) * 255) / (N - 1));
+  const rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false), q = rgb.getPixels(), nc = rgb.getNumberOfComponents(), out = new Uint8Array(N ** 4 * 3);
+  for (let k = 0; k < N ** 4; k++) { const i = Math.floor(k / (N * N)) * rgb.getStride() + (k % (N * N)) * nc; out.set([q[i], q[i + 1], q[i + 2]], k * 3); }
+  free(rgb, pix);
+  return out;
+}
+let cmykReady = false;
+
+/**
+ * MuPDF save options for the chosen compression and password. The full effort takes four times as long
+ * for 5 % less (36 s instead of 10 s for a textbook with outlined text), so it is left to the compression option.
+ */
+export const saveOptions = ({ compress, outputPassword }) => "garbage=compact,compress=yes" + (COMPRESSION[compress] ? ",objstms=yes" : ",compression-effort=50")
   + (outputPassword ? `,encrypt=aes-256,user-password=${outputPassword},owner-password=${outputPassword}` : ",encrypt=none");
 
 /**
@@ -86,6 +100,7 @@ function convert(mupdf, input, options, owned) {
   if (!outputPassword && !doc.getTrailer().get("Encrypt").isNull()) warnings.push("The dark copy is not password-protected or restricted like the original.");
   if (doc.wasRepaired()) warnings.push("The PDF was damaged and has been repaired; check the result carefully.");
 
+  if (!cmykReady) { setCmykTable(cmykGrid(mupdf)); cmykReady = true; }
   const mapper = createMapper(theme);
   const lut = buildLut(mapper);
   const stats = { text: 0, textKept: 0, patterns: 0, patternsRemapped: 0, patternsKept: 0, shadings: 0, forms: 0, inlineImages: 0, approxColor: 0 };
@@ -112,7 +127,7 @@ function convert(mupdf, input, options, owned) {
       for (const k of ["OP", "op"]) if (g.get(k).toString() === "true") { g.put(k, false); stats.overprintOff = (stats.overprintOff ?? 0) + 1; }
     });
   };
-  const ctx = { mapper, doc, stats, formCache: new Map(), patternCache: new Map(), fontCache: new Map(), type3Cache: new Map(), standardWidth, regions: new Regions(), formPoints: new Map(), variant: "", readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint, convertImage: (ref, size) => convertImage(ref, size) };
+  const ctx = { mapper, doc, stats, formCache: new Map(), patternCache: new Map(), fontCache: new Map(), type3Cache: new Map(), standardWidth, regions: new Regions(), formPoints: new Map(), variant: "", readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint, convertImage: (ref, size, letters) => convertImage(ref, size, letters), flatColor: (ref) => flatColor(ref) };
   const replaced = new Map();
   /** Glyph width (in font sizes) of a standard font without /Widths. */
   const standardFonts = new Map();
@@ -135,21 +150,40 @@ function convert(mupdf, input, options, owned) {
    * dictionary) is not changed, and images that the page does not draw are not processed at all.
    * Returns { newRef, sample } (newRef null when the image is kept), or null for stencil masks.
    */
-  function convertImage(ref, size) {
-    try { return convertImageOrThrow(ref, size); } catch (e) {
+  function convertImage(ref, size, letters) {
+    try { return convertImageOrThrow(ref, size, letters); } catch (e) {
       if (isFatal(e)) throw e;
       if (ref.isIndirect()) badImages.add(ref.asIndirect()); // damaged or unsupported image: left as it is
       return null;
     }
   }
 
-  function convertImageOrThrow(ref, size = 0) {
+  const flats = new Map();
+  /** Colour of a tiny image of one single colour (see paintFlat in rewrite.js), otherwise null. */
+  function flatColor(ref) {
+    if (scanMode || imageMode === "keep" || !ref.isIndirect()) return null;
+    const num = ref.asIndirect();
+    if (flats.has(num)) return flats.get(num);
+    let color = null;
+    const w = ref.get("Width"), h = ref.get("Height");
+    if (w.isNumber() && h.isNumber() && w.asNumber() * h.asNumber() <= 16 && ref.get("ImageMask").toString() !== "true" && ref.get("SMask").isNull() && ref.get("Mask").isNull()) {
+      try {
+        const img = doc.loadImage(ref), pix = img.toPixmap(), rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false), p = rgb.getPixels();
+        if (p.every((v, i) => Math.abs(v - p[i % 3]) <= 2)) color = [p[0] / 255, p[1] / 255, p[2] / 255];
+        free(img, pix, rgb);
+      } catch (e) { if (isFatal(e)) throw e; } // damaged: handled by convertImage
+    }
+    flats.set(num, color);
+    return color;
+  }
+
+  function convertImageOrThrow(ref, size = 0, letters = false) {
     if (!ref.isIndirect() || ref.get("ImageMask").toString() === "true") return null;
     const num = ref.asIndirect();
     // Layered scans (MRC: archive.org, Acrobat, ABBYY) draw the ink as a dark image through a mask on
     // top of a paper image: the ink layer is recoloured and keeps its mask, only the paper is a "scan".
     const layer = scanMode && (ref.get("SMask").isStream() || ref.get("Mask").isStream());
-    const cls0 = layer ? (pictureScan ? "photo" : "layer") : scanMode ? "scan" : invertMode ? "diagram" : imageMode === "keep" ? "photo" : "auto";
+    const cls0 = layer ? (pictureScan ? "photo" : "layer") : scanMode ? "scan" : invertMode || (letters && imageMode !== "keep") ? "diagram" : imageMode === "keep" ? "photo" : "auto";
     const key = num + "|" + cls0;
     const hit = replaced.get(key);
     if (hit) return hit;
@@ -314,13 +348,14 @@ function convert(mupdf, input, options, owned) {
     // Image coverage: scanners and PDF tools often store one page as several strips, so large images
     // are summed. Text: only painted text counts; the invisible OCR layer of a searchable scan
     // (render mode 3) reaches the device as ignoreText and is not visible text.
-    let maxImg = 0, bigImg = 0, visibleText = 0, hiddenText = 0;
+    let maxImg = 0, bigImg = 0, visibleText = 0, hiddenText = 0, shapes = 0;
     const dev = new mupdf.Device({
       fillImage(img, m) {
         const a = Math.abs(m[0] * m[3] - m[1] * m[2]);
         maxImg = Math.max(maxImg, a);
         if (a >= pageArea * 0.05) bigImg += a;
       },
+      fillPath() { shapes++; },
       fillText() { visibleText++; },
       strokeText() { visibleText++; },
       ignoreText() { hiddenText++; },
@@ -334,7 +369,7 @@ function convert(mupdf, input, options, owned) {
     // a picture of a page without any text: worth reading with OCR
     if (visibleText + hiddenText === 0 && imgCover >= 0.4) unsearchable.push(i + 1);
     if (keep) return coverPages.has(i + 1) ? "kept (cover)" : "kept (manual)";
-    scanMode = !invertMode && imgCover >= 0.85 && visibleText === 0 && p90 < 0.975;
+    scanMode = !invertMode && imgCover >= 0.85 && visibleText === 0 && shapes < 30 && p90 < 0.975; // many shapes: a designed page whose letters are outlines
     if (!scanMode && !invertMode && darkFraction > 0.5) return "already dark (kept)";
 
     ctx.variant = scanMode ? "scan" : invertMode ? "invert" : ""; // forms and patterns contain images: one version per mode

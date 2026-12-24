@@ -159,6 +159,9 @@ DEVLOG.md         development log with all measurements and decisions
 - Service worker lookups need `ignoreVary: true`: with a `Vary: Origin` server, modules loaded on demand (OCR, Word preview)
   were not found in the cache offline.
 - MuPDF's save options are one comma-separated string: a password with a comma would break it (rejected).
+- Design software flattens pages: text can be outlines, one path per paragraph, or a 1x1 image clipped to letters. A bounding box
+  says nothing about such paths; use `insideTest` / `coverage` in rewrite.js.
+- CMYK must go through MuPDF's profile (`cmykGrid`); the simple formula gives neon colours.
 - Never emit colour operators between path construction and the painting operator (Acrobat may reject it).
 
 ---
@@ -202,6 +205,7 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 - Very faint photos inside scanned *text* pages can be missed (users can set the page to Keep).
 - Very large scanned books may run out of memory on low-RAM phones.
 - PPTX/XLSX output was only checked on generated files, not in PowerPoint or Excel. No preview for them.
+- Vector flags and logos are recoloured like other drawings (white parts turn dark); set the page to Keep if this matters.
 - Unused originals stay in the file when a page shares its resources dictionary with forms, patterns or fonts.
 
 ---

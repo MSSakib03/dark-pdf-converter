@@ -36,7 +36,8 @@ export class OcrClient {
           const png = await image(page);
           if (this.stopped) return;
           const { data } = await w.recognize(new Blob([png], { type: "image/png" }), { pdfTextOnly: true }, { text: true, pdf: true });
-          if (data.text.trim() && data.pdf) layers.push({ page, pdf: new Uint8Array(data.pdf) });
+          // a plate without text gives random letters with a low confidence: better no text than wrong text
+          if (data.text.trim() && data.confidence >= 40 && data.pdf) layers.push({ page, pdf: new Uint8Array(data.pdf) });
           onProgress(++done);
         }
       }));

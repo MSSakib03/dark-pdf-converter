@@ -36,8 +36,8 @@ export class Regions {
 export class Points {
   constructor() { this.list = []; this.cells = null; }
   push(p) { this.list.push(p); this.cells = null; }
-  anyIn(x0, y0, x1, y1) {
-    const inside = ([x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
+  anyIn(x0, y0, x1, y1, test = null) {
+    const inside = ([x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1 && (!test || test(x, y));
     const cx0 = Math.floor(x0 / CELL), cx1 = Math.floor(x1 / CELL), cy0 = Math.floor(y0 / CELL), cy1 = Math.floor(y1 / CELL);
     if (!((cx1 - cx0 + 1) * (cy1 - cy0 + 1) < this.list.length)) return this.list.some(inside);
     if (!this.cells) {

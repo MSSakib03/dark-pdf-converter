@@ -400,5 +400,64 @@ check("white inline image turns dark", luma(pixel(run(makePdf([{ content: "q 200
   check("originals that no page draws are not saved", luma(pixel(both.bytes, 1, 150, 150)) < 60 && count(both.bytes) === 1, `${count(both.bytes)} image(s)`);
 }
 
+// ---- from real textbooks: letters as outlines, CMYK, photographs with a bright sky ----
+{
+  // an "I" with curved corners, w x h at (x, y): a letter converted to outlines
+  const glyph = (x, y, w = 12, h = 24) => `${x} ${y} m ${x} ${y} ${x + w} ${y} ${x + w} ${y} c ${x + w} ${y + h} l ${x + w} ${y + h} ${x} ${y + h} ${x} ${y + h} c ${x} ${y} l h f `;
+  const one = (content) => run(makePdf([{ content }])).bytes;
+  const col = (b, x, y) => pixel(b, 0, x, y).map((v) => v / 255);
+  let b = one(`0.77 0.09 0.12 rg ${glyph(100, 100)}`);
+  check("dark red outlined letter is readable", contrast(col(b, 106, 112), col(b, 50, 50)) > 4.4, contrast(col(b, 106, 112), col(b, 50, 50)).toFixed(1));
+  b = one(`0.05 0.42 0.6 rg 20 90 260 50 re f 1 g ${glyph(100, 100)}`);
+  check("white outlined letter stays white on its blue banner", Math.min(...col(b, 106, 112)) > 0.97 && contrast(col(b, 106, 112), col(b, 30, 100)) > 4, say(pixel(b, 0, 30, 100)));
+  b = one(`0.8 0.9 1 rg ${glyph(100, 100)}`);
+  check("pale ornament stays discreet", contrast(col(b, 106, 112), col(b, 50, 50)) < 2.5);
+  // the bounding box of the triangle contains the letter, the triangle does not
+  b = one(`0.1 0.35 0.2 rg 0 0 m 300 0 l 300 300 l h f 0 g ${glyph(60, 200)}`);
+  check("letter next to (not on) a dark shape turns light", luma(pixel(b, 0, 66, 212)) > 180, say(pixel(b, 0, 66, 212)));
+  b = one("0.75 0 1 0 k 50 50 200 200 re f");
+  check("CMYK green is not neon", pixel(b, 0, 150, 150)[2] > 25 && pixel(b, 0, 150, 150)[1] < 215, say(pixel(b, 0, 150, 150)));
+}
+{
+  const picture = (at) => {
+    const W = 400, H = 300, pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], false), p = pm.getPixels();
+    let seed = 5;
+    for (let i = 0; i < W * H; i++) { seed = (seed * 16807) % 2147483647; p.set(at(i % W, (i / W) | 0, seed % 40), i * 3); }
+    const jpg = pm.asJPEG(92).slice();
+    return makePdf([{ content: "BT /F1 12 Tf 20 280 Td (Text) Tj ET q 200 0 0 150 50 50 cm /I Do Q", resources: (d) => { const r = d.newDictionary(), x = d.newDictionary(); x.put("I", d.addImage(new mupdf.Image(jpg))); r.put("XObject", x); return r; } }]);
+  };
+  const ground = (x, y, n) => [70 + n + (x % 50), 110 + n + (y % 40), 40 + n];
+  const sky = run(picture((x, y, n) => (y < 120 ? [250, 251, 252] : ground(x, y, n)))).bytes;
+  check("bright sky of a photo stays bright", luma(pixel(sky, 0, 150, 185)) > 240);
+  const cut = run(picture((x, y, n) => (Math.hypot(x - 200, y - 150) > 110 ? [255, 255, 255] : ground(x, y, n)))).bytes;
+  check("white around a cut-out object turns dark, the object stays", luma(pixel(cut, 0, 60, 190)) < 60 && pixel(cut, 0, 150, 125)[1] > 90, say([...pixel(cut, 0, 60, 190), ...pixel(cut, 0, 150, 125)]));
+}
+{
+  // flattened pages from design software: a paragraph is one path, or one pixel clipped to the letters
+  const letter = (x, y) => `${x} ${y} m ${x} ${y} ${x + 4} ${y} ${x + 4} ${y} c ${x + 4} ${y + 12} l ${x + 4} ${y + 12} ${x} ${y + 12} ${x} ${y + 12} c ${x} ${y} l h `;
+  let para = "";
+  for (let row = 0; row < 12; row++) for (let k = 0; k < 20; k++) para += letter(30 + k * 12, 40 + row * 20);
+  const at = (b) => pixel(b, 0, 32, 46);
+  let b = run(makePdf([{ content: "0.1 g " + para + "f" }])).bytes;
+  check("a whole paragraph drawn as one path is readable", luma(at(b)) > 180, say(at(b)));
+  const dot = (rgb) => (d) => { const r = d.newDictionary(), x = d.newDictionary(), pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 1, 1], false); pm.getPixels().set(rgb); x.put("I", d.addImage(new mupdf.Image(pm))); r.put("XObject", x); return r; };
+  b = run(makePdf([{ content: `q ${para} W n 260 0 0 260 20 30 cm /I Do Q`, resources: dot([36, 31, 31]) }])).bytes;
+  check("one black pixel clipped to letters is readable text", luma(at(b)) > 180, say(at(b)));
+  b = run(makePdf([{ content: "q 200 0 0 200 50 50 cm /I Do Q", resources: dot([255, 255, 255]) }])).bytes;
+  check("one white pixel stretched to a panel turns dark", luma(pixel(b, 0, 150, 150)) < 60, say(pixel(b, 0, 150, 150)));
+  // label on a photo: a white disc with a black letter
+  b = run(makePdf([{ content: "0.2 0.4 0.3 rg 20 20 260 260 re f 1 g 100 114 m 100 122 107 128 114 128 c 122 128 128 122 128 114 c 128 107 122 100 114 100 c 107 100 100 107 100 114 c h f 0 g BT /F1 14 Tf 110 109 Td (a) Tj ET" }])).bytes;
+  check("white disc becomes a dark label", luma(pixel(b, 0, 104, 114)) < 110, say(pixel(b, 0, 104, 114)));
+}
+{
+  const res = (d) => { const r = d.newDictionary(), x = d.newDictionary(), pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 1, 1], false); pm.getPixels().set([17, 18, 18]); x.put("I", d.addImage(new mupdf.Image(pm))); r.put("XObject", x); return r; };
+  const b = run(makePdf([{ content: "q 100 0 0 60 50 50 cm /I Do Q", resources: res }])).bytes;
+  check("dark tile of a picture stays dark", luma(pixel(b, 0, 100, 80)) < 60, say(pixel(b, 0, 100, 80)));
+}
+{
+  const b = run(makePdf([{ content: "0.07 0.07 0.2 rg 20 20 260 200 re f 1 G 6 w 50 100 m 250 100 l S 1 g BT /F1 14 Tf 60 150 Td (white) Tj ET" }])).bytes;
+  check("white line on a dark picture stays white", luma(pixel(b, 0, 150, 100)) > 230, say(pixel(b, 0, 150, 100)));
+}
+
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 process.exit(failed ? 1 : 0);

@@ -75,14 +75,17 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
 
   // --- normalise (into a scratch RGB buffer at full resolution) ---
   const norm = new Uint8ClampedArray(w * h * 3);
+  const X0 = new Int32Array(w), X1 = new Int32Array(w), TX = new Float64Array(w);
+  for (let x = 0; x < w; x++) { const fx = clamp((x + 0.5) / B - 0.5, 0, pm.W - 1); X0[x] = (fx | 0) * 3; X1[x] = Math.min(pm.W - 1, (fx | 0) + 1) * 3; TX[x] = fx - (fx | 0); }
   for (let y = 0; y < h; y++) {
     const fy = clamp((y + 0.5) / B - 0.5, 0, pm.H - 1), y0 = fy | 0, y1 = Math.min(pm.H - 1, y0 + 1), ty = fy - y0;
+    const m = pm.map, r0 = y0 * pm.W * 3, r1 = y1 * pm.W * 3;
     for (let x = 0; x < w; x++) {
-      const fx = clamp((x + 0.5) / B - 0.5, 0, pm.W - 1), x0 = fx | 0, x1 = Math.min(pm.W - 1, x0 + 1), tx = fx - x0;
+      const x0 = X0[x], x1 = X1[x], tx = TX[x];
       const i = (y * w + x) * nc, o = (y * w + x) * 3;
       for (let c = 0; c < 3; c++) {
-        const a = pm.map[(y0 * pm.W + x0) * 3 + c] * (1 - tx) + pm.map[(y0 * pm.W + x1) * 3 + c] * tx;
-        const b = pm.map[(y1 * pm.W + x0) * 3 + c] * (1 - tx) + pm.map[(y1 * pm.W + x1) * 3 + c] * tx;
+        const a = m[r0 + x0 + c] * (1 - tx) + m[r0 + x1 + c] * tx;
+        const b = m[r1 + x0 + c] * (1 - tx) + m[r1 + x1 + c] * tx;
         const p = a * (1 - ty) + b * ty;
         norm[o + c] = (px[i + c] / Math.max(24, p)) * 255;
       }
@@ -179,12 +182,18 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
     return Math.max(dark, sat * satGain);
   };
   const A = new Uint8Array(w * h);
-  for (let k = 0; k < w * h; k++) A[k] = Math.round(smooth(lo, hi, inkness(k * 3)) * 255);
+  for (let k = 0; k < w * h; k++) { const v = inkness(k * 3); if (v > lo) A[k] = Math.round(smooth(lo, hi, v) * 255); }
   const removed = despeckle(A, w, h, opts);
 
+  // most of a page is plain paper: its colour is looked up once
+  const ground = [0, 0, 0];
+  lutApply(lut, 255, 255, 255, ground, 0);
+  const plain = !anyTint && !photoSoft;
   for (let y = 0; y < h; y++) {
+    const inRow = photos.some((q) => y >= q.y0 && y <= q.y1);
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * nc, o = (y * w + x) * 3;
+      if (plain && !inRow && A[y * w + x] === 0) { px[i] = ground[0]; px[i + 1] = ground[1]; px[i + 2] = ground[2]; continue; }
       let r = norm[o], g = norm[o + 1], b = norm[o + 2];
       const dark = inkness(o);
       const alpha = A[y * w + x] / 255;
@@ -201,7 +210,7 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
         const a = bilinear(photoSoft, BW, BH, Math.min(BW - 1, x / fB), Math.min(BH - 1, y / fB));
         if (a > 0) { tmp[0] = tmp[0] * (1 - a) + px[i] * dim * a; tmp[1] = tmp[1] * (1 - a) + px[i + 1] * dim * a; tmp[2] = tmp[2] * (1 - a) + px[i + 2] * dim * a; }
       }
-      if (photos.length && photos.some((q) => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1)) { tmp[0] = px[i] * dim; tmp[1] = px[i + 1] * dim; tmp[2] = px[i + 2] * dim; }
+      if (inRow && photos.some((q) => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1)) { tmp[0] = px[i] * dim; tmp[1] = px[i + 1] * dim; tmp[2] = px[i + 2] * dim; }
       px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2];
     }
   }

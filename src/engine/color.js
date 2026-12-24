@@ -155,10 +155,14 @@ export function createMapper(theme, opts = {}) {
    * text) stay as designed; light surfaces are mapped like any paint.
    */
   function mapSurface(rgb) {
-    const L = rgbToOklab(rgb)[0];
-    if (L < (opts.darkSurfaceL ?? 0.45)) return rgb;
+    const [L, C] = rgbToOklch(rgb);
+    // also vivid ones of medium lightness (white text on a green or blue banner)
+    if (L < (opts.darkSurfaceL ?? 0.45) || (C > 0.05 && L < 0.6) || (C > 0.09 && L < 0.72)) return rgb;
     return mapPaint(rgb);
   }
+
+  /** Coloured and at most of medium lightness. */
+  const isDeep = (rgb) => { const [L, C] = rgbToOklch(rgb); return C > 0.05 && L < 0.6; };
 
   /**
    * Colour to paint with the Screen blend mode in place of a Multiply/Darken paint: the page background
@@ -168,5 +172,5 @@ export function createMapper(theme, opts = {}) {
     return bg.map((b, i) => clamp01(1 - (1 - (b + (rgb[i] - b) * 0.4)) / Math.max(0.05, 1 - b)));
   }
 
-  return { bg, text, link, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, ensureContrast };
+  return { bg, text, link, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, isDeep, ensureContrast };
 }

@@ -355,6 +355,27 @@ Checked: build, `tools/smoke.mjs`, and in a browser with generated files: all of
 found by search), refresh, cancelling OCR, phone-size layout, and with the server stopped: reload, conversion and OCR. Not tested: real documents, Word / PowerPoint / Excel,
 a real phone, memory limits, `tools/e2e.mjs`, regression on samples.
 
+## Real books: textbooks and old scans (2026-12-24)
+
+Ten real PDFs: six national textbooks (118-310 pages; in five of them all letters are outlines) and four scanned Bangla books.
+
+Found and fixed:
+
+- **Invisible paragraphs.** Flattened pages draw a whole paragraph as one black path, or as one black pixel stretched and
+  clipped to the shapes of the letters. Both stayed black. Single-colour images are now paint (`paintFlat`), a path that
+  leaves most of its box free is lettering, and pictures seen through letters are converted.
+- **CMYK colours were neon** (naive formula). A 9x9x9x9 table made once with MuPDF's own profile is interpolated.
+- **Outlined letters** are kept as readable as text: white ones stay white on banners, dark red ones are lightened.
+  Backdrops use the real shape and the clip, not the bounding box.
+- **Pictures:** skies, faces, white hair and clothes no longer turn dark; white around a cut-out object turns dark; soft edges
+  no longer leave halos everywhere; labels inside drawings are converted completely.
+- **Covers** made of shapes and one large picture were taken for scans.
+- **Speed:** scan processing takes half the time with identical pixels (8 pages compared); saving a textbook 10 s instead of 36 s
+  (compression effort 50, about 5 % larger).
+- **OCR:** plates without text gave random letters; pages recognised with less than 40 % confidence get no text layer.
+
+Every page was compared by machine: cells with strong contrast in the original and none in the copy are reported.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page

@@ -8,6 +8,7 @@
 // A lightweight backdrop model (filled shapes, images, pattern areas in device space) lets text
 // be mapped against what is really underneath it.
 
+import { contrast } from "./color.js";
 import { tokenize, serialize, num } from "./tokenizer.js";
 import { makeFunction } from "./functions.js";
 import { remapShading as remapShadingObject } from "./shading.js";
@@ -60,7 +61,24 @@ function labToRgb(L, a, b) {
   return lin.map((v) => { v = Math.min(1, Math.max(0, v)); return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055; });
 }
 const rgbL = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-const cmykToRgb = (c, m, y, k) => [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
+/**
+ * CMYK as viewers show it (press inks: a 75/0/100 green is not neon). cmykTable: RGB of a 9x9x9x9 grid
+ * made with MuPDF's own colour management (see cmykGrid in pdf.js). Pure K stays a neutral grey.
+ */
+let cmykTable = null;
+export const setCmykTable = (t) => { cmykTable = t; };
+export const CMYK_STEPS = 9;
+function cmykToRgb(...v) {
+  const [c, m, y, k] = v.map((x) => Math.min(1, Math.max(0, x || 0)));
+  if (!cmykTable || (c < 0.005 && m < 0.005 && y < 0.005)) return [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
+  const N = CMYK_STEPS, out = [0, 0, 0], pos = [c, m, y, k].map((x) => { const p = x * (N - 1), i = Math.min(N - 2, Math.floor(p)); return [i, p - i]; });
+  for (let corner = 0; corner < 16; corner++) {
+    let w = 1, at = 0;
+    for (let d = 0; d < 4; d++) { const up = (corner >> d) & 1; w *= up ? pos[d][1] : 1 - pos[d][1]; at = at * N + pos[d][0] + up; }
+    if (w) for (let q = 0; q < 3; q++) out[q] += (w * cmykTable[at * 3 + q]) / 255;
+  }
+  return out;
+}
 
 /** Resolve a colour-space name into a converter: comps[] -> rgb. */
 function colorSpaceInfo(name, resources) {
@@ -304,7 +322,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     if (!pathBox) pathBox = { x0: dx, y0: dy, x1: dx, y1: dy };
     else { pathBox.x0 = Math.min(pathBox.x0, dx); pathBox.y0 = Math.min(pathBox.y0, dy); pathBox.x1 = Math.max(pathBox.x1, dx); pathBox.y1 = Math.max(pathBox.y1, dy); }
   };
-  const flushPath = () => { for (const p of pending) out.push(p); pending = []; pathRects = []; pathOther = false; pathBox = null; pathSegs = 0; };
+  const flushPath = () => { for (const p of pending) out.push(p); pending = []; pathRects = []; pathOther = false; pathBox = null; pathSegs = 0; shape = null; };
 
   const emitRgb = (which, rgb) => {
     const key = rgb.map((v) => v.toFixed(4)).join(" ");
@@ -334,11 +352,40 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
 
   function backdropAt(x, y) {
     // null: page background
-    return regions.find(x, y, (r) => (r.keep ? { keep: true }
+    return regions.find(x, y, (r) => (r.inside && !r.inside(x, y) ? null : r.keep ? { keep: true }
       : r.sample ? r.sample(x, y) // { color, changed }; null: see-through here
-        : { color: r.color, changed: r.changed !== false, surface: r.surface }));
+        : { color: r.color, changed: r.changed !== false, surface: r.surface, orig: r.orig }));
   }
   const unchanged = (bd) => bd && (bd.keep || bd.changed === false);
+
+  /**
+   * A small curved shape: usually a letter or a line of text converted to outlines (common in books
+   * from design software), or an icon. It has to stay as readable as it was.
+   */
+  // regions are cut to the clipping box: a clipped background is not behind text outside of it
+  const addRegion = (g) => {
+    const c = gs.clip;
+    if (c) g = { ...g, x0: Math.max(g.x0, c.x0), y0: Math.max(g.y0, c.y0), x1: Math.min(g.x1, c.x1), y1: Math.min(g.y1, c.y1) };
+    if (g.x1 > g.x0 && g.y1 > g.y0) regions.push(g);
+  };
+  const isOutline = () => {
+    if (!pathOther || pathSegs < 4 || !pathBox) return false;
+    const size = Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0);
+    if (pathSegs <= 10 && size >= 16 && gs.fill && rgbL(gs.fill) > 0.85) return false; // white disc or label, not a letter
+    if (size <= 48 || (pathSegs >= 14 && size <= 160)) return true; // many segments: large letters and ornaments, not boxes
+    return pathSegs >= 60 && coverage() < 0.4; // a whole paragraph in one path
+  };
+  /** Test for points inside the current path, made once per path. */
+  let shape = null, shapeEvenOdd = false;
+  const inShape = () => (shape ??= insideTest(pending, shapeCtm ?? gs.ctm, shapeEvenOdd));
+  let shapeCtm = null;
+  /** Share of the path's box that is painted: letters leave most of it free, backgrounds do not. */
+  const coverage = () => {
+    const test = inShape(), N = 24;
+    let n = 0;
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) if (test(pathBox.x0 + ((i + 0.5) / N) * (pathBox.x1 - pathBox.x0), pathBox.y0 + ((j + 0.5) / N) * (pathBox.y1 - pathBox.y0))) n++;
+    return n / (N * N);
+  };
 
   /** Emit the colour for a fill of the given role. Returns the mapped rgb (if a plain colour). */
   function paintFill(role) {
@@ -362,6 +409,8 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       // coloured text on a link gets the theme's link colour (black entries of a contents list do not)
       linked = !!ctx.links && !!gs.fill && Math.max(...gs.fill) - Math.min(...gs.fill) > 0.25 && ctx.links.some((l) => x >= l[0] && x <= l[2] && y >= l[1] && y <= l[3]);
     } else if (ctx.analyze) {
+      // light letters drawn as shapes mark the box below them as made for light text, too
+      if (isOutline() && gs.fill && !gs.fillPattern && gs.alpha > 0.5 && rgbL(gs.fill) > 0.85) ctx.textPoints.push([(pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2]);
       return null;
     } else if (pathBox) {
       bd = backdropAt((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2);
@@ -386,14 +435,25 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       else { rgb = linked ? ctx.mapper.ensureContrast(ctx.mapper.link, bd ? bd.color : ctx.mapper.bg) : ctx.mapper.mapText(gs.fill, bd ? bd.color : null); if (darkens()) setBlend("Normal"); }
     } else if (darkens() && unchanged(bd) && !bd.surface) {
       rgb = gs.fill; setBlend(gs.blend); // shade on a photo: as designed
+    } else if (unchanged(bd) && isOutline()) {
+      rgb = gs.fill; // lettering on a photo or on a banner that keeps its colour
+      if (darkens()) setBlend("Normal");
     } else {
       // A "surface" is a container that carries light text (dark card / banner designed for light
       // text). Such dark surfaces keep their colour; everything else (logos, icons, rules) is mapped.
-      const surface = pathBox && pathBox.x1 - pathBox.x0 >= 12 && pathBox.y1 - pathBox.y0 >= 12 &&
-        !!ctx.textPoints?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1);
-      rgb = surface ? ctx.mapper.mapSurface(gs.fill) : ctx.mapper.mapPaint(gs.fill);
+      const lettering = isOutline() && pathSegs > 16;
+      const surface = !lettering && pathBox && pathBox.x1 - pathBox.x0 >= 12 && pathBox.y1 - pathBox.y0 >= 12 &&
+        !!ctx.textPoints?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1, pathOther ? inShape() : null);
+      // large coloured areas that are dark already (book covers, side bars) need no lightening
+      const large = !lettering && pathBox && (pathBox.x1 - pathBox.x0) * (pathBox.y1 - pathBox.y0) >= 8000 && ctx.mapper.isDeep(gs.fill);
+      rgb = surface || large ? ctx.mapper.mapSurface(gs.fill) : ctx.mapper.mapPaint(gs.fill);
       // a dark surface kept as designed: text on it keeps its colour too (white stays white)
       if (rgb === gs.fill) { if (darkens()) setBlend("Normal"); emitRgb("fill", rgb); return { rgb, kept: true }; }
+      if (isOutline()) {
+        // as much contrast as in the original, up to the level required for text
+        const was = contrast(gs.fill, bd ? bd.orig ?? [1, 1, 1] : [1, 1, 1]);
+        if (was > 1.6) rgb = ctx.mapper.ensureContrast(rgb, bd?.color ?? ctx.mapper.bg, Math.min(4.5, was));
+      }
       if (darkens()) {
         // opaque dark paint is ink. Light tints and translucent shadows only modify what is below them
         // (a shadow becomes invisible, as shadows are on a dark page): not a backdrop of their own
@@ -413,20 +473,76 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       return;
     }
     if (gs.stroke === undefined || gs.stroke === null) return;
-    emitRgb("stroke", role === "text" ? ctx.mapper.mapText(gs.stroke, null) : ctx.mapper.mapPaint(gs.stroke));
+    // light lines on a photo or on a dark area that keeps its colour stay light
+    const onDark = role !== "text" && pathBox && rgbL(gs.stroke) > 0.6 && unchanged(backdropAt((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2));
+    emitRgb("stroke", role === "text" ? ctx.mapper.mapText(gs.stroke, null) : onDark ? gs.stroke : ctx.mapper.mapPaint(gs.stroke));
   }
 
   const nums = (ops) => ops.filter((o) => o.type === "number").map((o) => o.value);
 
+  /** Is a remembered clip (gs.clipShape) made of letters, not the outline of a picture? */
+  function isLettering(s) {
+    if (!s || s.segs < 40) return false;
+    if (s.letters === undefined) {
+      pathBox = s.box; shape = insideTest(s.path, s.ctm, s.evenOdd);
+      s.letters = coverage() < 0.4;
+      flushPath();
+    }
+    return s.letters;
+  }
+
+  /** Remember a filled path as backdrop of what is painted later. */
+  function noteFill(res) {
+    if (!res || !pathBox) return;
+    const paint = { color: res.rgb, orig: gs.fill, changed: !res.kept, surface: res.kept };
+    if (res.keep) addRegion({ ...pathBox, inside: pathOther ? inShape() : null, keep: true });
+    else if (res.rgb && !pathOther) {
+      for (const [x, y, w, h] of pathRects) {
+        const p1 = apply(gs.ctm, x, y), p2 = apply(gs.ctm, x + w, y + h);
+        addRegion({ x0: Math.min(p1[0], p2[0]), y0: Math.min(p1[1], p2[1]), x1: Math.max(p1[0], p2[0]), y1: Math.max(p1[1], p2[1]), ...paint });
+      }
+    } else if (res.rgb && pathSegs <= (isOutline() ? 16 : 60) && (pathBox.x1 - pathBox.x0) * (pathBox.y1 - pathBox.y0) > 400) { // more segments: a drawing or a line of letters
+      addRegion({ ...pathBox, inside: inShape(), ...paint }); // e.g. rounded cards
+    }
+  }
+
+  /**
+   * An image of a single colour is paint, not a picture. Design software exports flattened pages this
+   * way: whole paragraphs are one black pixel, stretched and clipped to the shapes of the letters.
+   */
+  function paintFlat(color) {
+    const was = [gs.fill, gs.fillPattern], c = gs.clip, s = gs.clipShape;
+    for (const [x, y] of [[0, 0], [1, 0], [0, 1], [1, 1]]) addPt(x, y);
+    if (c) pathBox = { x0: Math.max(pathBox.x0, c.x0), y0: Math.max(pathBox.y0, c.y0), x1: Math.min(pathBox.x1, c.x1), y1: Math.min(pathBox.y1, c.y1) };
+    if (pathBox.x1 > pathBox.x0 && pathBox.y1 > pathBox.y0) {
+      if (s) { pending = s.path; shapeCtm = s.ctm; shapeEvenOdd = s.evenOdd; pathSegs = s.segs; pathOther = true; } else { pathRects = [[0, 0, 1, 1]]; pathSegs = 1; }
+      gs.fill = color; gs.fillPattern = null;
+      // a dark tile (night sky, part of a dark picture) stays; a thin dark line does so only on a dark ground
+      const tile = !s && !ctx.analyze && (rgbL(color) < 0.4 || ctx.mapper.isDeep(color)) && (Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) >= 3 ||
+        unchanged(backdropAt((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2)));
+      if (tile) { if (darkens()) setBlend("Normal"); emitRgb("fill", color); }
+      const res = tile ? { rgb: color, kept: true } : paintFill("fill");
+      if (!ctx.analyze) noteFill(res);
+      [gs.fill, gs.fillPattern] = was;
+    }
+    pending = []; shapeCtm = null;
+    flushPath();
+    if (!ctx.analyze) out.push({ op: "re", operands: [0, 0, 1, 1].map(num) }, { op: "f", operands: [] });
+  }
+
   /** Draw an image: a converted copy under a new name, or the original. xo: the image XObject. */
   function paintImage(xo, name, original) {
+    const flat = ctx.flatColor?.(xo);
+    if (flat) { paintFlat(flat); return; }
+    // a dark image that is only visible through the shapes of letters is text: it must become light
+    const letters = !ctx.analyze && isLettering(gs.clipShape);
     // drawn size in points: the compression option reduces images to a resolution that fits it
-    const conv = ctx.analyze || !ctx.convertImage ? null : ctx.convertImage(xo, Math.max(Math.hypot(gs.ctm[0], gs.ctm[1]), Math.hypot(gs.ctm[2], gs.ctm[3])));
+    const conv = ctx.analyze || !ctx.convertImage ? null : ctx.convertImage(xo, Math.max(Math.hypot(gs.ctm[0], gs.ctm[1]), Math.hypot(gs.ctm[2], gs.ctm[3])), letters);
     if (conv) { // unit square -> device space bbox, with pixel sampler for text backdrop
       const m = gs.ctm; const pts = [apply(m, 0, 0), apply(m, 1, 0), apply(m, 0, 1), apply(m, 1, 1)];
       const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
       const inv = invert(m);
-      regions.push({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), sample: (x, y) => { const [u, v] = apply(inv, x, y); return conv.sample(u, 1 - v); } });
+      addRegion({ x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys), sample: (x, y) => { const [u, v] = apply(inv, x, y); return conv.sample(u, 1 - v); } });
     }
     if (darkens()) setBlend(conv?.newRef ? "Screen" : gs.blend);
     if (!conv?.newRef) { out.push(original); return; }
@@ -499,7 +615,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         if (same) { regions.push(g); continue; }
         const p = [apply(move, g.x0, g.y0), apply(move, g.x1, g.y0), apply(move, g.x0, g.y1), apply(move, g.x1, g.y1)];
         const xs = p.map((c) => c[0]), ys = p.map((c) => c[1]);
-        regions.push({ ...g, x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys), ...(g.sample ? { sample: (x, y) => g.sample(...apply(back, x, y)) } : {}) });
+        regions.push({ ...g, x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys), ...(g.sample ? { sample: (x, y) => g.sample(...apply(back, x, y)) } : {}), ...(g.inside ? { inside: (x, y) => g.inside(...apply(back, x, y)) } : {}) });
       }
     }
     const nn = name + "_dk" + hit.nref.asIndirect();
@@ -548,24 +664,20 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       continue;
     }
     if (PAINT_OPS.has(op)) {
-      if (op === "n") { flushPath(); out.push(ins); continue; }
+      const clips = pathBox && pending.some((p) => p.op === "W" || p.op === "W*") ? pathBox : null;
+      // a clip in the shape of letters is remembered: what is painted through it is lettering (paintFlat)
+      const letters = clips && pathOther && pathSegs >= 4 ? { path: pending, ctm: gs.ctm, box: pathBox, segs: pathSegs, evenOdd: pending.some((p) => p.op === "W*") } : null;
+      const clip = () => { if (letters) gs.clipShape = letters; if (clips) { const c = gs.clip; gs.clip = c ? { x0: Math.max(c.x0, clips.x0), y0: Math.max(c.y0, clips.y0), x1: Math.min(c.x1, clips.x1), y1: Math.min(c.y1, clips.y1) } : { ...clips }; } };
+      if (op === "n") { flushPath(); clip(); out.push(ins); continue; }
       const fills = !(op === "S" || op === "s");
       const strokes = op === "S" || op === "s" || op.startsWith("B") || op.startsWith("b");
       let res = null;
+      shapeEvenOdd = op.includes("*");
       if (fills) res = paintFill("fill");
       if (strokes) paintStroke("stroke");
-      if (fills && res && pathBox) {
-        if (res.keep) regions.push({ ...pathBox, keep: true });
-        else if (res.rgb && !pathOther) {
-          for (const [x, y, w, h] of pathRects) {
-            const p1 = apply(gs.ctm, x, y), p2 = apply(gs.ctm, x + w, y + h);
-            regions.push({ x0: Math.min(p1[0], p2[0]), y0: Math.min(p1[1], p2[1]), x1: Math.max(p1[0], p2[0]), y1: Math.max(p1[1], p2[1]), color: res.rgb, changed: !res.kept, surface: res.kept });
-          }
-        } else if (res.rgb && (pathBox.x1 - pathBox.x0) * (pathBox.y1 - pathBox.y0) > 400) {
-          regions.push({ ...pathBox, color: res.rgb, changed: !res.kept, surface: res.kept }); // e.g. rounded cards: bbox approximation
-        }
-      }
+      if (fills) noteFill(res);
       flushPath();
+      clip();
       out.push(ins);
       continue;
     }
@@ -686,7 +798,9 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       case "sh": {
         ctx.stats.shadings++;
         const name = operands[0]?.value;
-        const nn = ctx.analyze || name === undefined ? null : remapShadingResource(ctx, resources, name, (c) => ctx.mapper.mapPaint(c));
+        const c = gs.clip, on = c && !ctx.analyze ? backdropAt((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2) : null;
+        // on a photo or a dark area that keeps its colours, a gradient keeps them too
+        const nn = ctx.analyze || name === undefined || unchanged(on) ? null : remapShadingResource(ctx, resources, name, (c) => ctx.mapper.mapPaint(c));
         out.push(nn ? { op: "sh", operands: [{ type: "name", raw: nameToken(nn), value: nn }] } : ins);
         break;
       }
@@ -696,6 +810,40 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
   if (pending.length) flushPath();
   if (ctx.used?.res === resources && !ctx.analyze) for (const x of out) if (x.op === "Do" && x.operands[0]) ctx.used.names.add(x.operands[0].value);
   return serialize(out);
+}
+
+/** Is a point inside a path? Curves are flattened when the first point is tested. */
+function insideTest(path, ctm, evenOdd) {
+  let edges = null;
+  const build = () => {
+    edges = [];
+    let cur = [0, 0], start = cur;
+    const line = (p) => { edges.push([cur, p]); cur = p; };
+    const curve = (a, b, c) => {
+      const s = cur;
+      for (let k = 1; k <= 8; k++) { const t = k / 8, u = 1 - t; line([0, 1].map((q) => u * u * u * s[q] + 3 * u * u * t * a[q] + 3 * u * t * t * b[q] + t * t * t * c[q])); }
+    };
+    for (const { op, operands } of path) {
+      const v = operands.map((o) => o.value), p = (k) => apply(ctm, v[k], v[k + 1]);
+      if (op === "m") { line(start); start = cur = p(0); }
+      else if (op === "l") line(p(0));
+      else if (op === "c") curve(p(0), p(2), p(4));
+      else if (op === "v") curve(cur, p(0), p(2));
+      else if (op === "y") curve(p(0), p(2), p(2));
+      else if (op === "h") line(start);
+      else if (op === "re") { line(start); start = cur = p(0); for (const [x, y] of [[v[0] + v[2], v[1]], [v[0] + v[2], v[1] + v[3]], [v[0], v[1] + v[3]]]) line(apply(ctm, x, y)); line(start); }
+    }
+    line(start);
+  };
+  return (x, y) => {
+    if (!edges) build();
+    let winding = 0, crossings = 0;
+    for (const [[ax, ay], [bx, by]] of edges) {
+      if (ay > y === by > y || x >= ax + ((y - ay) / (by - ay)) * (bx - ax)) continue;
+      crossings++; winding += by > ay ? 1 : -1;
+    }
+    return evenOdd ? crossings % 2 === 1 : winding !== 0;
+  };
 }
 
 function invert(m) {

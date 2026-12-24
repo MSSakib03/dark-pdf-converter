@@ -76,6 +76,7 @@ Development notes and measurements are in [DEVLOG.md](DEVLOG.md); a complete pro
 - Digital signatures become invalid after conversion (the content changes). A warning is shown next to the converted file.
 - DOCX → dark PDF is not done in the browser. Export a PDF from Word (File → Save as → PDF) and convert that PDF.
 - Very faint photos inside scanned text pages can still be missed; set such a page to *Keep*.
+- Flags and logos drawn as shapes are recoloured like other drawings (white parts turn dark); set such a page to *Keep*.
 - PPTX and XLSX have no preview. Old Office files (.doc, .ppt, .xls) and DRM-protected e-books are not supported.
 - Text recognition makes mistakes, more with poor scans, and does not read handwriting.
 - Results of password-protected PDFs are not kept after a refresh.

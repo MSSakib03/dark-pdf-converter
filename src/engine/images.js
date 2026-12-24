@@ -42,12 +42,12 @@ function lutApply({ lut, N }, r, g, b, out, o) {
   const fr = r * s, fg = g * s, fb = b * s;
   const r0 = Math.min(N - 2, fr | 0), g0 = Math.min(N - 2, fg | 0), b0 = Math.min(N - 2, fb | 0);
   const dr = fr - r0, dg = fg - g0, db = fb - b0;
-  for (let c = 0; c < 3; c++) {
-    const at = (i, j, k) => lut[((i * N + j) * N + k) * 3 + c];
-    const c00 = at(r0, g0, b0) * (1 - db) + at(r0, g0, b0 + 1) * db;
-    const c01 = at(r0, g0 + 1, b0) * (1 - db) + at(r0, g0 + 1, b0 + 1) * db;
-    const c10 = at(r0 + 1, g0, b0) * (1 - db) + at(r0 + 1, g0, b0 + 1) * db;
-    const c11 = at(r0 + 1, g0 + 1, b0) * (1 - db) + at(r0 + 1, g0 + 1, b0 + 1) * db;
+  const p00 = ((r0 * N + g0) * N + b0) * 3, p01 = p00 + N * 3, p10 = p00 + N * N * 3, p11 = p10 + N * 3;
+  for (let c = 0; c < 3; c++) { // runs for every pixel: no inner functions
+    const c00 = lut[p00 + c] * (1 - db) + lut[p00 + 3 + c] * db;
+    const c01 = lut[p01 + c] * (1 - db) + lut[p01 + 3 + c] * db;
+    const c10 = lut[p10 + c] * (1 - db) + lut[p10 + 3 + c] * db;
+    const c11 = lut[p11 + c] * (1 - db) + lut[p11 + 3 + c] * db;
     out[o + c] = (c00 * (1 - dg) + c01 * dg) * (1 - dr) + (c10 * (1 - dg) + c11 * dg) * dr;
   }
 }
@@ -93,6 +93,10 @@ export function classifyMasked(px, w, h, nc, alpha) {
   return { cls: classify(ref, w, h, 3).cls, ref };
 }
 
+/** Skin colours of drawn or photographed people, and the dark of hair: such pictures never become negatives. */
+const isSkin = (r, g, b) => r > 120 && r > g + 18 && g > b + 8 && r - b > 40 && r - b < 130 && g > r * 0.55;
+const isDark = (r, g, b) => Math.max(r, g, b) < 75;
+
 /** Paper mask: light, low-chroma pixels flood-filled from the image border (on downscaled image). */
 function paperMask(small, W, H) {
   const cand = new Uint8Array(W * H);
@@ -116,6 +120,69 @@ function paperMask(small, W, H) {
     if (x > 0) push(x - 1, y); if (x < W - 1) push(x + 1, y); if (y > 0) push(x, y - 1); if (y < H - 1) push(x, y + 1);
   }
   return { mask, cand };
+}
+
+/**
+ * The even background of a cut-out picture: the most common light colour along the border and what is
+ * connected to it. Unlike paperMask it does not take bright sky, water or skin for paper.
+ * Returns { mask, frac, ring, bottom, chroma }: ring = share of the picture's outline that is paper.
+ */
+function evenPaper(small, W, H) {
+  const n = W * H, L = new Float32Array(n), A = new Float32Array(n), B = new Float32Array(n);
+  for (let j = 0; j < n; j++) [L[j], A[j], B[j]] = rgbToOklab([small[j * 3] / 255, small[j * 3 + 1] / 255, small[j * 3 + 2] / 255]);
+  const outline = (d) => {
+    const top = [], sides = [], bottom = [];
+    for (let x = d; x < W - d; x++) { top.push(d * W + x); bottom.push((H - 1 - d) * W + x); }
+    for (let y = d + 1; y < H - 1 - d; y++) sides.push(y * W + d, y * W + W - 1 - d);
+    return { all: [...top, ...sides, ...bottom], bottom };
+  };
+  const d = Math.round(Math.min(W, H) * 0.02) + 1;
+  let best = null;
+  for (const depth of W > 4 * d && H > 4 * d ? [0, d] : [0]) { // just inside the frame of a framed picture
+    const line = outline(depth), bins = new Map();
+    for (const j of line.all) if (L[j] > 0.86 && Math.hypot(A[j], B[j]) < 0.06) {
+      const k = Math.round(L[j] * 50) * 10000 + Math.round(A[j] * 60 + 50) * 100 + Math.round(B[j] * 60 + 50), b = bins.get(k) ?? [0, 0, 0, 0];
+      b[0]++; b[1] += L[j]; b[2] += A[j]; b[3] += B[j]; bins.set(k, b);
+    }
+    const top = [...bins.values()].sort((a, b) => b[0] - a[0])[0];
+    if (!top) continue;
+    const [pl, pa, pb] = [top[1] / top[0], top[2] / top[0], top[3] / top[0]];
+    const even = (j) => Math.abs(L[j] - pl) < 0.035 && Math.hypot(A[j] - pa, B[j] - pb) < 0.018;
+    const share = (list) => list.reduce((s, j) => s + (even(j) ? 1 : 0), 0) / list.length;
+    const ring = share(line.all);
+    if (!best || ring > best.ring) best = { ring, bottom: share(line.bottom), chroma: Math.hypot(pa, pb), even, line, pl, pa, pb };
+  }
+  const mask = new Uint8Array(n);
+  if (!best) return { mask, light: 0, open: 0, frac: 0, ring: 0, bottom: 0, chroma: 0 };
+  const stack = [];
+  for (const j of best.line.all) if (best.even(j) && !mask[j]) { mask[j] = 1; stack.push(j); }
+  let count = 0;
+  while (stack.length) {
+    const j = stack.pop(), x = j % W; count++;
+    for (const k of [x > 0 ? j - 1 : -1, x < W - 1 ? j + 1 : -1, j - W, j + W]) {
+      if (k < 0 || k >= n || mask[k]) continue;
+      // soft shadows and glows around the picture belong to the paper: same hue, slowly getting darker
+      if (best.even(k) || (L[k] > 0.78 && Math.abs(L[k] - L[j]) < 0.03 && Math.hypot(A[k] - best.pa, B[k] - best.pb) < 0.014)) { mask[k] = 1; stack.push(k); }
+    }
+  }
+  // where the background ends without an edge (washes, clouds) the cut would be an arbitrary, ragged line
+  let rim = 0, open = 0;
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+    const j = y * W + x;
+    if (mask[j]) for (const k of [j + 1, j - 1, j + W, j - W]) if (!mask[k]) { rim++; if (Math.abs(L[k] - L[j]) + Math.hypot(A[k] - A[j], B[k] - B[j]) < 0.025) open++; }
+  }
+  // large areas of exactly the same white enclosed by lines (maps, diagrams) are paper as well
+  const pl = best.pl, exact = (j) => !mask[j] && !seen[j] && Math.abs(L[j] - pl) < 0.012 && Math.hypot(A[j] - best.pa, B[j] - best.pb) < 0.008, seen = new Uint8Array(n);
+  if (pl > 0.96) for (let s = 0; s < n; s++) {
+    if (!exact(s)) continue;
+    const area = [s]; seen[s] = 1;
+    for (let q = 0; q < area.length; q++) {
+      const j = area[q], x = j % W;
+      for (const k of [x > 0 ? j - 1 : -1, x < W - 1 ? j + 1 : -1, j - W, j + W]) if (k >= 0 && k < n && exact(k)) { seen[k] = 1; area.push(k); }
+    }
+    if (area.length > n * 0.04) { for (const j of area) mask[j] = 1; count += area.length; }
+  }
+  return { mask, light: pl, open: rim ? open / rim : 0, frac: count / n, ring: best.ring, bottom: best.bottom, chroma: best.chroma };
 }
 
 export function classify(px, w, h, nc) {
@@ -160,9 +227,23 @@ export function classify(px, w, h, nc) {
   const solidFlatFrac = solid ? solidFlat / solid : 1;
   const stats = { paperFrac: +paperFrac.toFixed(3), lightFrac: +(light / tot).toFixed(3), flatFrac: +flatFrac.toFixed(3), solidFrac: +solidFrac.toFixed(3), solidFlatFrac: +solidFlatFrac.toFixed(3), meanSat: +(nonPaper ? sat / nonPaper : 0).toFixed(3) };
   let cls = "photo";
-  const hasPhotoRegion = solidFrac > 0.05 && solidFlatFrac < 0.45;
+  // one light, even colour (a banner or box exported as an image): a tint like any other
+  let mean = 0, varied = 0;
+  for (let j = 0; j < W * H; j++) mean += (0.2126 * small[j * 3] + 0.7152 * small[j * 3 + 1] + 0.0722 * small[j * 3 + 2]) / (W * H);
+  if (mean > 165) for (let j = 0; j < W * H; j++) if (Math.abs(0.2126 * small[j * 3] + 0.7152 * small[j * 3 + 1] + 0.0722 * small[j * 3 + 2] - mean) > 14) varied++;
+  if (mean > 165 && varied < W * H * 0.03) return { cls: "diagram", stats };
+  let skin = 0, dark = 0;
+  for (let j = 0; j < W * H; j++) { const c = [small[j * 3], small[j * 3 + 1], small[j * 3 + 2]]; if (isSkin(...c)) skin++; else if (isDark(...c)) dark++; }
+  const people = solidFrac > 0.08 && skin > W * H * 0.008 && dark > W * H * 0.015;
+  const hasPhotoRegion = (solidFrac > 0.05 && solidFlatFrac < 0.45) || people;
   if (paperFrac > 0.2 && !hasPhotoRegion) cls = "diagram";
-  else if (paperFrac > 0.08) cls = "photo-on-paper";
+  else if (paperFrac > 0.08) {
+    // A drawing or object cut out on paper has the paper on most sides. In a photograph a bright sky
+    // touches the top only; a cream wall or a pale face is no paper either.
+    const p = evenPaper(small, W, H);
+    Object.assign(stats, { ring: +p.ring.toFixed(2), bottom: +p.bottom.toFixed(2), even: +p.frac.toFixed(2), open: +p.open.toFixed(2), chroma: +p.chroma.toFixed(3) });
+    if (p.frac > 0.08 && p.light >= 0.95 && p.open < (p.chroma > 0.02 ? 0.2 : 0.55) && p.ring >= (p.chroma > 0.02 ? 0.75 : p.bottom < 0.1 ? 0.5 : 0.4)) cls = "photo-on-paper";
+  }
   return { cls, stats };
 }
 
@@ -178,7 +259,7 @@ export function transform(px, w, h, nc, cls, lut, opts = {}) {
     for (let i = 0; i < w * h * nc; i += nc) { lutApply(lut, px[i], px[i + 1], px[i + 2], tmp, 0); px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2]; }
   } else if (cls === "photo-on-paper") {
     const { small, W, H, f } = opts.ref ? downscale(opts.ref, w, h, 3, 512) : downscale(px, w, h, nc, 512);
-    const { mask } = paperMask(small, W, H);
+    const { mask } = evenPaper(small, W, H);
     // Document region = everything except "solid" picture content. Solid content is the
     // morphological opening of the non-paper mask: thin structures (text, rules, arrows)
     // vanish, large photo/illustration areas survive. Text drawn into the image on paper
@@ -189,7 +270,7 @@ export function transform(px, w, h, nc, cls, lut, opts = {}) {
     const opened = morph(morph(nonPaper, W, H, R, "min"), W, H, R + 1, "max");
     const solid = keepTexturedComponents(opened, small, W, H);
     const doc = new Uint8Array(W * H);
-    for (let j = 0; j < W * H; j++) doc[j] = solid[j] ? 0 : 1;
+    for (let j = 0; j < W * H; j++) doc[j] = solid[j] && !mask[j] ? 0 : 1;
     const soft = blurMask(doc, W, H, 2);
     const dim = opts.photoDim ?? 0.92;
     for (let y = 0; y < h; y++) {
@@ -212,14 +293,16 @@ export function transform(px, w, h, nc, cls, lut, opts = {}) {
   return (u, v) => {
     const cx = Math.round(Math.min(1, Math.max(0, u)) * (W - 1)), cy = Math.round(Math.min(1, Math.max(0, v)) * (H - 1));
     let r = 0, g = 0, b = 0, d = 0, c = 0;
+    const o = [0, 0, 0];
     for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
       const x = Math.min(W - 1, Math.max(0, cx + dx)), y = Math.min(H - 1, Math.max(0, cy + dy));
       const j = (y * W + x) * 3;
+      for (let q = 0; q < 3; q++) o[q] += before.small[j + q];
       r += after.small[j]; g += after.small[j + 1]; b += after.small[j + 2];
       d += Math.abs(after.small[j] - before.small[j]) + Math.abs(after.small[j + 1] - before.small[j + 1]) + Math.abs(after.small[j + 2] - before.small[j + 2]);
       c++;
     }
-    return { color: [r / c / 255, g / c / 255, b / c / 255], changed: d / c / 3 / 255 > 0.12 };
+    return { color: [r / c / 255, g / c / 255, b / c / 255], changed: d / c / 3 / 255 > 0.12, orig: o.map((v) => v / c / 255) };
   };
 }
 
@@ -235,10 +318,14 @@ function keepTexturedComponents(maskIn, small, W, H) {
     if (!maskIn[s] || label[s] >= 0) continue;
     const members = [];
     label[s] = s; stack.push(s);
-    let flat = 0, interior = 0;
+    let flat = 0, interior = 0, skin = 0, dark = 0, sat = 0, x0 = W, x1 = 0, y0 = H, y1 = 0;
     while (stack.length) {
       const j = stack.pop(); members.push(j);
       const x = j % W, y = (j / W) | 0;
+      const r = small[j * 3], g = small[j * 3 + 1], b = small[j * 3 + 2];
+      if (isSkin(r, g, b)) skin++; else if (isDark(r, g, b)) dark++;
+      sat += Math.max(r, g, b) - Math.min(r, g, b);
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
       if (x > 1 && x < W - 2 && y > 1 && y < H - 2 && maskIn[j - 2] && maskIn[j + 2] && maskIn[j - 2 * W] && maskIn[j + 2 * W]) {
         interior++;
         let g = 0;
@@ -249,8 +336,11 @@ function keepTexturedComponents(maskIn, small, W, H) {
         if (k >= 0 && maskIn[k] && label[k] < 0) { label[k] = s; stack.push(k); }
       }
     }
-    const textured = interior > 0 && flat / interior < 0.5 && members.length > (W * H) / 300;
-    if (textured) for (const j of members) out[j] = 1;
+    const n = members.length, large = n > (W * H) / 300;
+    const textured = interior > 0 && flat / interior < 0.5 && large;
+    const people = large && skin > n * 0.03 && dark > n * 0.03; // also when drawn in even colours
+    const lettering = Math.min(x1 - x0, y1 - y0) < 0.1 * Math.max(W, H) && sat / n < 22; // black lettering on the paper
+    if ((textured || people) && !lettering) for (const j of members) out[j] = 1;
   }
   return out;
 }
