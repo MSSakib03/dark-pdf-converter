@@ -510,3 +510,21 @@ deploy `.github/workflows/deploy.yml`, tools `tools/`.
 Possible next steps: transparency groups/blend modes in page content, Type3 glyph
 colours, tiling patterns, OCR text layer (tesseract.js), better photo detection inside scanned text pages,
 memory reduction for very large scanned books on phones.
+
+## Helper workers for large computers (2026-12-25)
+
+- The engine prepares an image (`prepareImage`, reads only) and puts it into the file (`placeImage`) in two
+  steps. `convertPdfSteps` converts page by page; with `pages` and `collect` it only prepares the images of
+  some pages, with `imageCache` it takes prepared images instead of making them.
+- `helper.worker.ts`: the conversion worker starts helpers that prepare the images of every n-th page on
+  other cores, and waits before each page for the helper that has it. What a helper does not deliver is made
+  by the conversion worker itself.
+- Same file: all checks of `tools/parallel-check.mjs` that were run (three textbooks and one scanned book,
+  3 helpers) gave the same bytes except the random file ID; in the browser the file with 3 helpers and the
+  file on one core had the same bytes too. The other sample books and compression were not checked.
+- Speed, measured on a laptop with 4 cores / 8 threads (English Class 5, dev server): one core 31.7 s,
+  3 helpers 35.3 s, 2 helpers 37.5 s. No gain: threads that run next to each other each ran about half as
+  fast (Node: one third of the pages alone 13.5 s, three thirds at once 30 s).
+- So helpers are used only from 12 threads and 8 GB up, never on touch devices, with the memory saver, when
+  making a PDF light, or for files under 1 MB or over 300 MB. **Not measured on such a computer**: whether it
+  is faster there is unknown. Everything else converts on one core exactly as before.
