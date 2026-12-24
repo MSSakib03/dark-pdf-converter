@@ -63,7 +63,7 @@ Run it without arguments to see all options. Theme ids: `word`, `amoled`, `deep-
 |---|---|
 | Digital PDF | Content-stream rewrite with graphics-state tracking. Colours are mapped in OKLab by role; text is contrast-checked against what is actually underneath it (shapes, images, gradients). Already-dark pages are left as they are. |
 | Images in PDFs | Classified as diagram / photo-on-paper / photo. Diagrams are remapped, paper backgrounds inside illustrations become dark, photos are kept. |
-| Scanned PDF | Paper and illumination map → normalisation → soft ink mask → theme colours. Coloured ink keeps its hue; covers and photo pages are kept. |
+| Scanned PDF | Paper and illumination map → normalisation → soft ink mask → theme colours. Coloured ink keeps its hue; covers and photos are kept, the paper around photos turns dark. |
 | PPTX | Theme colours with their tints are resolved, mapped by role and written as explicit colours. Slides and shapes that are dark by design stay. |
 | XLSX | Every cell style gets the dark background, readable text and faint grid lines; conditional formats and charts too. |
 | EPUB | Colours in style sheets and pages are remapped; the text still reflows. |

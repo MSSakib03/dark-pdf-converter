@@ -328,6 +328,29 @@ check("white inline image turns dark", luma(pixel(run(makePdf([{ content: "q 200
   const ms = run(makePdf([{ content: c }])).report.ms;
   check("dense page (40,000 objects) in reasonable time", ms < 20000, `${ms} ms`);
 }
+{ // photo plate: the photos (one with a sky as light as the paper, slightly turned) are kept, the paper around them turns dark
+  const W = 1200, H = 1500, noise = (() => { let s = 7; return () => ((s = (s * 16807) % 2147483647) % 7) - 3; })();
+  const scan = (paint) => {
+    const px = new Uint8Array(W * H * 3);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const n = noise() / 2; px.set(paint(x, y).map((v) => Math.max(0, Math.min(255, v + n))), (y * W + x) * 3); }
+    const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], false); pm.getPixels().set(px);
+    const jpg = pm.asJPEG(92).slice();
+    const out = run(makePdf([{ content: "q 300 0 0 300 0 0 cm /I Do Q", resources: (d) => { const r = d.newDictionary(), x = d.newDictionary(); x.put("I", d.addImage(new mupdf.Image(jpg))); r.put("XObject", x); return r; } }]));
+    return (x, y) => luma(pixel(out.bytes, 0, Math.round((x / W) * 300), Math.round(300 - (y / H) * 300)));
+  };
+  const plate = scan((x, y) => {
+    const dots = 14 * Math.sin(x * 1.3) * Math.sin(y * 1.3), top = 60 + x * 0.02;
+    let v = 232;
+    if (x < 900 && y > top && y < top + 560) v = (y < top + 250 ? 222 : 110 + 40 * Math.sin(x / 40)) + dots;
+    else if (x > 300 && y > 850) v = 120 + 50 * Math.sin(x / 60) * Math.cos(y / 50) + dots;
+    else if (y > 720 && y < 745 && x > 400 && x < 800 && (x >> 3) % 3) v = 40;
+    return [v, v, v];
+  });
+  const sky = plate(450, 200), ground = plate(450, 520), second = plate(800, 1200), paper = [plate(1100, 300), plate(150, 1200), plate(600, 790)];
+  check("photo plate: photos kept, paper dark", sky > 150 && ground > 60 && second > 60 && Math.max(...paper) < 60, [sky, ground, second, ...paper].map(Math.round).join(" "));
+  const cover = scan((x, y) => (x < 250 && y > 300 && y < 600 ? [235, 235, 235] : Math.abs(x - 650) + Math.abs(y - 900) < 420 ? Array(3).fill(130 + 60 * Math.sin(x / 9) * Math.sin(y / 9)) : [150, 215, 170]));
+  check("coloured cover with a white label is kept", cover(1000, 200) > 130 && cover(100, 450) > 130 && cover(100, 1400) > 130, [cover(1000, 200), cover(100, 450), cover(100, 1400)].map(Math.round).join(" "));
+}
 { // a pale photo on a scanned text page stays a photo, the text around it is converted
   const W = 900, H = 900, px = new Uint8Array(W * H * 3);
   let seed = 7;

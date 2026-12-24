@@ -372,6 +372,11 @@ Found and fixed:
 - **Covers** made of shapes and one large picture were taken for scans.
 - **Speed:** scan processing takes half the time with identical pixels (8 pages compared); saving a textbook 10 s instead of 36 s
   (compression effort 50, about 5 % larger).
+- **Photo plates** (several photos with captions on one page) used to stay light as a whole. Now each photo is found by
+  its darkness or halftone texture (a sky can be as light as the paper, but blank paper has no texture), gets four
+  straight, possibly skewed sides, and only the paper and captions are converted. Library stamps that touch photos,
+  dark scan borders and white areas inside photos are handled. Coloured covers with a white label stay whole, and
+  darkened paper corners are no longer taken for photos.
 - **OCR:** plates without text gave random letters; pages recognised with less than 40 % confidence get no text layer.
 
 Every page was compared by machine: cells with strong contrast in the original and none in the copy are reported.

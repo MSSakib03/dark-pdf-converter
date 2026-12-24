@@ -130,7 +130,8 @@ DEVLOG.md         development log with all measurements and decisions
   remapped; photos are kept. Detection uses border-connected paper, morphological opening and textured components.
 - **Scanned pages** (one image >= 85 % of the page, no visible text, paper not pure white): paper/illumination map ->
   normalisation -> ink alpha -> despeckle (small *and* pale components) -> theme LUT. Coloured ink keeps its hue.
-  Covers / photo pages (large photo area or coloured paper) are kept and dimmed.
+  Coloured covers and full-page pictures are kept and dimmed. On photo plates (`platePhotos`) the photos are
+  kept and the paper with its captions is converted; photos are told from paper by their halftone texture.
 - **DOCX:** colours in the XML are rewritten (runs, shading, borders, highlights, theme colours, DrawingML,
   page background) and embedded images are processed. Layout is untouched. DOCX -> dark PDF is not done in the browser
   (LibreOffice WASM is ~300 MB); users export a PDF from Word and convert that.
