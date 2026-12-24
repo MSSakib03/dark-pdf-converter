@@ -43,14 +43,14 @@ export function FrameView({ job, renderer, options, optionsKey, current, title, 
   return (
     <div className="card p-0 overflow-hidden">
       <div className="flex flex-wrap items-center gap-3 px-4 sm:px-5 py-2 min-h-12 border-b border-line">
-        <h2 className="section-title">{title}</h2>
-        <div className="ml-auto flex items-center gap-2">
+        <h2 className="section-title flex-1 sm:flex-none">{title}</h2>
+        <div className="contents sm:flex sm:ml-auto sm:items-center sm:gap-2">
           {print && state === "ready" && (
             <button type="button" className="btn-secondary !h-9 text-xs" title="Opens the print dialog: choose “Save as PDF” there" onClick={() => { const w = frame.current?.contentWindow; w?.focus(); w?.print(); }}>
               <Icon name="print" className="size-4" /> Save as PDF
             </button>
           )}
-          <Segmented label="Version shown" value={side} onChange={setSide} className="min-w-[13rem]" options={[{ id: "dark", label: job.result && current ? "Dark" : "Dark preview" }, { id: "original", label: "Original" }]} />
+          <Segmented label="Version shown" value={side} onChange={setSide} className="w-full sm:w-auto sm:min-w-[13rem]" options={[{ id: "dark", label: job.result && current ? "Dark" : "Dark preview" }, { id: "original", label: "Original" }]} />
         </div>
       </div>
       {tooLarge ? <p className="p-4 text-sm text-zinc-400">This file is too large to preview here. It can still be converted.</p> : (

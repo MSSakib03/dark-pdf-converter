@@ -22,14 +22,14 @@ export function DropZone({ onFiles, compact }: { onFiles: (f: File[]) => void; c
       {compact ? (
         <div className="flex items-center gap-3">
           <Icon name="upload" className="size-4 text-zinc-400" />
-          <p className="flex-1 min-w-0 text-[13px] text-zinc-400 truncate">Drop more files here</p>
+          <p className="flex-1 min-w-0 text-[13px] text-zinc-400 truncate"><span className="pointer-coarse:hidden">Drop more files here</span><span className="hidden pointer-coarse:inline">More documents or pictures</span></p>
           <button onClick={() => input.current?.click()} className="btn-secondary !h-9 text-[13px]"><Icon name="plus" className="size-4" /> Add files</button>
         </div>
       ) : (
         <div className="flex flex-col items-start gap-4">
           <div>
-            <p className="font-display text-[22px] leading-tight">Drop your files here</p>
-            <p className="mt-1 text-[13px] text-zinc-400">Several at once, or a whole folder. Nothing is uploaded.</p>
+            <p className="font-display text-[22px] leading-tight"><span className="pointer-coarse:hidden">Drop your files here</span><span className="hidden pointer-coarse:inline">Choose your files</span></p>
+            <p className="mt-1 text-[13px] text-zinc-400"><span className="pointer-coarse:hidden">Several at once, or a whole folder.</span><span className="hidden pointer-coarse:inline">Several at once.</span> Nothing is uploaded.</p>
           </div>
           <button onClick={() => input.current?.click()} className="btn-primary w-full sm:w-auto"><Icon name="upload" className="size-4" /> Choose files</button>
           <ul className="flex flex-wrap gap-x-2.5 gap-y-1 text-xs text-zinc-500" aria-label="Formats that can be converted">

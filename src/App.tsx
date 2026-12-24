@@ -351,6 +351,22 @@ export default function App() {
   if (!render.current && typeof Worker !== "undefined") render.current = new RenderClient();
   const options = useMemo(() => (selectedJob ? optionsFor(settings, selectedJob, newPassword) : null), [settings, selectedJob, newPassword]);
 
+  // the one thing to do next: convert, cancel, or save what is converted
+  const mainAction = busy ? (
+    <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
+  ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
+    // everything is converted: the next step is to save it
+    <button onClick={() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll())} disabled={zipping} className="btn-primary flex-1">
+      <Icon name="download" className="size-4" /> {zipping ? "Zipping…" : doneCount === 1 ? "Download" : `Download all (ZIP, ${doneCount})`}
+    </button>
+  ) : (
+    <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
+      <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
+        : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "Nothing to convert"}
+    </button>
+  );
+  const runP = runningJob?.progress;
+
   return (
     <div className="min-h-dvh flex flex-col">
       <header className="border-b border-line bg-desk/90 backdrop-blur sticky top-0 z-20 pt-[env(safe-area-inset-top)]">
@@ -428,21 +444,8 @@ export default function App() {
                 ))}
               </ul>
               {outdatedCount > 0 && !busy && <p className="px-4 sm:px-5 py-2.5 border-t border-line text-xs text-amber-300">{outdatedCount === 1 ? "1 file was" : `${outdatedCount} files were`} converted with other settings. Press Convert to update.</p>}
-              <div className="flex gap-2 p-3 border-t border-line bg-black/15">
-                {busy ? (
-                  <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
-                ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
-                  // everything is converted: the next step is to save it
-                  <button onClick={() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll())} disabled={zipping} className="btn-primary flex-1">
-                    <Icon name="download" className="size-4" /> {zipping ? "Zipping…" : doneCount === 1 ? "Download" : `Download all (ZIP, ${doneCount})`}
-                  </button>
-                ) : (
-                  <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
-                    <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
-                      : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "Nothing to convert"}
-                  </button>
-                )}
-              </div>
+              {/* phones have this button in a bar at the bottom of the screen instead */}
+              <div className="hidden md:flex gap-2 p-3 border-t border-line bg-black/15">{mainAction}</div>
             </div>
           )}
 
@@ -462,6 +465,19 @@ export default function App() {
         </section>
       </main>
 
+      {/* phones: the next step is always in reach of the thumb, wherever the page is scrolled to */}
+      {jobs.length > 0 && (
+        <div className="md:hidden fixed inset-x-0 bottom-0 z-30 border-t border-line bg-desk/95 backdrop-blur px-[max(1rem,env(safe-area-inset-left))] pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+          {busy && runningJob && (
+            <p className="mb-2 flex items-baseline gap-2 text-xs text-zinc-400" aria-hidden="true">
+              <span className="truncate text-zinc-200">{runningJob.file.name}</span>
+              <span className="ml-auto shrink-0 tabular-nums">{runP ? `${runP.stage}${runP.total ? ` ${runP.page}/${runP.total}` : ""}` : ""}{runWaiting > 0 ? ` · ${runWaiting} waiting` : ""}</span>
+            </p>
+          )}
+          <div className="flex gap-2">{mainAction}</div>
+        </div>
+      )}
+
       {dragging && (
         <div className="fixed inset-0 z-40 pointer-events-none grid place-items-center bg-black/60 p-4" aria-hidden="true">
           <div className="rounded-xl border border-dashed border-amber-300 bg-panel px-10 py-7 text-center shadow-2xl">
@@ -471,7 +487,7 @@ export default function App() {
         </div>
       )}
 
-      <footer className="border-t border-line text-xs text-zinc-500">
+      <footer className={`border-t border-line text-xs text-zinc-500 ${jobs.length > 0 ? "pb-20 md:pb-0" : ""}`}>
         <div className="mx-auto max-w-[88rem] px-[max(1rem,env(safe-area-inset-left))] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] flex flex-col sm:flex-row gap-2 sm:items-center">
           <p>Everything runs locally in your browser with WebAssembly. No uploads, no tracking.</p>
           <p className="sm:ml-auto">Free & open source (AGPL-3.0) ·{" "}
