@@ -65,9 +65,9 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
   return (
     <div className="card p-0 overflow-hidden">
       <div className="flex flex-wrap items-center gap-3 px-4 sm:px-5 py-2 min-h-12 border-b border-line">
-        <h2 className="section-title">Word document</h2>
+        <h2 className="section-title flex-1 sm:flex-none">Word document</h2>
         {state === "ready" && (
-          <button type="button" className="btn-secondary !h-9 text-xs ml-auto" title="Opens the print dialog: choose “Save as PDF” there" onClick={() => {
+          <button type="button" className="btn-secondary !h-9 text-xs sm:ml-auto" title="Opens the print dialog: choose “Save as PDF” there" onClick={() => {
             // the pages as they are drawn here, each on a sheet of its own size
             const root = host.current?.shadowRoot, page = root?.querySelector<HTMLElement>("section");
             if (!root || !page) return;
@@ -79,7 +79,7 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
             printHtml(`<!DOCTYPE html><html><head><meta charset="utf-8"/>${styles}<style>${PRINT_CSS}@page{size:${page.offsetWidth}px ${sheet}px;margin:0}html,body{margin:0;background:${look.backgroundColor}}section.docx{margin:0 !important;box-shadow:none !important;break-after:page}</style></head><body>${copy.outerHTML}</body></html>`);
           }}><Icon name="print" className="size-4" /> Save as PDF</button>
         )}
-        <Segmented label="Version shown" value={side} onChange={setSide} className={`${state === "ready" ? "" : "ml-auto "}min-w-[13rem]`} options={[{ id: "dark", label: job.result && current ? "Dark" : "Dark preview" }, { id: "original", label: "Original" }]} />
+        <Segmented label="Version shown" value={side} onChange={setSide} className={`${state === "ready" ? "" : "sm:ml-auto "}w-full sm:w-auto sm:min-w-[13rem]`} options={[{ id: "dark", label: job.result && current ? "Dark" : "Dark preview" }, { id: "original", label: "Original" }]} />
       </div>
       {tooLarge ? <p className="p-4 text-sm text-zinc-400">This document is too large to preview here. It can still be converted.</p> : (
         <>
