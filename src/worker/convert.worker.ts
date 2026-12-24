@@ -2,21 +2,62 @@
 import * as mupdf from "mupdf";
 import * as fflate from "fflate";
 import { convertFile } from "../engine/convert.js";
+import { convertPdfSteps } from "../engine/pdf.js";
+import type { ToHelper, FromHelper } from "./helper.worker";
 import { addTextLayers } from "../engine/ocr.js";
 import { mergeToPdf } from "../engine/merge.js";
-import type { ToConvertWorker, FromConvertWorker, ConversionReport, FileKind } from "../lib/protocol";
+import type { ToConvertWorker, FromConvertWorker, ConversionReport, FileKind, ConvertOptions } from "../lib/protocol";
 
 const post = (msg: FromConvertWorker, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 /** The bytes as a buffer of their own that can be transferred. */
 const own = (b: Uint8Array) => (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b.buffer : b.slice().buffer) as ArrayBuffer;
 
-self.onmessage = (ev: MessageEvent<ToConvertWorker>) => {
+/**
+ * A PDF with helpers: they convert every n-th page on other cores to prepare its images, this worker
+ * converts all pages in order and takes the prepared images instead of making them. Before each page it
+ * waits for the helper that has that page. A helper that fails or is slow costs time, never correctness:
+ * an image that is not there is made here, exactly as without helpers.
+ */
+async function convertWithHelpers(bytes: ArrayBuffer, options: ConvertOptions, onProgress: (p: { page: number; total: number; stage: string }) => void) {
+  const count = options.helpers!, ready = new Map<string, unknown>(), taken = new Set<string>();
+  const done = Array<number>(count).fill(-1), ended = Array<boolean>(count).fill(false);
+  let wake: (() => void) | null = null;
+  const { helpers: _, ...plain } = options;
+  const helpers = Array.from({ length: count }, (_, index) => {
+    const w = new Worker(new URL("./helper.worker.ts", import.meta.url), { type: "module" });
+    w.onmessage = (ev: MessageEvent<FromHelper>) => {
+      const m = ev.data;
+      if (m.type === "ready") { const copy = bytes.slice(0); w.postMessage({ type: "start", bytes: copy, options: plain, index, count, ahead: 6 * count } satisfies ToHelper, [copy]); return; }
+      if (m.type === "page") { for (const [key, e] of m.entries) if (!taken.has(key) && !ready.has(key)) ready.set(key, e); done[index] = m.page; }
+      else ended[index] = true;
+      wake?.();
+    };
+    w.onerror = (ev) => { ev.preventDefault(); ended[index] = true; wake?.(); };
+    return w;
+  });
+  try {
+    const imageCache = { take(key: string) { const e = ready.get(key); if (e) { ready.delete(key); taken.add(key); } return e; } };
+    const steps = convertPdfSteps(mupdf, new Uint8Array(bytes), { ...plain, onProgress, imageCache }) as Generator<number, { bytes: Uint8Array; report: ConversionReport }>;
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return { kind: "pdf" as FileKind, ...step.value };
+      const page = step.value, owner = page % count;
+      for (const w of helpers) w.postMessage({ type: "at", page } satisfies ToHelper);
+      while (done[owner] < page && !ended[owner]) await new Promise<void>((r) => (wake = r));
+    }
+  } finally { for (const w of helpers) w.terminate(); }
+}
+const isPdf = (b: ArrayBuffer) => new TextDecoder("latin1").decode(new Uint8Array(b, 0, Math.min(1024, b.byteLength))).includes("%PDF");
+
+self.onmessage = async (ev: MessageEvent<ToConvertWorker>) => {
   const msg = ev.data;
   const { jobId } = msg;
   try {
     if (msg.type === "convert") {
       const onProgress = (p: { page: number; total: number; stage: string }) => post({ type: "progress", jobId, ...p });
-      const result = convertFile(mupdf, fflate, new Uint8Array(msg.bytes), { ...msg.options, onProgress }) as { kind: FileKind; bytes: Uint8Array; report: ConversionReport };
+      const result = msg.options.helpers && isPdf(msg.bytes)
+        ? await convertWithHelpers(msg.bytes, msg.options, onProgress)
+        : convertFile(mupdf, fflate, new Uint8Array(msg.bytes), { ...msg.options, onProgress }) as { kind: FileKind; bytes: Uint8Array; report: ConversionReport };
       const out = own(result.bytes);
       post({ type: "done", jobId, kind: result.kind, output: out, report: result.report }, [out]);
     } else if (msg.type === "merge") {

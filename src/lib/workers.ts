@@ -4,6 +4,20 @@ import type { ToConvertWorker, FromConvertWorker, ToRenderWorker, FromRenderWork
 interface Raw { kind: FileKind; output: ArrayBuffer; report?: ConversionReport }
 export type Progress = { page: number; total: number; stage: string };
 
+/**
+ * How many helper workers a PDF conversion gets. Each helper holds its own copy of the file and its own
+ * engine, so only computers with cores and memory to spare get any: phones, tablets, small computers, the
+ * memory saver and very large files convert on one core, as before. The converted file is the same.
+ */
+export function helperCount(o: ConvertOptions, size: number): number {
+  const nav = navigator as Navigator & { deviceMemory?: number; userAgentData?: { mobile?: boolean } };
+  const touchDevice = nav.userAgentData?.mobile || /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent) || (nav.maxTouchPoints > 1 && /Macintosh/.test(nav.userAgent));
+  const cores = nav.hardwareConcurrency || 1;
+  if (touchDevice || cores < 6 || (nav.deviceMemory !== undefined && nav.deviceMemory < 8)) return 0;
+  if (o.saveMemory || o.direction === "light" || size < 1_000_000 || size > 300_000_000) return 0;
+  return cores >= 12 ? 4 : cores >= 8 ? 3 : 2;
+}
+
 /** One conversion at a time; cancel() terminates the worker (the only way to stop WASM mid-page). */
 export class ConvertClient {
   private worker: Worker | null = null;
@@ -54,7 +68,7 @@ export class ConvertClient {
   }
 
   async convert(jobId: string, bytes: ArrayBuffer, options: ConvertOptions, onProgress: (p: Progress) => void) {
-    const r = await this.run({ type: "convert", jobId, bytes, options }, onProgress);
+    const r = await this.run({ type: "convert", jobId, bytes, options: { ...options, helpers: helperCount(options, bytes.byteLength) } }, onProgress);
     return { kind: r.kind, output: r.output, report: r.report! };
   }
 
