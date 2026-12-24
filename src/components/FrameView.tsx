@@ -42,7 +42,7 @@ export function FrameView({ job, renderer, options, optionsKey, current, title, 
 
   return (
     <div className="card p-0 overflow-hidden">
-      <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b border-white/5">
+      <div className="flex flex-wrap items-center gap-3 px-4 sm:px-5 py-2 min-h-12 border-b border-line">
         <h2 className="section-title">{title}</h2>
         <div className="ml-auto flex items-center gap-2">
           {print && state === "ready" && (
@@ -55,14 +55,14 @@ export function FrameView({ job, renderer, options, optionsKey, current, title, 
       </div>
       {tooLarge ? <p className="p-4 text-sm text-zinc-400">This file is too large to preview here. It can still be converted.</p> : (
         <>
-          <div className="bg-[#0b0c0e]">
+          <div className="bg-[#0a0908]">
             {state === "error" && <p className="p-4 text-sm text-rose-300">This file cannot be previewed.{job.status === "error" ? "" : " It can still be converted."}</p>}
             {state === "loading" && <div className="m-4 h-64 rounded bg-white/[0.03] motion-safe:animate-pulse" />}
             {/* no scripts run in the frame, and the page's rules keep it from loading anything from the internet */}
             {state === "ready" && <iframe ref={frame} title={`${title}: ${side === "dark" ? "dark version" : "original"}`} sandbox="allow-same-origin allow-modals" srcDoc={html + `<style>${PRINT_CSS}@page{margin:0}</style>`}
               className="block w-full h-[max(20rem,calc(100dvh-16rem))] border-0 bg-white" />}
           </div>
-          <p className="px-4 py-3 text-xs text-zinc-400 leading-relaxed border-t border-white/5">{note}</p>
+          <p className="px-4 py-3 text-xs text-zinc-400 leading-relaxed border-t border-line">{note}</p>
         </>
       )}
     </div>

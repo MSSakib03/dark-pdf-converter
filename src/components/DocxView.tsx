@@ -64,7 +64,7 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
 
   return (
     <div className="card p-0 overflow-hidden">
-      <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b border-white/5">
+      <div className="flex flex-wrap items-center gap-3 px-4 sm:px-5 py-2 min-h-12 border-b border-line">
         <h2 className="section-title">Word document</h2>
         {state === "ready" && (
           <button type="button" className="btn-secondary !h-9 text-xs ml-auto" title="Opens the print dialog: choose “Save as PDF” there" onClick={() => {
@@ -83,13 +83,13 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
       </div>
       {tooLarge ? <p className="p-4 text-sm text-zinc-400">This document is too large to preview here. It can still be converted.</p> : (
         <>
-          <div className="bg-[#0b0c0e] p-3 sm:p-5 max-h-[calc(100dvh-14rem)] min-h-64 overflow-auto"
+          <div className="bg-[#0a0908] p-3 sm:p-5 max-h-[calc(100dvh-14rem)] min-h-64 overflow-auto"
             onClick={(e) => { if ((e.nativeEvent.composedPath()[0] as HTMLElement).closest?.("a")) e.preventDefault(); }}>
             {state === "error" && <p className="text-sm text-rose-300">This document cannot be previewed.{job.status === "error" ? "" : " It can still be converted."}</p>}
             {state === "loading" && <div className="h-64 rounded bg-white/[0.03] motion-safe:animate-pulse" />}
             <div ref={host} className={state === "ready" ? "" : "invisible h-0 overflow-hidden"} />
           </div>
-          <p className="px-4 py-3 text-xs text-zinc-400 leading-relaxed border-t border-white/5">An approximate view: fonts and page breaks can differ from Word. The converted file keeps the original layout. For a dark PDF, press “Save as PDF” above (the print dialog of the browser opens), or save the document as PDF in Word and add that PDF here.</p>
+          <p className="px-4 py-3 text-xs text-zinc-400 leading-relaxed border-t border-line">An approximate view: fonts and page breaks can differ from Word. The converted file keeps the original layout. For a dark PDF, press “Save as PDF” above (the print dialog of the browser opens), or save the document as PDF in Word and add that PDF here.</p>
         </>
       )}
     </div>
