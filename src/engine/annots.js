@@ -14,6 +14,7 @@
 
 import { rewriteStream, copyDict } from "./rewrite.js";
 import { tokenize } from "./tokenizer.js";
+import { Points, Regions } from "./spatial.js";
 
 const IDENT = [1, 0, 0, 1, 0, 0];
 const SKIP = new Set(["Link", "Popup"]);
@@ -40,12 +41,7 @@ export function convertAnnotations(pobj, env) {
   const { doc, mapper } = env;
   let count = 0;
 
-  // Screen blend: result = 1 - (1 - backdrop)(1 - C). Choosing C so that the page background turns
-  // into a dimmed tint D of the original colour keeps light text light and makes the band visible.
-  const screenColor = (rgb) => mapper.bg.map((b, i) => {
-    const d = b + (rgb[i] - b) * 0.4;
-    return Math.min(1, Math.max(0, 1 - (1 - d) / Math.max(0.05, 1 - b)));
-  });
+  const screenColor = mapper.screenPaint;
   const screenMapper = { ...mapper, mapPaint: screenColor, mapSurface: screenColor, mapText: (c) => screenColor(c) };
 
   const mapDA = (da) => {
@@ -92,7 +88,7 @@ export function convertAnnotations(pobj, env) {
         }
       }
     }
-    const sctx = { ...env.ctx, regions: [], textPoints: [], analyze: false, ...(screen ? { mapper: screenMapper, patternCache: new Map(), formCache: new Map() } : {}) };
+    const sctx = { ...env.ctx, regions: new Regions(), textPoints: new Points(), links: null, analyze: false, ...(screen ? { mapper: screenMapper, patternCache: new Map(), formCache: new Map() } : {}) };
     // an appearance starts with the default graphics state (black): not inherited from the page
     const body = rewriteStream(env.readStream(ref), res.isNull() ? null : res, sctx, IDENT, false);
     const nd = copyDict(doc, ref, ["Length", "Filter", "DecodeParms", "Group", "Resources"]);

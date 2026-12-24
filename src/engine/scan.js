@@ -127,20 +127,28 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   // close gaps, then keep only large components, then fill holes
   photoBlk = I.morph(I.morph(photoBlk, BW, BH, 3, "max"), BW, BH, 3, "min");
   photoBlk = keepLarge(photoBlk, BW, BH, Math.max(6, (BW * BH) / 25)); // stamps / bold headings are smaller
+  const faded = fadedPhotos(px, w, h, nc, fB, BW, BH, 0.2126 * paper[0] + 0.7152 * paper[1] + 0.0722 * paper[2]);
+  for (let j = 0; j < BW * BH; j++) if (faded[j]) photoBlk[j] = 1;
   photoBlk = fillHoles(photoBlk, BW, BH);
+  // printed photos are rectangles: square up the ragged block mask, so no part of a photo is inverted
+  const { irregular, rects } = squareUp(photoBlk, BW, BH);
   let photoPx = 0; for (let j = 0; j < BW * BH; j++) photoPx += photoBlk[j];
   const photoFrac = photoPx / (BW * BH);
-  // Picture pages (covers, plates): partial masks look broken, keep the whole page (dimmed).
+  // Picture pages (covers, plates, cut-out artwork): partial masks look broken, keep the whole page
+  // (dimmed). A rectangular photo on a text page is kept by itself and the text around it is converted.
   // Coloured cover: paper clearly tinted in a hue that ageing does not produce (yellow/brown 60-110 deg).
   const paperHue = ((Math.atan2(pb, pa) * 180) / Math.PI + 360) % 360;
   const colouredCover = paperChroma > 0.08 || (paperChroma > 0.035 && (paperHue < 60 || paperHue > 110));
-  const picturePage = photoFrac >= (opts.picturePageFrac ?? 0.12) || colouredCover;
+  const picturePage = photoFrac >= (opts.picturePageFrac ?? 0.5) || irregular / (BW * BH) >= 0.12 || colouredCover;
   if (picturePage) {
     const dimP = opts.pictureDim ?? 0.85;
     for (let k = 0; k < w * h; k++) { const i = k * nc; px[i] *= dimP; px[i + 1] *= dimP; px[i + 2] *= dimP; }
     return { paper: paper.map((v) => +v.toFixed(3)), paperL: +pL.toFixed(3), photoFrac: +photoFrac.toFixed(3), picturePage: true };
   }
-  const photoSoft = photoFrac > 0 ? blur(photoBlk, BW, BH, 1) : null;
+  // rectangular photos get their exact outline, other shapes a soft mask
+  const photos = rects.map((q) => exactRect(q, px, w, h, nc, fB, (0.2126 * paper[0] + 0.7152 * paper[1] + 0.0722 * paper[2]) * 255));
+  for (const q of rects) for (let y = q.y0; y <= q.y1; y++) for (let x = q.x0; x <= q.x1; x++) photoBlk[y * BW + x] = 0;
+  const photoSoft = irregular > 0 ? blur(photoBlk, BW, BH, 1) : null;
 
   // --- local paper tint (coloured covers keep a dark version of their colour) ---
   const tintMap = new Float32Array(pm.W * pm.H * 3); // additive shift relative to theme bg (0..255)
@@ -193,6 +201,7 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
         const a = bilinear(photoSoft, BW, BH, Math.min(BW - 1, x / fB), Math.min(BH - 1, y / fB));
         if (a > 0) { tmp[0] = tmp[0] * (1 - a) + px[i] * dim * a; tmp[1] = tmp[1] * (1 - a) + px[i + 1] * dim * a; tmp[2] = tmp[2] * (1 - a) + px[i + 2] * dim * a; }
       }
+      if (photos.length && photos.some((q) => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1)) { tmp[0] = px[i] * dim; tmp[1] = px[i + 1] * dim; tmp[2] = px[i + 2] * dim; }
       px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2];
     }
   }
@@ -244,6 +253,94 @@ function despeckle(A, w, h, opts = {}) {
     }
   }
   return removed;
+}
+
+/**
+ * Pale photos (faded halftones, washed-out prints): areas where even the brightest pixels of a block
+ * are clearly darker than the page's paper. Not photos: shadows along a page edge (book gutter) and
+ * stains, which show ordinary text on evenly darker paper.
+ */
+function fadedPhotos(px, w, h, nc, fB, BW, BH, paperY) {
+  const cand = new Uint8Array(BW * BH), texty = new Uint8Array(BW * BH), mean = new Float32Array(BW * BH);
+  const hist = new Uint32Array(256);
+  for (let by = 0; by < BH; by++) for (let bx = 0; bx < BW; bx++) {
+    const x1 = Math.min(w, (bx + 1) * fB), y1 = Math.min(h, (by + 1) * fB), j = by * BW + bx;
+    hist.fill(0);
+    let n = 0, sum = 0;
+    for (let y = by * fB; y < y1; y += 2) for (let x = bx * fB; x < x1; x += 2) { const i = (y * w + x) * nc, Y = (px[i] * 54 + px[i + 1] * 183 + px[i + 2] * 19) >> 8; hist[Y]++; sum += Y; n++; }
+    let acc = 0, bright = 255;
+    for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= n * 0.08) { bright = v; break; } }
+    let ink = 0, ground = 0;
+    for (let v = 0; v < bright * 0.6; v++) ink += hist[v];
+    for (let v = Math.floor(bright * 0.88); v < 256; v++) ground += hist[v];
+    mean[j] = sum / n / 255 / paperY;
+    cand[j] = bright / 255 < paperY * 0.94 ? 1 : 0;
+    texty[j] = ink > n * 0.03 && ink < n * 0.5 && ground > n * 0.3 ? 1 : 0;
+  }
+  const closed = I.morph(I.morph(cand, BW, BH, 2, "max"), BW, BH, 2, "min");
+  const out = new Uint8Array(BW * BH);
+  for (const c of components(closed, BW, BH)) {
+    if (c.members.length < Math.max(6, (BW * BH) / 50)) continue;
+    const cw = c.x1 - c.x0 + 1, ch = c.y1 - c.y0 + 1;
+    const edge = ((c.x0 === 0 || c.x1 === BW - 1) && ch > BH * 0.5) || ((c.y0 === 0 || c.y1 === BH - 1) && cw > BW * 0.5);
+    let text = 0, s = 0, s2 = 0;
+    for (const j of c.members) { text += texty[j]; s += mean[j]; s2 += mean[j] * mean[j]; }
+    const k = c.members.length, sd = Math.sqrt(Math.max(0, s2 / k - (s / k) ** 2));
+    if (edge || text > k * 0.3 || sd < 0.025 || k < cw * ch * 0.6) continue;
+    for (const j of c.members) out[j] = 1;
+  }
+  return out;
+}
+
+/** 4-connected components of a mask with their bounding boxes. */
+function components(m, W, H) {
+  const seen = new Uint8Array(W * H), list = [], st = [];
+  for (let s0 = 0; s0 < W * H; s0++) {
+    if (!m[s0] || seen[s0]) continue;
+    const c = { members: [], x0: W, y0: H, x1: 0, y1: 0 };
+    seen[s0] = 1; st.push(s0);
+    while (st.length) {
+      const j = st.pop(), x = j % W, y = (j / W) | 0;
+      c.members.push(j);
+      c.x0 = Math.min(c.x0, x); c.x1 = Math.max(c.x1, x); c.y0 = Math.min(c.y0, y); c.y1 = Math.max(c.y1, y);
+      for (const k of [x > 0 ? j - 1 : -1, x < W - 1 ? j + 1 : -1, y > 0 ? j - W : -1, y < H - 1 ? j + W : -1]) if (k >= 0 && m[k] && !seen[k]) { seen[k] = 1; st.push(k); }
+    }
+    list.push(c);
+  }
+  return list;
+}
+
+/** Outline of a photo in pixels, from its block rectangle: the outermost lines that are not paper. */
+function exactRect(q, px, w, h, nc, fB, paperY) {
+  const x0 = q.x0 * fB, x1 = Math.min(w, (q.x1 + 1) * fB) - 1, y0 = q.y0 * fB, y1 = Math.min(h, (q.y1 + 1) * fB) - 1;
+  const lum = (x, y) => { const i = (y * w + x) * nc; return 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]; };
+  // share of a line (its middle 80 %, averaged over 3 pixels because of halftone dots) darker than paper
+  const isPhoto = (pos, vertical) => {
+    const a = vertical ? y0 : x0, b = vertical ? y1 : x1, from = Math.round(a + (b - a) * 0.1), to = Math.round(b - (b - a) * 0.1);
+    let n = 0, dark = 0;
+    for (let k = from; k + 2 <= to; k += 3) { const s = vertical ? lum(pos, k) + lum(pos, k + 1) + lum(pos, k + 2) : lum(k, pos) + lum(k + 1, pos) + lum(k + 2, pos); n++; if (s / 3 < paperY * 0.95) dark++; }
+    return n > 0 && dark > n * 0.6;
+  };
+  const find = (start, dir, limit, vertical) => { // from inside the photo outwards, to the first paper line
+    let p = start - dir * 2 * fB, last = start;
+    for (let k = 0; k < 4 * fB && p >= 0 && p < limit; k++, p += dir) {
+      if (isPhoto(p, vertical)) last = p; else if (k > 2 * fB || Math.abs(p - last) > 3) { if (last !== start) break; }
+    }
+    return last;
+  };
+  return { x0: find(x0, -1, w, true), x1: find(x1, 1, w, true), y0: find(y0, -1, h, false), y1: find(y1, 1, h, false) };
+}
+
+/** Fill mostly rectangular components up to their bounding box (rects); irregular: size of the others. */
+function squareUp(m, W, H) {
+  let irregular = 0;
+  const rects = [];
+  for (const c of components(m, W, H)) {
+    if (c.members.length < (c.x1 - c.x0 + 1) * (c.y1 - c.y0 + 1) * 0.75) { irregular += c.members.length; continue; }
+    for (let y = c.y0; y <= c.y1; y++) for (let x = c.x0; x <= c.x1; x++) m[y * W + x] = 1;
+    rects.push(c);
+  }
+  return { irregular, rects };
 }
 
 function keepLarge(m, W, H, minSize) {

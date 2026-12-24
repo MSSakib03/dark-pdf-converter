@@ -5,9 +5,12 @@ import * as mupdf from "mupdf";
 import * as fflate from "fflate";
 import { convertPdf } from "../src/engine/pdf.js";
 import { convertDocx } from "../src/engine/docx.js";
+import { convertFile } from "../src/engine/convert.js";
+import { addTextLayers } from "../src/engine/ocr.js";
+import { adjustTheme, contrast, hexToRgb } from "../src/engine/color.js";
 import { THEMES } from "../src/engine/themes.js";
 
-const theme = THEMES.find((t) => t.id === "word");
+const word = THEMES.find((t) => t.id === "word"), theme = { bg: word.bg, text: word.text };
 let failed = 0;
 const check = (name, ok, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? "  " + detail : ""}`); if (!ok) failed++; };
 const luma = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -160,6 +163,241 @@ const run = (bytes, opts = {}) => convertPdf(mupdf, bytes, { theme, ...opts });
   check("docx dark header keeps fill and white text", /w:fill="1F3864"\/><\/w:tcPr><w:p><w:r><w:rPr><w:color w:val="FFFFFF"/.test(doc), doc.match(/<w:tc>.*?Head/)?.[0]);
   const body = /w:fill="([0-9A-F]{6})"\/><\/w:tcPr><w:p><w:r><w:rPr><w:color w:val="([0-9A-F]{6})"\/><\/w:rPr><w:t>Body/.exec(doc);
   check("docx light cell turns dark with light text", !!body && parseInt(body[1].slice(0, 2), 16) < 90 && parseInt(body[2].slice(0, 2), 16) > 200, body?.slice(1).join(" "));
+}
+
+// ---- regressions found in the fourth audit ----
+const arr = (doc, v) => { const a = doc.newArray(); v.forEach((x) => a.push(x)); return a; };
+const dict = (doc, o) => { const d = doc.newDictionary(); for (const k in o) d.put(k, o[k]); return d; };
+const nm = (doc, s) => doc.newName(s);
+const res = (o) => (doc) => { const d = doc.newDictionary(); for (const k in o) d.put(k, dict(doc, o[k](doc))); return d; };
+/** Image from a pixel function: 3 values (RGB) or a number (grey). */
+function image(w, h, fn) {
+  const rgb = Array.isArray(fn(0, 0));
+  const pix = new mupdf.Pixmap(rgb ? mupdf.ColorSpace.DeviceRGB : mupdf.ColorSpace.DeviceGray, [0, 0, w, h], false), px = pix.getPixels();
+  for (let k = 0; k < w * h; k++) { const v = fn(k % w, (k / w) | 0); if (rgb) px.set(v, k * 3); else px[k] = v; }
+  return new mupdf.Image(pix);
+}
+const formX = (doc, content, extra = {}) => {
+  const fonts = dict(doc, { F1: doc.addSimpleFont(new mupdf.Font("Helvetica-Bold")) });
+  return doc.addStream(content, dict(doc, { Type: nm(doc, "XObject"), Subtype: nm(doc, "Form"), BBox: arr(doc, [0, 0, 300, 300]), Resources: dict(doc, { Font: fonts }), ...extra }));
+};
+/** [darkest, brightest] luminance (0..255) inside a box of a page. */
+function range(bytes, page, x0, y0, x1, y1) {
+  const pix = mupdf.Document.openDocument(bytes, "application/pdf").loadPage(page).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false);
+  const p = pix.getPixels(), w = pix.getWidth(); let lo = 255, hi = 0;
+  for (let y = 300 - y1; y < 300 - y0; y++) for (let x = x0; x < x1; x++) { const i = (y * w + x) * 3, v = luma([p[i], p[i + 1], p[i + 2]]); lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  return [Math.round(lo), Math.round(hi)];
+}
+const readable = ([lo, hi]) => lo < 80 && hi > 180;
+const contrastOf = ([lo, hi]) => { const l = (v) => ((v / 255) ** 2.2) + 0.05; return l(hi) / l(lo); };
+const say = JSON.stringify;
+
+{
+  const out = run(makePdf([{ content: "/X Do", resources: res({ XObject: (d) => ({ X: formX(d, "BT /F1 40 Tf 30 150 Td (Form) Tj ET") }) }) }])).bytes;
+  const r = range(out, 0, 20, 140, 280, 190);
+  check("form text without a colour is light", readable(r), say(r));
+}
+{ // a template drawn on every page (one shared form with a dark banner)
+  const input = makePdf([{ content: "/X Do BT /F1 30 Tf 1 g 30 240 Td (Header) Tj ET", resources: res({ XObject: (d) => ({ X: formX(d, "0.1 0.15 0.35 rg 0 220 300 60 re f") }) }) }]);
+  const doc = new mupdf.PDFDocument(input);
+  const p0 = doc.findPage(0), copy = doc.newDictionary();
+  p0.forEach((v, k) => copy.put(k, v));
+  doc.insertPage(-1, doc.addObject(copy));
+  const out = run(doc.saveToBuffer("").asUint8Array().slice()).bytes;
+  const r = [0, 1].map((i) => range(out, i, 20, 230, 200, 270)[1]);
+  check("white text on a repeated template stays white on every page", r.every((v) => v > 245), say(r));
+}
+{ // the form draws itself (damaged file)
+  const input = makePdf([{ content: "/X Do BT /F1 30 Tf 30 100 Td (After) Tj ET", resources: res({ XObject: (d) => {
+    const x = formX(d, "/X Do 0 0 10 10 re f"); x.get("Resources").put("XObject", dict(d, { X: x })); return { X: x };
+  } }) }]);
+  const out = run(input);
+  check("self-referencing form does not hang", out.report.pageReports[0].type === "digital" && readable(range(out.bytes, 0, 20, 90, 200, 130)));
+}
+{
+  const grid = (x, y) => (x % 40 < 5 || y % 40 < 5 ? 255 : 0);
+  const withMask = (key) => res({ XObject: (d) => {
+    const im = d.addImage(image(200, 200, () => [0, 0, 0]));
+    if (key === "SMask") im.put("SMask", d.addImage(image(200, 200, grid)));
+    else { const bits = new Uint8Array(25 * 200); for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) if (!grid(x, y)) bits[y * 25 + (x >> 3)] |= 128 >> (x & 7);
+      im.put("Mask", d.addStream(bits, dict(d, { Type: nm(d, "XObject"), Subtype: nm(d, "Image"), Width: 200, Height: 200, BitsPerComponent: 1, ImageMask: true }))); }
+    return { I: im };
+  } });
+  for (const key of ["SMask", "Mask"]) {
+    const r = range(run(makePdf([{ content: "q 200 0 0 200 50 50 cm /I Do Q", resources: withMask(key) }])).bytes, 0, 60, 60, 240, 240);
+    check(`black line art on a transparent ground (${key}) turns light`, readable(r), say(r));
+  }
+  const key = res({ XObject: (d) => { const im = d.addImage(image(200, 200, (x, y) => (grid(x, y) ? [0, 0, 0] : [255, 0, 255]))); im.put("Mask", arr(d, [255, 255, 0, 0, 255, 255])); return { I: im }; } });
+  const r = range(run(makePdf([{ content: "q 200 0 0 200 50 50 cm /I Do Q", resources: key }])).bytes, 0, 60, 60, 240, 240);
+  check("colour-key transparency is kept and its line art turns light", readable(r), say(r));
+  const shadow = res({ XObject: (d) => { const im = d.addImage(image(200, 200, () => [0, 0, 0])); im.put("SMask", d.addImage(image(200, 200, (x, y) => Math.max(0, 120 - Math.hypot(x - 100, y - 100))))); return { I: im }; } });
+  check("a drop shadow does not become a glow", range(run(makePdf([{ content: "q 200 0 0 200 50 50 cm /I Do Q", resources: shadow }])).bytes, 0, 60, 60, 240, 240)[1] < 60);
+}
+{ // layered (MRC) scan: paper image + dark ink image through a mask
+  const out = run(makePdf([{ content: "q 300 0 0 300 0 0 cm /B Do /G Do Q", resources: res({ XObject: (d) => {
+    const ink = d.addImage(image(300, 300, () => [25, 20, 20]));
+    ink.put("SMask", d.addImage(image(300, 300, (x, y) => (x > 40 && x < 260 && y > 40 && y % 30 < 8 && x % 12 < 6 ? 255 : 0))));
+    return { B: d.addImage(image(300, 300, () => [225, 215, 190])), G: ink };
+  } }) }]));
+  const r = range(out.bytes, 0, 40, 40, 260, 250);
+  check("layered scan keeps its text", out.report.pageReports[0].type === "scanned" && readable(r) && luma(pixel(out.bytes, 0, 5, 5)) < 60, say(r));
+}
+{ // one bad image, a missing content part and a missing page size must not fail the document
+  const input = makePdf([{ content: "q 100 0 0 100 0 0 cm /I Do Q BT /F1 30 Tf 30 240 Td (Still) Tj ET", resources: res({ XObject: (d) => ({ I: d.addStream("garbage", dict(d, { Type: nm(d, "XObject"), Subtype: nm(d, "Image"), Width: 9, Height: 9, BitsPerComponent: 8, ColorSpace: nm(d, "NoSuchCS") })) }) }) }]);
+  const doc = new mupdf.PDFDocument(input), p = doc.findPage(0);
+  p.put("Contents", arr(doc, [p.get("Contents"), doc.newNull()]));
+  const out = run(doc.saveToBuffer("").asUint8Array().slice());
+  check("damaged image is skipped with a warning", readable(range(out.bytes, 0, 20, 230, 200, 270)) && out.report.warnings.some((w) => w.includes("damaged image")));
+}
+{ // a shared image: each page gets the version of its own mode
+  const input = makePdf([{ content: "q 280 0 0 280 10 10 cm /I Do Q", resources: res({ XObject: (d) => ({ I: d.addImage(image(300, 300, (x, y) => (x < 60 || y < 60 || x > 240 || y > 240 ? [255, 255, 255] : [(x * 37 + y * 91) % 200, (x * 53) % 180, 120]))) }) }) }]);
+  const doc = new mupdf.PDFDocument(input), p0 = doc.findPage(0), copy = doc.newDictionary();
+  p0.put("Resources", doc.addObject(p0.get("Resources")));
+  p0.forEach((v, k) => copy.put(k, v));
+  doc.insertPage(-1, doc.addObject(copy));
+  const both = doc.saveToBuffer("").asUint8Array().slice();
+  const a = pixel(run(both).bytes, 0, 150, 150), b = pixel(run(both, { pageModes: { 2: "invert" } }).bytes, 0, 150, 150);
+  check("Invert on one page does not change another", say(a) === say(b), `${say(a)} ${say(b)}`);
+}
+{ // tiling patterns: coloured (white/grey cell) and uncoloured (black, set with scn)
+  const tile = (d, paint, c) => d.addStream(c, dict(d, { Type: nm(d, "Pattern"), PatternType: 1, PaintType: paint, TilingType: 1, BBox: arr(d, [0, 0, 20, 20]), XStep: 20, YStep: 20, Resources: d.newDictionary() }));
+  const out = run(makePdf([{ content: "/Pattern cs /P1 scn 0 150 300 150 re f /C cs 0 0 0 /P2 scn 0 0 300 150 re f", resources: res({
+    Pattern: (d) => ({ P1: tile(d, 1, "1 g 0 0 20 20 re f 0.8 g 0 0 10 10 re f"), P2: tile(d, 2, "0 0 10 10 re f") }),
+    ColorSpace: (d) => ({ C: arr(d, [nm(d, "Pattern"), nm(d, "DeviceRGB")]) }),
+  }) }])).bytes;
+  check("white tiling pattern turns dark", range(out, 0, 10, 160, 290, 290)[1] < 120);
+  check("uncoloured tiling pattern keeps its colour", readable(range(out, 0, 10, 10, 290, 140)));
+}
+{ // spot colours through their tint transform: exponential, sampled and PostScript functions
+  const spot = (fn) => run(makePdf([{ content: "/S cs 1 scn 50 100 200 100 re f", resources: res({ ColorSpace: (d) => ({ S: arr(d, [nm(d, "Separation"), nm(d, "Red"), nm(d, "DeviceCMYK"), fn(d)]) }) }) }]));
+  const dom = (d) => ({ Domain: arr(d, [0, 1]), Range: arr(d, [0, 1, 0, 1, 0, 1, 0, 1]) });
+  for (const [name, fn] of Object.entries({
+    exponential: (d) => dict(d, { FunctionType: 2, N: 1, ...dom(d), C0: arr(d, [0, 0, 0, 0]), C1: arr(d, [0, 1, 1, 0]) }),
+    sampled: (d) => d.addStream(new Uint8Array([0, 0, 0, 0, 0, 255, 255, 0]), dict(d, { FunctionType: 0, Size: arr(d, [2]), BitsPerSample: 8, ...dom(d) })),
+    PostScript: (d) => d.addStream("{ dup 0 exch 0.5 0.5 add mul dup 0 exch 3 -1 roll pop 3 1 roll pop pop 0 1 1 0 }", dict(d, { FunctionType: 4, ...dom(d) })),
+  })) { const out = spot(fn), [r, g] = pixel(out.bytes, 0, 150, 150); check(`red spot colour stays red (${name})`, name === "PostScript" ? out.report.pageReports[0].type === "digital" : r > 150 && g < 120, say([r, g])); }
+  const ps = spot((d) => d.addStream("{ dup 0 exch 0 exch 0 mul 4 2 roll exch 3 1 roll }", dict(d, { FunctionType: 4, ...dom(d) })));
+  check("PostScript tint transform is evaluated", !ps.report.stats.approxColor);
+}
+{
+  const out = run(makePdf([{ content: "BT /F1 40 Tf 0 g 30 140 Td (Under) Tj ET q /M gs 0.9 g 0 100 300 100 re f Q", resources: res({ ExtGState: (d) => ({ M: dict(d, { BM: nm(d, "Multiply") }) }) }) }])).bytes;
+  const r = range(out, 0, 20, 130, 200, 180);
+  check("text under a Multiply tint stays readable", contrastOf(r) > 4.5, say(r));
+}
+check("white inline image turns dark", luma(pixel(run(makePdf([{ content: "q 200 0 0 200 50 50 cm BI /W 2 /H 2 /BPC 8 /CS /G /F /AHx ID FFFFFFFF> EI Q" }])).bytes, 0, 150, 150)) < 60);
+{ // DOCX: white text in a dark shape, transparent line-art PNG
+  const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 200, 200], true), p = pm.getPixels().fill(0);
+  for (let i = 0; i < 40000; i++) p[i * 4 + 3] = i % 40 < 5 ? 255 : 0;
+  const w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"', enc = (s) => new TextEncoder().encode(s);
+  const xml = `<w:document ${w}><w:body><wps:wsp><wps:spPr><a:solidFill><a:srgbClr val="1F3864"/></a:solidFill></wps:spPr><wps:txbx><w:p><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>Hi</w:t></w:r></w:p></wps:txbx></wps:wsp></w:body></w:document>`;
+  const files = fflate.unzipSync(convertDocx(mupdf, fflate, fflate.zipSync({ "word/document.xml": enc(xml), "word/settings.xml": enc(`<w:settings ${w}><w:zoom w:percent="100"/></w:settings>`), "word/media/a.png": pm.asPNG().slice() }), { theme }).bytes);
+  const s = new TextDecoder().decode(files["word/document.xml"]);
+  check("docx dark shape with white text stays as designed", s.includes('srgbClr val="1F3864"') && s.includes('w:color w:val="FFFFFF"') && !s.includes("keep-"));
+  const qp = new mupdf.Image(files["word/media/a.png"]).toPixmap(), q = qp.getPixels().slice(); qp.destroy();
+  check("docx transparent line art turns light", q[0] > 200 && q[3] === 255 && q[20 * 4 + 3] === 0, say([...q.slice(0, 4)]));
+}
+
+// ---- 5th round: text position, Type3, gradients of every type, output options, other formats ----
+{ // a string that follows another one on the same line is judged by what is under itself
+  const out = run(makePdf([{ content: "0.1 0.1 0.3 rg 150 100 150 60 re f BT /F1 20 Tf 0 g 10 120 Td (Black text) Tj 1 g (     White) Tj ET" }])).bytes;
+  const r = range(out, 0, 170, 110, 290, 150);
+  check("white text later on a line keeps its dark box", r[1] > 240 && r[0] < 60, say(r));
+}
+{ // Type3 glyphs with a colour of their own (d0)
+  const out = run(makePdf([{ content: "BT /T3 100 Tf 0 g 50 100 Td (a) Tj ET", resources: res({ Font: (d) => ({ T3: dict(d, {
+    Type: nm(d, "Font"), Subtype: nm(d, "Type3"), FontBBox: arr(d, [0, 0, 1000, 1000]), FontMatrix: arr(d, [0.001, 0, 0, 0.001, 0, 0]), FirstChar: 97, LastChar: 97, Widths: arr(d, [1000]), Resources: d.newDictionary(),
+    Encoding: dict(d, { Type: nm(d, "Encoding"), Differences: arr(d, [97, nm(d, "sq")]) }), CharProcs: dict(d, { sq: d.addStream("1000 0 d0 0 g 0 0 1000 1000 re f", {}) }),
+  }) }) }) }])).bytes;
+  check("black Type3 glyph turns light", luma(pixel(out, 0, 100, 150)) > 150, say(pixel(out, 0, 100, 150)));
+}
+{ // white gradients: sampled function, function-based, and a mesh with vertex colours
+  const box = (sh) => pixel(run(makePdf([{ content: "/S sh", resources: res({ Shading: (d) => ({ S: sh(d) }) }) }])).bytes, 0, 150, 150);
+  const white = (d, domain, size) => d.addStream(new Uint8Array(size.reduce((a, b) => a * b) * 3).fill(255), dict(d, { FunctionType: 0, BitsPerSample: 8, Domain: arr(d, domain), Range: arr(d, [0, 1, 0, 1, 0, 1]), Size: arr(d, size) }));
+  const rgb = (d, o) => dict(d, { ColorSpace: nm(d, "DeviceRGB"), ...o });
+  const vertex = (x, y) => [0, x >> 8, x & 255, y >> 8, y & 255, 255, 255, 255], M = 65535;
+  const mesh = (d) => d.addStream(new Uint8Array([[0, 0], [M, 0], [0, M], [M, 0], [0, M], [M, M]].flatMap(([x, y]) => vertex(x, y))), rgb(d, { ShadingType: 4, BitsPerCoordinate: 16, BitsPerComponent: 8, BitsPerFlag: 8, Decode: arr(d, [0, 300, 0, 300, 0, 1, 0, 1, 0, 1]) }));
+  for (const [name, sh] of Object.entries({
+    sampled: (d) => rgb(d, { ShadingType: 2, Coords: arr(d, [0, 0, 300, 0]), Function: white(d, [0, 1], [4]) }),
+    "function-based": (d) => rgb(d, { ShadingType: 1, Domain: arr(d, [0, 300, 0, 300]), Function: white(d, [0, 300, 0, 300], [2, 2]) }),
+    mesh,
+  })) { const p = box(sh); check(`white gradient turns dark (${name})`, luma(p) < 60, say(p)); }
+}
+{ // very dense page: the time must not grow with the square of the number of objects
+  let c = "";
+  for (let i = 0; i < 20000; i++) { const x = (i % 140) * 2, y = ((i / 140) | 0) * 2; c += `0.9 g ${x} ${y} 1.5 1.5 re f BT /F1 2 Tf ${i % 3 ? 0 : 1} g ${x} ${y} Td (a) Tj ET `; }
+  const ms = run(makePdf([{ content: c }])).report.ms;
+  check("dense page (40,000 objects) in reasonable time", ms < 20000, `${ms} ms`);
+}
+{ // a pale photo on a scanned text page stays a photo, the text around it is converted
+  const W = 900, H = 900, px = new Uint8Array(W * H * 3);
+  let seed = 7;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    seed = (seed * 16807) % 2147483647;
+    const photo = x > 250 && x < 650 && y > 300 && y < 650, ink = !photo && y % 24 < 9 && x > 60 && x < 840 && (x >> 2) % 3 === 0;
+    const v = (photo ? 0.72 + 0.12 * Math.sin(x / 50) + 0.08 * Math.cos(y / 40) : ink ? 0.2 : 1), n = (seed % 7) - 3;
+    px.set([232 * v + n, 226 * v + n, 208 * v + n], (y * W + x) * 3);
+  }
+  const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], false); pm.getPixels().set(px);
+  const jpg = pm.asJPEG(92).slice();
+  const input = makePdf([{ content: "q 300 0 0 300 0 0 cm /I Do Q", resources: (d) => { const r = d.newDictionary(), x = d.newDictionary(); x.put("I", d.addImage(new mupdf.Image(jpg))); r.put("XObject", x); return r; } }]);
+  const out = run(input), at = (x, y) => luma(pixel(out.bytes, 0, x, y));
+  check("pale photo on a scanned page is kept", at(150, 150) > 110 && at(10, 290) < 60, `${at(150, 150) | 0} ${at(10, 290) | 0} ${out.report.pageReports[0].type}`);
+  const small = run(input, { compress: "small" }).bytes.length;
+  check("compression makes the file smaller", small < out.bytes.length * 0.7, `${out.bytes.length} -> ${small}`);
+  check("memory saver converts the page", luma(pixel(run(input, { saveMemory: true }).bytes, 0, 10, 290)) < 60);
+
+  // output password, and searchable text from an OCR layer (here a PDF with invisible text)
+  const locked = run(input, { outputPassword: "pass word", findUnsearchable: true });
+  const layer = makePdf([{ content: "BT 3 Tr /F1 20 Tf 30 200 Td (Recognised words) Tj ET" }]);
+  const merged = addTextLayers(mupdf, locked.bytes, [{ page: 1, pdf: layer }], { outputPassword: "pass word" });
+  const d = new mupdf.PDFDocument(merged);
+  check("output PDF needs its password", d.needsPassword() && !d.authenticatePassword("wrong") && !!d.authenticatePassword("pass word"));
+  const hit = d.loadPage(0).search("Recognised")[0]?.[0];
+  check("OCR text is searchable at its place", locked.report.unsearchable[0] === 1 && !!hit && Math.abs(hit[0] - 30) < 3 && hit[1] > 70 && hit[5] < 110, say(hit ?? []));
+  check("OCR text is invisible", say(pixel(merged === null ? null : run(input).bytes, 0, 10, 290)) === say((() => { const p = d.loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false), a = p.getPixels(), i = (10 * p.getWidth() + 10) * 3; return [a[i], a[i + 1], a[i + 2]]; })()));
+}
+{ // sliders, link colour, one page only
+  const a = adjustTheme({ ...theme, brightness: -100, contrast: -100 });
+  check("sliders never make text unreadable", contrast(hexToRgb(a.text), hexToRgb(a.bg)) >= 4.5);
+  const doc = new mupdf.PDFDocument(makePdf([{ content: "BT /F1 40 Tf 0 0 1 rg 30 120 Td (Link) Tj ET" }]));
+  doc.loadPage(0).createLink([30, 140, 120, 190], "https://example.com");
+  const input = doc.saveToBuffer("").asUint8Array().slice();
+  let col = null;
+  mupdf.Document.openDocument(run(input, { theme: { ...theme, link: "#00FF88" } }).bytes, "application/pdf").loadPage(0).toStructuredText().walk({ onChar(c, o, f, s, q, color) { col ??= color; } });
+  check("links get the chosen colour", !!col && col[1] > 0.9 && col[0] < 0.1, JSON.stringify(col));
+  const one = run(input, { only: 0, onPage: (d2, i) => d2.loadPage(i).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false).getPixels()[0] });
+  check("live preview converts a single page", one.result < 60 && one.pages === 1);
+}
+{ // other formats
+  const enc = (s) => new TextEncoder().encode(s), txt = (z, n) => new TextDecoder().decode(fflate.unzipSync(z)[n]);
+  const conv = (files) => convertFile(mupdf, fflate, fflate.zipSync(files), { theme });
+  const sp = (fill, color) => `<p:sp><p:spPr><a:solidFill><a:srgbClr val="${fill}"/></a:solidFill></p:spPr><p:txBody><a:p><a:r><a:rPr><a:solidFill><a:srgbClr val="${color}"/></a:solidFill></a:rPr><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>`;
+  const pptx = conv({ "ppt/presentation.xml": enc("<p/>"), "ppt/slides/slide1.xml": enc(`<p:sld>${sp("1F3864", "FFFFFF")}${sp("DDEBF7", "000000")}</p:sld>`) });
+  const slide = txt(pptx.bytes, "ppt/slides/slide1.xml"), [, , pale, onPale] = [...slide.matchAll(/srgbClr val="(\w{6})"/g)].map((m) => "#" + m[1]);
+  check("pptx: dark shape kept, pale shape turned dark", pptx.kind === "pptx" && slide.includes("1F3864") && slide.includes("FFFFFF") && contrast(hexToRgb(pale), hexToRgb("#FFFFFF")) > 5 && contrast(hexToRgb(pale), hexToRgb(onPale)) >= 4.5, `${pale} ${onPale}`);
+  const xlsx = conv({ "xl/workbook.xml": enc("<w/>"), "xl/styles.xml": enc('<styleSheet><fonts count="1"><font><sz val="11"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs></styleSheet>') });
+  const st = txt(xlsx.bytes, "xl/styles.xml");
+  check("xlsx: cells without a fill get the dark background", xlsx.kind === "xlsx" && /<xf[^>]*fillId="2"/.test(st) && st.includes('fgColor rgb="FF262626"') && st.includes('color rgb="FFF6F6F6"'));
+  const epub = conv({ mimetype: enc("application/epub+zip"), "META-INF/container.xml": enc("<c/>"), "a.xhtml": enc('<html><head><title>t</title></head><body><p style="color:red">black</p></body></html>'), "s.css": enc("p{color:#000;background:white url(red.png)}") });
+  const page = txt(epub.bytes, "a.xhtml"), css = txt(epub.bytes, "s.css");
+  check("epub: colours in pages and style sheets change, words do not", epub.kind === "epub" && page.includes(">black<") && !page.includes("color:red") && css.includes("url(red.png)") && !css.includes("#000") && !css.includes("white"), css);
+  check("epub: mimetype stays first and uncompressed", new TextDecoder().decode(epub.bytes.slice(30, 58)) === "mimetypeapplication/epub+zip");
+  const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 200, 200], false), p = pm.getPixels();
+  for (let i = 0; i < 40000; i++) p.fill(i % 200 > 40 && i % 200 < 60 ? 0 : 255, i * 3, i * 3 + 3);
+  const png = convertFile(mupdf, fflate, pm.asPNG().slice(), { theme }), q = new mupdf.Image(png.bytes).toPixmap().getPixels();
+  check("png picture of a drawing turns dark", png.kind === "png" && q[0] < 60 && q[50 * 3] > 200);
+}
+{ // pages that share one resources dictionary: a kept page still finds its original image
+  const pm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 100, 100], false); pm.getPixels().fill(255);
+  const doc = new mupdf.PDFDocument(), img = doc.addImage(new mupdf.Image(pm)), x = doc.newDictionary(), r = doc.newDictionary();
+  x.put("I", img); r.put("XObject", x);
+  const shared = doc.addObject(r);
+  for (let k = 0; k < 2; k++) doc.insertPage(-1, doc.addPage([0, 0, 300, 300], 0, shared, "q 200 0 0 200 50 50 cm /I Do Q"));
+  const input = doc.saveToBuffer("").asUint8Array().slice();
+  const count = (b) => { const d = new mupdf.PDFDocument(b); let n = 0; for (let k = 1; k < d.countObjects(); k++) if (d.newIndirect(k).isStream() && d.newIndirect(k).get("Subtype").toString() === "/Image") n++; return n; };
+  const both = run(input), mixed = run(input, { pageModes: { 2: "keep" } });
+  check("kept page keeps its image, converted page gets the dark one", luma(pixel(mixed.bytes, 0, 150, 150)) < 60 && luma(pixel(mixed.bytes, 1, 150, 150)) > 240 && count(mixed.bytes) === 2);
+  check("originals that no page draws are not saved", luma(pixel(both.bytes, 1, 150, 150)) < 60 && count(both.bytes) === 1, `${count(both.bytes)} image(s)`);
 }
 
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");

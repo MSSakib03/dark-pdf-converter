@@ -4,8 +4,8 @@
 //   const { bytes, report } = convertDocx(mupdf, fflate, inputBytes, { theme });
 
 import { createMapper, hexToRgb, rgbToHex, contrast, rgbToOklab } from "./color.js";
-import { buildLut, classify, transform } from "./images.js";
-import { ConversionError } from "./pdf.js";
+import { recolorMedia } from "./media.js";
+import { ConversionError } from "./errors.js";
 
 const HIGHLIGHT = { yellow: "FFFF00", green: "00FF00", cyan: "00FFFF", magenta: "FF00FF", blue: "0000FF", red: "FF0000", darkBlue: "000080", darkCyan: "008080", darkGreen: "008000", darkMagenta: "800080", darkRed: "800000", darkYellow: "808000", darkGray: "808080", lightGray: "C0C0C0", black: "000000", white: "FFFFFF" };
 // CT_RPr is an ordered sequence: these are the elements that must come after <w:color> / <w:shd>.
@@ -21,14 +21,18 @@ const PARTS = /^word\/(document|styles|stylesWithEffects|header\d*|footer\d*|foo
  * @param {{ theme: {bg: string, text: string}, imageMode?: "smart"|"keep",
  *           onProgress?: (p: {page: number, total: number, stage: string}) => void }} options
  */
-export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", onProgress = (_p) => {} }) {
+export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", photoDim = 1, onProgress = (_p) => {} }) {
   const t0 = Date.now();
   let files;
+  if (input[0] === 0xd0 && input[1] === 0xcf) throw new ConversionError("unsupported", "This is an old .doc file or a password-protected Word document. Save it in Word as an unprotected .docx file first.");
   try { files = fflate.unzipSync(input); } catch { throw new ConversionError("corrupt", "This file could not be opened as a DOCX document."); }
-  if (!files["word/document.xml"]) throw new ConversionError("corrupt", "This file is not a Word (DOCX) document.");
+  // the main part is usually word/document.xml, but some producers use another name (word/document2.xml)
+  const rels = files["_rels/.rels"] ? new TextDecoder().decode(files["_rels/.rels"]) : "";
+  const relTarget = (/<Relationship\b[^>]*\/officeDocument"[^>]*>/.exec(rels)?.[0].match(/\bTarget="\/?([^"]+)"/) ?? [])[1];
+  const MAIN = relTarget && /^word\/.+\.xml$/.test(relTarget) && files[relTarget] ? relTarget : "word/document.xml";
+  if (!files[MAIN]) throw new ConversionError("corrupt", "This file is not a Word (DOCX) document.");
 
   const mapper = createMapper(theme);
-  const lut = buildLut(mapper);
   const stats = { color: 0, fill: 0, border: 0, highlight: 0, drawing: 0, images: 0 };
   const hex = (rgb) => rgbToHex(rgb).slice(1);
   const textHex = hex(mapper.text);
@@ -58,6 +62,26 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     const marked = head.replace(/(<w:color\s+w:val=")([0-9A-Fa-f]{6})"/, (m, pre, v) => (kept || rgbToOklab(hexToRgb("#" + v))[0] > 0.8 ? `${pre}${KEEP}${v}"` : m));
     return marked === head ? rPrInner : marked + (cut < 0 ? "" : rPrInner.slice(cut));
   };
+
+  // original theme colours, for shapes that stay as designed
+  const themeName = Object.keys(files).find((f) => /^word\/theme\/theme\d*\.xml$/.test(f));
+  const themeColors = {};
+  if (themeName) for (const m of dec.decode(files[themeName]).matchAll(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)="([0-9A-Fa-f]{6})"/g)) themeColors[m[1]] ??= m[2];
+  Object.assign(themeColors, { bg1: themeColors.lt1, tx1: themeColors.dk1, bg2: themeColors.lt2, tx2: themeColors.dk2 });
+  const isLight = (v) => rgbToOklab(hexToRgb("#" + v))[0] > 0.8;
+
+  /** Shapes that carry light text (banners, buttons, sidebars) keep their own colours: a dark fill
+   *  that turned light would make the white text on it unreadable. */
+  function markShapes(xml) {
+    const hasLightText = (b) => [...b.matchAll(/<w:color\s+w:val="([0-9A-Fa-f]{6})"/g)].some((m) => isLight(m[1]));
+    const keepClr = (b) => b
+      .replace(/(<a:srgbClr\s+val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => pre + KEEP + v + '"')
+      .replace(/<a:schemeClr\s+val="(\w+)"\s*(\/>|>([\s\S]*?)<\/a:schemeClr>)/g, (m, name, _end, inner) => (themeColors[name] ? '<a:srgbClr val="' + KEEP + themeColors[name] + '">' + (inner ?? "") + "</a:srgbClr>" : m));
+    xml = xml.replace(/<wps:wsp\b[\s\S]*?<\/wps:wsp>/g, (b) => (hasLightText(b)
+      ? b.replace(/<wps:spPr\b[^>]*>[\s\S]*?<\/wps:spPr>|<wps:style>[\s\S]*?<\/wps:style>/g, keepClr) : b));
+    return xml.replace(/<v:(rect|roundrect|shape|oval)\b[^>]*>[\s\S]*?<\/v:\1>/g, (b) => (hasLightText(b)
+      ? b.replace(/^<v:[^>]*>/, (tag) => tag.replace(/\b(fillcolor|strokecolor)="#/g, '$1="' + KEEP + "#")) : b));
+  }
 
   /** Document parts: runs inside a table cell or paragraph with a kept fill keep their colour. */
   function markKept(xml) {
@@ -98,7 +122,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
 
   function recolor(xml) {
     xml = xml.replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, "");
-    xml = xml.replace(/<w:color\s+w:val="([0-9A-Fa-f]{6}|auto)"/g, (_, v) => { stats.color++; return `<w:color w:val="${v === "auto" ? textHex : hex(mapper.mapText(hexToRgb("#" + v)))}"`; });
+    xml = xml.replace(/<w:color\s+w:val="([0-9A-Fa-f]{6}|auto)"/g, (_, v) => { stats.color++; return `<w:color w:val="${v === "auto" ? textHex : isLight(v) ? v : hex(mapper.mapText(hexToRgb("#" + v)))}"`; });
     // shading (cells, paragraphs, runs): a dark fill is a surface designed for light text and keeps
     // its colour, like a dark header row in Word's own dark mode; light fills turn dark
     xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${hex(mapper.mapSurface(hexToRgb("#" + v)))}"`; });
@@ -164,22 +188,29 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
 
   onProgress({ page: 1, total: 2, stage: "Recolouring text and tables" });
   for (const name of Object.keys(files)) {
-    if (!PARTS.test(name)) continue;
+    if (name !== MAIN && !PARTS.test(name)) continue;
     let xml = dec.decode(files[name]);
     // the theme attributes go first: a kept colour must not be overridden by its theme colour
     xml = xml.replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, "");
-    xml = recolor(name === "word/styles.xml" ? markKeptStyles(xml) : markKept(xml)).replaceAll(`w:val="${KEEP}`, 'w:val="');
-    if (name === "word/document.xml") {
+    xml = recolor(name === "word/styles.xml" ? markKeptStyles(xml) : markKept(markShapes(xml))).replaceAll('="' + KEEP, '="');
+    if (name === MAIN) {
       // the page colour: set it, or replace an existing one (usually white)
       if (/<w:background\b/.test(xml)) xml = xml.replace(/(<w:background\b[^>]*?\bw:color=")[^"]*"/, `$1${hex(mapper.bg)}"`);
       else xml = xml.replace(/(<w:document\b[^>]*>)/, `$1<w:background w:color="${hex(mapper.bg)}"/>`);
     }
-    if (name === "word/styles.xml") xml = setDefaultTextColor(xml);
+    if (name === "word/styles.xml") {
+      xml = setDefaultTextColor(xml);
+      if (mapper.link) xml = xml.replace(/<w:style\b[^>]*w:styleId="(?:Hyperlink|InternetLink)"[\s\S]*?<\/w:style>/g, (b) => b.replace(/<w:color\s+w:val="[0-9A-Fa-f]{6}"/, `<w:color w:val="${hex(mapper.link)}"`));
+    }
     files[name] = enc.encode(xml);
   }
   if (files["word/settings.xml"]) {
     let s = dec.decode(files["word/settings.xml"]);
-    if (!/<w:displayBackgroundShape/.test(s)) s = s.replace(/(<w:settings\b[^>]*>)/, "$1<w:displayBackgroundShape/>");
+    if (!/<w:displayBackgroundShape/.test(s)) {
+      // schema order: after these elements, before everything else
+      const pre = /<w:settings\b[^>]*>(?:\s*<w:(writeProtection|view|zoom|removePersonalInformation|removeDateAndTime|doNotDisplayPageBoundaries)\b[^>]*(?:\/>|>[\s\S]*?<\/w:\1>))*/;
+      s = s.replace(pre, (m) => m + "<w:displayBackgroundShape/>");
+    }
     files["word/settings.xml"] = enc.encode(s);
   }
   for (const name of Object.keys(files)) {
@@ -187,35 +218,12 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     // a system colour (windowText / window) is resolved by Office from the system, not from lastClr:
     // turn it into an explicit colour so the mapped value is used
     const t = dec.decode(files[name]).replace(/<a:sysClr\s+val="[^"]*"\s+lastClr="([0-9A-Fa-f]{6})"\s*\/>/g, '<a:srgbClr val="$1"/>').replace(/(<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)=")([0-9A-Fa-f]{6})"/g,
-      (_, pre, slot, v) => `${pre}${hex(slot.startsWith("dk") || slot.includes("lnk") ? mapper.mapText(hexToRgb("#" + v)) : mapper.mapPaint(hexToRgb("#" + v)))}"`);
+      (_, pre, slot, v) => `${pre}${hex(slot === "hlink" && mapper.link ? mapper.link : slot.startsWith("dk") || slot.includes("lnk") ? mapper.mapText(hexToRgb("#" + v)) : mapper.mapPaint(hexToRgb("#" + v)))}"`);
     files[name] = enc.encode(t);
   }
 
   onProgress({ page: 2, total: 2, stage: "Processing images" });
-  for (const name of Object.keys(files)) {
-    if (imageMode === "keep" || !/^word\/media\/.+\.(png|jpe?g)$/i.test(name)) continue;
-    let img = null, pix = null;
-    try {
-      img = new mupdf.Image(files[name]);
-      pix = img.toPixmap();
-      if (pix.getColorSpace()?.getName?.() !== "DeviceRGB" || pix.getNumberOfComponents() - (pix.getAlpha() ? 1 : 0) !== 3) {
-        const rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true);
-        pix.destroy();
-        pix = rgb;
-      }
-      const w = pix.getWidth(), h = pix.getHeight(), nc = pix.getStride() / w;
-      const px = pix.getPixels();
-      const { cls } = classify(px, w, h, nc);
-      if (cls !== "photo") {
-        transform(px, w, h, nc, cls, lut);
-        // the file name (and its content type) stays the same, so keep the format
-        const out = /png$/i.test(name) ? pix.asPNG() : pix.asJPEG(88);
-        files[name] = out.slice();
-        stats.images++;
-      }
-    } catch { /* unsupported image: keep as is */ }
-    finally { try { pix?.destroy(); } catch {} try { img?.destroy(); } catch {} }
-  }
+  stats.images = recolorMedia(mupdf, files, /^word\/media\//, { mapper, imageMode, photoDim });
   const bytes = fflate.zipSync(files, { level: 6 });
   return { bytes, report: { ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings: [], stats } };
 }

@@ -1,6 +1,6 @@
 # Dark PDF Converter
 
-Convert PDF, scanned PDF and Word (DOCX) documents to **Dark Mode** — free, private, and entirely in your browser.
+Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB and image files to **Dark Mode** — free, private, and entirely in your browser.
 
 **Live:** https://mssakib03.github.io/dark-pdf-converter/
 
@@ -12,10 +12,17 @@ Convert PDF, scanned PDF and Word (DOCX) documents to **Dark Mode** — free, pr
 - **Scanned books look natural.** Yellowed paper, uneven lighting and bleed-through are cleaned up; ink becomes
   light, coloured stamps and handwriting keep their hue, covers are kept as pictures.
 - **Word documents** are converted to a dark DOCX: colours change, the layout stays exactly as in Word.
-- **15 themes + custom colours**, including a theme calibrated against Microsoft Word's own dark mode.
-- **Per-page control.** Every page can be set to *Auto*, *Keep* (leave unchanged, e.g. covers) or *Invert*.
-- **Works offline** after the first visit (every app file is cached on install) and can be installed as an app (PWA)
-  on phones and desktops; the installed app can open PDF/DOCX files directly ("Open with").
+- **More formats.** PPTX, XLSX and EPUB stay in their format with dark colours; JPG and PNG pictures of pages and
+  diagrams turn dark, photos are left alone.
+- **Live preview.** The page you look at is converted with the current settings before you convert the file. Zoom,
+  thumbnails and text search included; Word documents have an approximate preview.
+- **Searchable scans (OCR).** Optional Bangla and English text recognition adds hidden text to scanned pages.
+- **15 themes + your own**, saved by name, with link colour, brightness, contrast and photo brightness.
+- **Per-page control.** Pages can be set to *Auto*, *Keep* or *Invert*, one by one or as a list ("1-5, 10").
+- **Output options.** Smaller files (images at 150 or 100 dpi), a password for the dark PDF, a memory saver for phones.
+- **Survives a refresh.** Files and results are kept in the browser for up to 7 days (can be turned off).
+- **Works offline** after the first visit (every app file is cached on install; text recognition after its first use) and can be installed as an app (PWA)
+  on phones and desktops; the installed app can open files directly ("Open with").
 - **Private by design.** No uploads, no server, no tracking. Processing runs locally with WebAssembly
   ([MuPDF](https://mupdf.com/)) inside Web Workers.
 
@@ -47,7 +54,7 @@ The same engine can be used from the terminal:
 node tools/cli.mjs input.pdf output-dark.pdf word
 ```
 
-Theme ids: `word`, `amoled`, `deep-black`, `dark-gray`, `standard-gray`, `charcoal`, `soft-dark`, `warm-dark`,
+Run it without arguments to see all options. Theme ids: `word`, `amoled`, `deep-black`, `dark-gray`, `standard-gray`, `charcoal`, `soft-dark`, `warm-dark`,
 `sepia-dark`, `cool-dark`, `blue-dark`, `midnight`, `green-dark`, `high-contrast`, `night-red`.
 
 ## How it works
@@ -57,6 +64,9 @@ Theme ids: `word`, `amoled`, `deep-black`, `dark-gray`, `standard-gray`, `charco
 | Digital PDF | Content-stream rewrite with graphics-state tracking. Colours are mapped in OKLab by role; text is contrast-checked against what is actually underneath it (shapes, images, gradients). Already-dark pages are left as they are. |
 | Images in PDFs | Classified as diagram / photo-on-paper / photo. Diagrams are remapped, paper backgrounds inside illustrations become dark, photos are kept. |
 | Scanned PDF | Paper and illumination map → normalisation → soft ink mask → theme colours. Coloured ink keeps its hue; covers and photo pages are kept. |
+| PPTX | Theme colours with their tints are resolved, mapped by role and written as explicit colours. Slides and shapes that are dark by design stay. |
+| XLSX | Every cell style gets the dark background, readable text and faint grid lines; conditional formats and charts too. |
+| EPUB | Colours in style sheets and pages are remapped; the text still reflows. |
 | DOCX | Run colours, shading, borders, highlights, theme colours, page background and embedded images are recoloured in the document XML. |
 
 Development notes and measurements are in [DEVLOG.md](DEVLOG.md); a complete project handoff (architecture, rules, checks, backlog) is in [AI_HANDOFF.md](AI_HANDOFF.md).
@@ -65,7 +75,10 @@ Development notes and measurements are in [DEVLOG.md](DEVLOG.md); a complete pro
 
 - Digital signatures become invalid after conversion (the content changes). A warning is shown next to the converted file.
 - DOCX → dark PDF is not done in the browser. Export a PDF from Word (File → Save as → PDF) and convert that PDF.
-- Faded halftone photos inside scanned text pages are not always detected.
+- Very faint photos inside scanned text pages can still be missed; set such a page to *Keep*.
+- PPTX and XLSX have no preview. Old Office files (.doc, .ppt, .xls) and DRM-protected e-books are not supported.
+- Text recognition makes mistakes, more with poor scans, and does not read handwriting.
+- Results of password-protected PDFs are not kept after a refresh.
 - Very large documents depend on the memory of your device. Measured in Node on a desktop CPU: a 350-page
   digital PDF takes about 30 s (peak ~760 MB), a 128-page scanned book about 2.5 min (peak ~720 MB).
   Large scanned books may fail on phones with little RAM; use a computer for those.

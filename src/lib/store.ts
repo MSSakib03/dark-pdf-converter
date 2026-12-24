@@ -1,0 +1,46 @@
+// The file list and the results, kept in this browser (IndexedDB) so that they survive a reload.
+// Passwords are never stored, and neither are results of password-protected files.
+import type { Job, ConvertResult } from "./jobs";
+import type { PageMode } from "./protocol";
+
+const DB = "dark-pdf", STORE = "jobs", MAX_AGE = 7 * 24 * 3600 * 1000;
+interface Row { id: string; time: number; file: Blob; name: string; type: string; lastModified: number; pageModes?: Record<number, PageMode>; result?: ConvertResult; resultKey?: string; downloaded?: boolean }
+
+let opening: Promise<IDBDatabase> | null = null;
+const open = () => (opening ??= new Promise<IDBDatabase>((ok, fail) => {
+  const r = indexedDB.open(DB, 1);
+  r.onupgradeneeded = () => r.result.createObjectStore(STORE, { keyPath: "id" });
+  r.onsuccess = () => { r.result.onversionchange = () => { r.result.close(); opening = null; }; ok(r.result); };
+  r.onerror = () => { opening = null; fail(r.error); };
+}));
+async function tx<T>(mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T | undefined> {
+  const db = await open();
+  return new Promise((ok, fail) => {
+    const t = db.transaction(STORE, mode), req = run(t.objectStore(STORE));
+    t.oncomplete = () => ok(req ? req.result : undefined);
+    t.onerror = t.onabort = () => fail(t.error);
+  });
+}
+
+const times = new Map<string, number>(); // when a file was added: the order of the list
+
+export async function saveJob(j: Job): Promise<void> {
+  const time = times.get(j.id) ?? Date.now() + times.size / 1000;
+  times.set(j.id, time);
+  const keep = j.result && !j.password;
+  const row: Row = { id: j.id, time, file: j.file, name: j.file.name, type: j.file.type, lastModified: j.file.lastModified, pageModes: j.pageModes, result: keep ? j.result : undefined, resultKey: keep ? j.resultKey : undefined, downloaded: j.downloaded };
+  await tx("readwrite", (s) => s.put(row));
+}
+export const deleteJob = (id: string) => tx("readwrite", (s) => s.delete(id));
+export const deleteAll = () => tx("readwrite", (s) => s.clear());
+
+/** The stored files, oldest first. Entries older than a week are deleted. */
+export async function loadJobs(): Promise<Job[]> {
+  const rows = ((await tx("readonly", (s) => s.getAll() as IDBRequest<Row[]>)) ?? []).sort((a, b) => a.time - b.time);
+  const fresh = rows.filter((r) => Date.now() - r.time < MAX_AGE);
+  for (const r of rows) if (!fresh.includes(r)) void deleteJob(r.id).catch(() => {});
+  return fresh.map((r) => {
+    times.set(r.id, r.time);
+    return { id: r.id, file: new File([r.file], r.name, { type: r.type, lastModified: r.lastModified }), status: r.result ? "done" : "queued", pageModes: r.pageModes, result: r.result, resultKey: r.resultKey, downloaded: r.downloaded, stored: !!r.result };
+  });
+}

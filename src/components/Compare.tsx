@@ -1,11 +1,12 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
 /**
  * Before/after slider. Mouse: press anywhere and drag. Touch: a mostly horizontal drag (or a tap)
  * moves the divider, a vertical swipe scrolls the page as usual. Keyboard: arrows on the handle.
- * fit: the page fits the visible height; otherwise it uses the full width (for reading details).
+ * style: size of the page. pan: the page is zoomed in, so only the handle moves the divider and
+ * everything else scrolls. children: drawn over the page (search hits).
  */
-export function Compare({ before, after, ratio, fit = true }: { before: string; after: string; ratio: number; fit?: boolean }) {
+export function Compare({ before, after, style, pan = false, live = false, children }: { before: string; after: string; style: React.CSSProperties; pan?: boolean; live?: boolean; children?: ReactNode }) {
   const [pos, setPos] = useState(50);
   const ref = useRef<HTMLDivElement>(null);
   const gesture = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null);
@@ -16,10 +17,11 @@ export function Compare({ before, after, ratio, fit = true }: { before: string; 
   return (
     <div
       ref={ref}
-      className="relative mx-auto select-none touch-pan-y rounded shadow-2xl overflow-hidden"
-      style={{ aspectRatio: `1 / ${ratio}`, maxWidth: fit ? `min(100%, calc(var(--fit-h) / ${ratio}))` : "100%" }}
+      className={`relative mx-auto select-none rounded shadow-2xl overflow-hidden ${pan ? "" : "touch-pan-y"}`}
+      style={style}
       onPointerDown={(e) => {
         const onHandle = !!(e.target as HTMLElement).closest("[role=slider]");
+        if (pan && !onHandle) return;
         const dragging = e.pointerType === "mouse" || onHandle;
         gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY, dragging };
         if (dragging) { e.currentTarget.setPointerCapture?.(e.pointerId); move(e.clientX); }
@@ -45,6 +47,7 @@ export function Compare({ before, after, ratio, fit = true }: { before: string; 
     >
       <img src={after} alt="Converted page" className="absolute inset-0 size-full" draggable={false} />
       <img src={before} alt="Original page" className="absolute inset-0 size-full" draggable={false} style={{ clipPath: `inset(0 ${100 - pos}% 0 0)` }} />
+      {children}
       <div className="absolute inset-y-0 w-0.5 bg-amber-300 shadow-[0_0_0_1px_rgba(0,0,0,.4)]" style={{ left: `${pos}%` }}>
         <button
           aria-label="Before / after position" role="slider" aria-valuenow={Math.round(pos)} aria-valuetext={`${Math.round(pos)}% original`} aria-valuemin={0} aria-valuemax={100}
@@ -58,7 +61,7 @@ export function Compare({ before, after, ratio, fit = true }: { before: string; 
         </button>
       </div>
       <span className="absolute top-2 left-2 text-[11px] px-1.5 py-0.5 rounded bg-black/60 text-white">Original</span>
-      <span className="absolute top-2 right-2 text-[11px] px-1.5 py-0.5 rounded bg-black/60 text-white">Dark</span>
+      <span className="absolute top-2 right-2 text-[11px] px-1.5 py-0.5 rounded bg-black/60 text-white">{live ? "Preview" : "Dark"}</span>
     </div>
   );
 }

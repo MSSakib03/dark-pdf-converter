@@ -304,6 +304,57 @@ DOCX tables), `tools/regress.mjs` on the generated files (text and links unchang
 file (same time as before, 1.4 s). Not run: `tools/e2e.mjs` (no browser could be installed in this
 environment); the UI changes were checked by type-check and build only.
 
+## Stage 4 — Fourth audit (2026-12-24)
+
+Every finding was reproduced with a generated file before fixing; `tools/smoke.mjs` covers them (41 checks).
+
+Engine (PDF)
+- **Forms:** text without its own colour stayed black (the caller's colour was set after `Do`); a form repeated on
+  later pages lost its shapes for the contrast check; dark cards inside forms were inverted; a form that draws itself
+  recursed without end.
+- **Layered (MRC) scans** became one flat rectangle: the ink layer lost its mask. It is now recoloured with its mask.
+- **Transparent images** were judged by their hidden (black) pixels: black line art stayed black. White artwork and
+  drop shadows are left as they are. Paper is also found inside a frame.
+- **Tiling patterns** are converted; uncoloured ones keep their colour. **Inline images** are converted.
+- **Spot colours** use their tint transform (`functions.js`: function types 0, 2, 3, 4).
+- **Multiply/Darken** in page content: Screen or Normal is used, chosen per paint.
+- One damaged image or page no longer fails the document (warning instead). Documents are freed after errors.
+- Pages sharing a resources dictionary no longer overwrite each other's converted images (Auto + Invert).
+
+DOCX: dark shapes with light text stay as designed; transparent PNGs; main part with another name; clear message for
+.doc / encrypted files; `displayBackgroundShape` in schema order.
+
+App: a new conversion worker after an engine failure; the service worker caches a page and files of the same version.
+
+Checked: build, smoke, a 150-page generated PDF (text identical, same speed as before), and in a browser: batch with a
+broken file, password, preview, offline reload + conversion. Not tested: real sample documents, Microsoft Word,
+`tools/e2e.mjs`, a real phone, a real service-worker update after a deploy.
+
+## Features and engine limits (2026-12-24)
+
+App: live preview of the visible page, page lists ("1-5, 10") for Auto/Keep/Invert, zoom, thumbnails, search, Word preview
+(docx-preview), saved custom themes with link colour, brightness / contrast / photo sliders, compression, output password,
+memory saver with a warning for large files, files and results in IndexedDB (7 days, never passwords).
+
+OCR: Tesseract.js 7 (Bangla, English; integer models), self-hosted. Only pages without any text are read, from the original
+page at about 300 dpi. The text goes into the PDF as an invisible form, mapped through the page transform (rotation works).
+
+Formats: PPTX, XLSX, EPUB, PNG, JPEG.
+
+Engine: text widths are tracked, and a string is judged by its first, middle and last letter; Type3 glyph colours;
+gradients of every type; pale photos on scanned text pages with an exact outline (a rectangular photo no longer keeps the
+whole page light); grid indexes; originals that nothing draws are removed from the file (images were stored twice since
+the 4th audit).
+
+| Generated test | Before | After |
+|---|---|---|
+| 1 page, 40,000 objects (two runs at once) | 9.3 s | 7.2 s (2.1 s alone) |
+| 150 text pages | 2.3-2.4 s | 1.6-2.3 s |
+
+Checked: build, `tools/smoke.mjs`, and in a browser with generated files: all of the above, a Bangla scan (recognised,
+found by search), refresh, cancelling OCR, phone-size layout, and with the server stopped: reload, conversion and OCR. Not tested: real documents, Word / PowerPoint / Excel,
+a real phone, memory limits, `tools/e2e.mjs`, regression on samples.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page

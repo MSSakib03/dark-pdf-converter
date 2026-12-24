@@ -1,13 +1,13 @@
 // Files from a drop or paste. A dropped folder is read recursively (browsers only give the folder
-// itself in dataTransfer.files); everything that is not a PDF or DOCX is skipped later by the app.
+// itself in dataTransfer.files); files of unsupported types in it are skipped.
 
 type Entry = { isFile: boolean; isDirectory: boolean; name: string; file?: (ok: (f: File) => void, err: (e: unknown) => void) => void; createReader?: () => { readEntries: (ok: (e: Entry[]) => void, err: (e: unknown) => void) => void } };
 
-const SUPPORTED = /\.(pdf|docx)$/i;
+import { isSupported } from "./jobs";
 
 async function readEntry(entry: Entry, out: File[], depth: number): Promise<void> {
   if (entry.isFile && entry.file) {
-    if (!SUPPORTED.test(entry.name)) return;
+    if (!isSupported(entry.name)) return;
     out.push(await new Promise<File>((ok, err) => entry.file!(ok, err)));
   } else if (entry.isDirectory && entry.createReader && depth < 8) {
     const reader = entry.createReader();
