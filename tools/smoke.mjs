@@ -10,6 +10,8 @@ import { addTextLayers } from "../src/engine/ocr.js";
 import { adjustTheme, contrast, hexToRgb } from "../src/engine/color.js";
 import { THEMES } from "../src/engine/themes.js";
 import { mergeToPdf } from "../src/engine/merge.js";
+import { classify, transform, buildLut } from "../src/engine/images.js";
+import { createMapper } from "../src/engine/color.js";
 
 const word = THEMES.find((t) => t.id === "word"), theme = { bg: word.bg, text: word.text };
 let failed = 0;
@@ -578,6 +580,23 @@ check("white inline image turns dark", luma(pixel(run(makePdf([{ content: "q 200
   const merged = mergeToPdf(mupdf, [{ bytes: one, kind: "pdf", name: "first.pdf" }, { bytes: png, kind: "png", name: "picture.png" }], {});
   const m = mupdf.Document.openDocument(merged.bytes, "application/pdf"), marks = m.loadOutline() ?? [];
   check("files merge into one PDF with a bookmark each", m.countPages() === 3 && merged.pages === 3 && marks.length === 2 && marks[1].title === "picture.png", JSON.stringify(marks.map((o) => o.title)));
+}
+
+{ // a map: an outline that closes off white land, with thin coloured lines inside. A drawing, not a photo.
+  const W = 300, H = 300, set = (p, x, y, r, g, bl) => { const i = (y * W + x) * 3; p[i] = r; p[i + 1] = g; p[i + 2] = bl; };
+  const map = new Uint8ClampedArray(W * H * 3).fill(255), photo = new Uint8ClampedArray(W * H * 3).fill(255);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const d = Math.hypot(x - 150, y - 150);
+    if (d > 108 && d < 112) set(map, x, y, 120, 120, 120);                                    // the border of the country
+    else if (d < 108 && (Math.abs(x - 150 - 30 * Math.sin(y / 20)) < 1.5 || Math.abs(y - 140 - 25 * Math.sin(x / 25)) < 1.5)) set(map, x, y, 60, 130, 200); // rivers
+    if (d < 110) { const v = 60 + ((x * 7 + y * 13) % 97) + 40 * Math.sin(x / 9) * Math.cos(y / 7); set(photo, x, y, v + 30, v, v - 20); } // a round, textured picture
+  }
+  const m = classify(map, W, H, 3), p = classify(photo, W, H, 3);
+  check("a map with white land inside its outline is a drawing", m.cls === "diagram" && p.cls !== "diagram", `map ${m.cls}, photo ${p.cls}`);
+  // the small copy that classify() hands to transform() gives the same picture as without it
+  const lut = buildLut(createMapper({ bg: THEMES[0].bg, text: THEMES[0].text })), one = map.slice(), two = map.slice();
+  const s1 = transform(one, W, H, 3, "diagram", lut)(0.5, 0.5), s2 = transform(two, W, H, 3, "diagram", lut, { before: m.down })(0.5, 0.5);
+  check("the faster image path gives the same pixels", one.every((v, i) => v === two[i]) && JSON.stringify(s1) === JSON.stringify(s2) && one[0] < 80, `corner ${one[0]}`);
 }
 
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");

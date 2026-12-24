@@ -246,7 +246,9 @@ function convert(mupdf, input, options, owned) {
       for (let k = 0; k < w * h; k++) alpha[k] = px[k * 4 + 3];
     }
     const masked = alpha ? classifyMasked(px, w, h, nc, alpha) : null;
-    let cls = cls0 === "auto" ? (masked ?? classify(px, w, h, nc)).cls : cls0 === "layer" ? "diagram" : cls0;
+    const judged = cls0 === "auto" ? masked ?? classify(px, w, h, nc) : null;
+    const before = judged && !masked ? judged.down : undefined; // the small copy classify() made of these pixels
+    let cls = judged ? judged.cls : cls0 === "layer" ? "diagram" : cls0;
     let sample, newRef = null;
     if (cls === "scan") {
       pictureScan = !!processScan(px, w, h, nc, mapper, lut, IMG.lutApply, { photoDim: 0.9 * photoDim, pictureDim: 0.85 * photoDim }).picturePage;
@@ -255,7 +257,7 @@ function convert(mupdf, input, options, owned) {
       free(ni);
       sample = () => ({ color: mapper.bg, changed: true });
     } else if (cls !== "photo") {
-      sample = transform(px, w, h, nc, cls, lut, { ref: masked?.ref, photoDim: 0.92 * photoDim });
+      sample = transform(px, w, h, nc, cls, lut, { ref: masked?.ref, photoDim: 0.92 * photoDim, before });
       if (nc === 4) for (let k = 0; k < w * h; k++) if (!alpha[k]) px[k * 4] = px[k * 4 + 1] = px[k * 4 + 2] = 0; // stays premultiplied
       const wasJpeg = nc === 3 && /DCTDecode/.test(obj.get("Filter").toString());
       const ni = wasJpeg ? new mupdf.Image(pix.asJPEG(compress?.quality ?? 88)) : new mupdf.Image(pix);
@@ -266,7 +268,7 @@ function convert(mupdf, input, options, owned) {
       // sample ranges) does not, because the colours have changed
       const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
     } else {
-      sample = transform(px, w, h, nc, "keep", lut);
+      sample = transform(px, w, h, nc, "keep", lut, { before });
       // a photo stays as it is, unless photos are dimmed or the file is to become smaller
       if (nc === 3 && !(alpha && photoDim === 1) && (photoDim < 1 || (compress && (reduced || (ref.isStream() && w * h > 40000))))) {
         if (photoDim < 1) for (let i = 0; i < w * h * nc; i++) px[i] *= photoDim;
