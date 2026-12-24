@@ -50,6 +50,8 @@ body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
   .input { @apply rounded-lg bg-black/30 ring-1 ring-line px-3 h-10 text-sm outline-none placeholder:text-zinc-500 focus:ring-amber-300/70; }
   /* a paint chip of a theme */
   .chip { @apply relative grid place-items-center size-9 rounded-md text-[13px] font-semibold ring-1 ring-white/15 transition-transform hover:-translate-y-0.5; }
+  /* with a mouse the chips can be smaller, so the whole set fits in three short rows */
+  @media (pointer: fine) { .chip { @apply size-8 text-xs; } }
   .chip[aria-checked="true"] { @apply ring-2 ring-amber-300; outline: 2px solid var(--color-panel); outline-offset: -4px; }
 }
 

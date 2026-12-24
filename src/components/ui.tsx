@@ -48,7 +48,8 @@ const readOpen = (): Record<string, boolean> => { try { return JSON.parse(localS
 export function Section({ id, title, summary, open: initially, children }: { id: string; title: string; summary?: string; open?: boolean; children: React.ReactNode }) {
   const [open, setOpen] = useState(() => readOpen()[id] ?? !!initially);
   return (
-    <details open={open} className="border-t border-line first:border-t-0"
+    // one name for all of them: opening a part closes the one that was open, so the panel stays short
+    <details name="settings" open={open} className="border-t border-line first:border-t-0"
       onToggle={(e) => {
         const now = e.currentTarget.open;
         if (now === open) return;

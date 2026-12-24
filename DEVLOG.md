@@ -459,6 +459,32 @@ Fixed:
   a dark page.
 - Checked in the browser at 1280 px and 375 px: no sideways scrolling, every control at least 32 px high.
 
+## Phone and desktop layout (2026-12-25)
+
+- Phones: the next step (Convert, Download, Cancel) is a bar at the bottom of the screen; the preview toolbars
+  take four rows instead of six; touch devices are asked to choose files, not to drop them.
+- From 768 px up the page itself does not scroll: the side panel and the preview scroll on their own and the
+  action button is pinned under the panel. The theme chips are three short rows (two families side by side), the
+  sliders are folded behind "Brightness and contrast", and the parts of the settings open one at a time
+  (`<details name>`; older browsers simply allow several open).
+
+## Maps as drawings, and a faster image path (2026-12-25)
+
+- Maps and line drawings on white were taken for "a photo on paper": their outline closes off white land that the
+  paper mask (filled from the border) cannot reach, so the land stayed white with a glow around it. `classify()`
+  now has `lineDrawing()`: when much of what is not paper is white all the same, and what is left after taking
+  every white pixel away is only thin lines or flat colour, the picture is a drawing. Over the ten sample books
+  66 of 1604 images change class; all 66 were looked at and are drawings (maps, atoms, lab apparatus, lenses).
+- Where the time goes (profiled): in textbooks more than 80 % is image work, in scans half is `processScan` and
+  a third is MuPDF's JPEG writer (progressive, not adjustable from JavaScript).
+- Faster with the same output: `downscale()` looks its columns up instead of dividing; `transform()` reuses the
+  small copy `classify()` has just made and makes no second one when the pixels stay as they are; drawings do
+  not look up the colour of a pixel that equals the one before; `processScan` works out the paper colour across
+  the width once per pair of map rows. Every sample book was converted with the engine before and after these
+  changes: the files are equal byte for byte except the random file ID.
+- Not done: several workers at once. The engine is synchronous and one conversion fills one core; using more
+  cores needs helpers that prepare images ahead (each with its own copy of the file), so memory use grows.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page

@@ -19,6 +19,7 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
   settings: Settings; set: (p: Partial<Settings>) => void; password: string; onPassword: (v: string) => void;
 }) {
   const [showPw, setShowPw] = useState(false);
+  const [tuning, setTuning] = useState(false);
   // saved themes and the draft are kept: only the choices go back to how the app starts
   const reset: Partial<Settings> = { ...DEFAULTS, custom: s.custom, saved: s.saved };
   const changed = (Object.keys(reset) as (keyof Settings)[]).some((k) => reset[k] !== s[k]);
@@ -41,10 +42,11 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
     <button key={t.id} type="button" role="radio" aria-checked={s.themeId === t.id} aria-label={t.name} title={t.note ? `${t.name} — ${t.note}` : t.name} onClick={() => set({ themeId: t.id })}
       className="chip" style={{ background: t.bg, color: t.text }}>A</button>
   );
+  // a family of themes: a small name with its chips under it; families sit side by side and wrap
   const row = (label: string, chips: React.ReactNode) => (
-    <div className="contents" key={label}>
-      <span className="eyebrow self-center">{label}</span>
-      <div className="flex flex-wrap gap-1.5">{chips}</div>
+    <div className="flex flex-col gap-1" key={label}>
+      <span className="eyebrow !text-[10px]">{label}</span>
+      <div className="flex flex-wrap gap-1">{chips}</div>
     </div>
   );
   const light = s.direction === "light";
@@ -53,20 +55,20 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
     <div className="card !p-0 overflow-hidden">
       <Section id="theme" title="Theme" open summary={light ? "Not used when making light" : `${name}${tuned ? " · adjusted" : ""}`}>
         {/* the chosen colours as a piece of a page, with the sliders already applied */}
-        <div className="rounded-lg px-4 py-3.5 ring-1 ring-white/10" style={{ background: colors.bg, color: colors.text }}>
+        <div className="rounded-lg px-3.5 py-3 ring-1 ring-white/10" style={{ background: colors.bg, color: colors.text }}>
           <div className="flex items-baseline justify-between gap-3">
-            <p className="font-display text-xl leading-tight truncate">{name}</p>
+            <p className="font-display text-lg leading-tight truncate">{name}</p>
             <span className="shrink-0 text-[11px] tabular-nums opacity-75" title="How strongly the text stands out from the page (WCAG contrast; 4.5 or more reads well)">
               <span className="sr-only">Contrast </span>{ratio.toFixed(1)}:1{ratio < 4.5 ? " · low" : ""}
             </span>
           </div>
-          <p className="mt-1.5 text-[13px] leading-snug opacity-90">
+          <p className="mt-1 text-[13px] leading-snug opacity-90">
             Body text looks like this, and <span className="underline underline-offset-2" style={{ color: link }}>links like this</span>.
           </p>
-          {builtIn?.note && <p className="mt-1.5 text-[11px] opacity-60">{builtIn.note}</p>}
+          {builtIn?.note && <p className="mt-1 text-[11px] opacity-60 truncate" title={builtIn.note}>{builtIn.note}</p>}
         </div>
 
-        <div className="grid grid-cols-[3.75rem_minmax(0,1fr)] gap-x-2 gap-y-2.5" role="radiogroup" onKeyDown={radioKeys} aria-label="Theme">
+        <div className="flex flex-wrap gap-x-4 gap-y-2.5" role="radiogroup" onKeyDown={radioKeys} aria-label="Theme">
           {FAMILIES.map(([id, label]) => row(label, THEMES.filter((t) => t.family === id).map(chip)))}
           {row("Yours", <>
             {s.saved.map(chip)}
@@ -94,14 +96,19 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
           </div>
         )}
 
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between">
-            <h3 className="eyebrow">Fine-tune</h3>
-            {tuned && <button type="button" className="text-xs text-zinc-400 underline underline-offset-2 hover:text-zinc-200" onClick={() => set({ brightness: 0, contrast: 0, photoDim: 100 })}>Reset sliders</button>}
+        {/* the sliders are rarely needed: they stay folded away until asked for, or until one is moved */}
+        <div className="flex flex-col gap-1.5 -mb-1">
+          <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+            <button type="button" className="flex items-center gap-1.5 py-1 text-[13px] text-zinc-300 hover:text-zinc-100" aria-expanded={tuning || tuned} onClick={() => setTuning(!(tuning || tuned))} disabled={tuned}>
+              <Icon name="chevron-right" className={`size-3.5 text-zinc-500 transition-transform ${tuning || tuned ? "rotate-90" : ""}`} /> Brightness and contrast
+            </button>
+            {tuned && <button type="button" className="text-xs text-zinc-400 underline underline-offset-2 hover:text-zinc-200" onClick={() => { set({ brightness: 0, contrast: 0, photoDim: 100 }); setTuning(true); }}>Reset</button>}
           </div>
+          {(tuning || tuned) && <>
           <Slider label="Brightness" value={s.brightness} min={-100} max={100} onChange={(brightness) => set({ brightness })} />
           <Slider label="Contrast" value={s.contrast} min={-100} max={100} onChange={(contrast) => set({ contrast })} />
           <Slider label="Photo brightness" value={s.photoDim} min={30} max={100} unit="%" onChange={(photoDim) => set({ photoDim })} />
+          </>}
         </div>
       </Section>
 

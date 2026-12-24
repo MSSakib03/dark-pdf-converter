@@ -58,9 +58,15 @@ function downscale(px, w, h, nc, max) {
   const W = Math.ceil(w / f), H = Math.ceil(h / f);
   const out = new Float32Array(W * H * 3);
   const cnt = new Float32Array(W * H);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const i = (y * w + x) * nc, j = ((y / f | 0) * W + (x / f | 0));
-    out[j * 3] += px[i]; out[j * 3 + 1] += px[i + 1]; out[j * 3 + 2] += px[i + 2]; cnt[j]++;
+  // runs over every pixel of every image, several times: the column of each x is looked up, not divided
+  const col = new Int32Array(w);
+  for (let x = 0; x < w; x++) col[x] = (x / f | 0) * 3;
+  for (let y = 0, i = 0; y < h; y++) {
+    const row = (y / f | 0) * W * 3;
+    for (let x = 0; x < w; x++, i += nc) {
+      const o = row + col[x];
+      out[o] += px[i]; out[o + 1] += px[i + 1]; out[o + 2] += px[i + 2]; cnt[o / 3]++;
+    }
   }
   for (let j = 0; j < W * H; j++) { out[j * 3] /= cnt[j]; out[j * 3 + 1] /= cnt[j]; out[j * 3 + 2] /= cnt[j]; }
   return { small: out, W, H, f };
@@ -191,7 +197,7 @@ export function classify(px, w, h, nc) {
     for (let i = 0; i < w * h * nc; i += nc) sum += 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
     return { cls: sum / (w * h) > 215 ? "diagram" : "photo", stats: {} };
   }
-  const { small, W, H } = downscale(px, w, h, nc, 256);
+  const down = downscale(px, w, h, nc, 256), { small, W, H } = down;
   const { mask, cand } = paperMask(small, W, H);
   let paper = 0, light = 0, flat = 0, nonPaper = 0, sat = 0;
   for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
@@ -225,18 +231,41 @@ export function classify(px, w, h, nc) {
   }
   const solidFrac = solid / tot;
   const solidFlatFrac = solid ? solidFlat / solid : 1;
+  /**
+   * A map or a line drawing on white: its lines close off white areas that the paper mask (filled
+   * from the border) cannot reach, so the inside of the outline looks like "solid" content with
+   * texture. It is a drawing when much of what is not paper is white all the same, and what is left
+   * after taking every white pixel away is only thin lines or flat colour (rivers, borders, a sea).
+   */
+  const lineDrawing = () => {
+    if (!nonPaper || (light - paper) / nonPaper < 0.3) return false;
+    let body = 0, bodyFlat = 0;
+    for (let y = R; y < H - R; y++) for (let x = R; x < W - R; x++) {
+      let ok = true;
+      for (let dy = -R; dy <= R && ok; dy++) for (let dx = -R; dx <= R; dx++) if (cand[(y + dy) * W + x + dx]) { ok = false; break; }
+      if (!ok) continue;
+      body++;
+      const j = y * W + x;
+      let g = 0;
+      for (const k of [j - 1, j + 1, j - W, j + W]) g += Math.abs(small[j * 3] - small[k * 3]) + Math.abs(small[j * 3 + 1] - small[k * 3 + 1]) + Math.abs(small[j * 3 + 2] - small[k * 3 + 2]);
+      if (g < 12) bodyFlat++;
+    }
+    stats.body = +(body / tot).toFixed(3); stats.bodyFlat = +(body ? bodyFlat / body : 1).toFixed(3);
+    return !(body / tot > 0.05 && bodyFlat / body < 0.45);
+  };
   const stats = { paperFrac: +paperFrac.toFixed(3), lightFrac: +(light / tot).toFixed(3), flatFrac: +flatFrac.toFixed(3), solidFrac: +solidFrac.toFixed(3), solidFlatFrac: +solidFlatFrac.toFixed(3), meanSat: +(nonPaper ? sat / nonPaper : 0).toFixed(3) };
   let cls = "photo";
   // one light, even colour (a banner or box exported as an image): a tint like any other
   let mean = 0, varied = 0;
   for (let j = 0; j < W * H; j++) mean += (0.2126 * small[j * 3] + 0.7152 * small[j * 3 + 1] + 0.0722 * small[j * 3 + 2]) / (W * H);
   if (mean > 165) for (let j = 0; j < W * H; j++) if (Math.abs(0.2126 * small[j * 3] + 0.7152 * small[j * 3 + 1] + 0.0722 * small[j * 3 + 2] - mean) > 14) varied++;
-  if (mean > 165 && varied < W * H * 0.03) return { cls: "diagram", stats };
+  if (mean > 165 && varied < W * H * 0.03) return { cls: "diagram", stats, down };
   let skin = 0, dark = 0;
   for (let j = 0; j < W * H; j++) { const c = [small[j * 3], small[j * 3 + 1], small[j * 3 + 2]]; if (isSkin(...c)) skin++; else if (isDark(...c)) dark++; }
   const people = solidFrac > 0.08 && skin > W * H * 0.008 && dark > W * H * 0.015;
   const hasPhotoRegion = (solidFrac > 0.05 && solidFlatFrac < 0.45) || people;
   if (paperFrac > 0.2 && !hasPhotoRegion) cls = "diagram";
+  else if (paperFrac > 0.2 && !people && lineDrawing()) cls = "diagram";
   else if (paperFrac > 0.08) {
     // A drawing or object cut out on paper has the paper on most sides. In a photograph a bright sky
     // touches the top only; a cream wall or a pale face is no paper either.
@@ -244,7 +273,7 @@ export function classify(px, w, h, nc) {
     Object.assign(stats, { ring: +p.ring.toFixed(2), bottom: +p.bottom.toFixed(2), even: +p.frac.toFixed(2), open: +p.open.toFixed(2), chroma: +p.chroma.toFixed(3) });
     if (p.frac > 0.08 && p.light >= 0.95 && p.open < (p.chroma > 0.02 ? 0.2 : 0.55) && p.ring >= (p.chroma > 0.02 ? 0.75 : p.bottom < 0.1 ? 0.5 : 0.4)) cls = "photo-on-paper";
   }
-  return { cls, stats };
+  return { cls, stats, down }; // down: the small copy of the image, which transform() needs again
 }
 
 /**
@@ -254,9 +283,17 @@ export function classify(px, w, h, nc) {
  */
 export function transform(px, w, h, nc, cls, lut, opts = {}) {
   const tmp = [0, 0, 0];
-  const before = downscale(px, w, h, nc, 256); // small copy of the original for backdrop sampling
+  // small copy of the original for backdrop sampling; classify() has made the same one already
+  const before = opts.before ?? downscale(px, w, h, nc, 256);
+  let same = false; // the pixels stay as they are
   if (cls === "diagram") {
-    for (let i = 0; i < w * h * nc; i += nc) { lutApply(lut, px[i], px[i + 1], px[i + 2], tmp, 0); px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2]; }
+    // drawings have long runs of one colour: the colour of the pixel before is not looked up again
+    let lr = -1, lg = -1, lb = -1;
+    for (let i = 0; i < w * h * nc; i += nc) {
+      const r = px[i], g = px[i + 1], b = px[i + 2];
+      if (r !== lr || g !== lg || b !== lb) { lutApply(lut, r, g, b, tmp, 0); lr = r; lg = g; lb = b; }
+      px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2];
+    }
   } else if (cls === "photo-on-paper") {
     const { small, W, H, f } = opts.ref ? downscale(opts.ref, w, h, 3, 512) : downscale(px, w, h, nc, 512);
     const { mask } = evenPaper(small, W, H);
@@ -286,8 +323,8 @@ export function transform(px, w, h, nc, cls, lut, opts = {}) {
     }
   } else if (opts.photoDim && opts.photoDim < 1) {
     for (let i = 0; i < w * h * nc; i += nc) { px[i] *= opts.photoDim; px[i + 1] *= opts.photoDim; px[i + 2] *= opts.photoDim; }
-  }
-  const after = downscale(px, w, h, nc, 256);
+  } else same = true;
+  const after = same ? before : downscale(px, w, h, nc, 256);
   const { W, H } = before;
   // Sampler: average colour (3x3 on the small grid) after transformation, plus whether it changed.
   return (u, v) => {

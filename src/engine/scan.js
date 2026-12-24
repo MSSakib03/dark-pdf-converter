@@ -77,18 +77,28 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   const norm = new Uint8ClampedArray(w * h * 3);
   const X0 = new Int32Array(w), X1 = new Int32Array(w), TX = new Float64Array(w);
   for (let x = 0; x < w; x++) { const fx = clamp((x + 0.5) / B - 0.5, 0, pm.W - 1); X0[x] = (fx | 0) * 3; X1[x] = Math.min(pm.W - 1, (fx | 0) + 1) * 3; TX[x] = fx - (fx | 0); }
+  // The paper colour between two rows of the map is the same for every pixel row that lies between
+  // them: it is worked out across the width once per pair of rows (rowA, rowB), not for every pixel.
+  const rowA = new Float64Array(w * 3), rowB = new Float64Array(w * 3);
+  let rowOf = -1;
   for (let y = 0; y < h; y++) {
-    const fy = clamp((y + 0.5) / B - 0.5, 0, pm.H - 1), y0 = fy | 0, y1 = Math.min(pm.H - 1, y0 + 1), ty = fy - y0;
-    const m = pm.map, r0 = y0 * pm.W * 3, r1 = y1 * pm.W * 3;
-    for (let x = 0; x < w; x++) {
-      const x0 = X0[x], x1 = X1[x], tx = TX[x];
-      const i = (y * w + x) * nc, o = (y * w + x) * 3;
-      for (let c = 0; c < 3; c++) {
-        const a = m[r0 + x0 + c] * (1 - tx) + m[r0 + x1 + c] * tx;
-        const b = m[r1 + x0 + c] * (1 - tx) + m[r1 + x1 + c] * tx;
-        const p = a * (1 - ty) + b * ty;
-        norm[o + c] = (px[i + c] / Math.max(24, p)) * 255;
+    const fy = clamp((y + 0.5) / B - 0.5, 0, pm.H - 1), y0 = fy | 0, y1 = Math.min(pm.H - 1, y0 + 1), ty = fy - y0, sy = 1 - ty;
+    if (y0 !== rowOf) {
+      rowOf = y0;
+      const m = pm.map, r0 = y0 * pm.W * 3, r1 = y1 * pm.W * 3;
+      for (let x = 0, q = 0; x < w; x++) {
+        const x0 = X0[x], x1 = X1[x], tx = TX[x], sx = 1 - tx;
+        for (let c = 0; c < 3; c++, q++) {
+          rowA[q] = m[r0 + x0 + c] * sx + m[r0 + x1 + c] * tx;
+          rowB[q] = m[r1 + x0 + c] * sx + m[r1 + x1 + c] * tx;
+        }
       }
+    }
+    for (let x = 0, i = y * w * nc, o = y * w * 3, q = 0; x < w; x++, i += nc, o += 3, q += 3) {
+      const p0 = rowA[q] * sy + rowB[q] * ty, p1 = rowA[q + 1] * sy + rowB[q + 1] * ty, p2 = rowA[q + 2] * sy + rowB[q + 2] * ty;
+      norm[o] = (px[i] / Math.max(24, p0)) * 255;
+      norm[o + 1] = (px[i + 1] / Math.max(24, p1)) * 255;
+      norm[o + 2] = (px[i + 2] / Math.max(24, p2)) * 255;
     }
   }
 
