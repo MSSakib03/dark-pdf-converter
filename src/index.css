@@ -1,5 +1,26 @@
 @import "tailwindcss";
 
+/* The look: a reading lamp on a dark desk. Warm near-black surfaces, one amber accent, thin lines
+   in place of boxes inside boxes, and a serif for the few large words. No web fonts: the page loads
+   nothing from elsewhere. */
+@theme {
+  /* warm neutrals replace the blue-grey zinc scale everywhere it is used */
+  --color-zinc-100: #f3efe8;
+  --color-zinc-200: #e6e0d6;
+  --color-zinc-300: #cfc8bc;
+  --color-zinc-400: #a59e92;
+  --color-zinc-500: #7f786d;
+  --color-zinc-600: #5b554d;
+  --color-amber-200: #f6d087;
+  --color-amber-300: #efb64c;
+  --color-amber-500: #d9972a;
+  --color-desk: #0f0e0d;   /* behind everything */
+  --color-panel: #181715;  /* cards */
+  --color-raised: #24221f; /* a chosen option, a pressed key */
+  --color-line: rgb(255 244 226 / 0.085);
+  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "Noto Serif", Georgia, serif;
+}
+
 :root {
   color-scheme: dark;
   /* height a previewed page may take to fit on screen: the viewport minus the sticky header, the
@@ -7,25 +28,47 @@
      so the bottom of the page or the page controls were cut off) */
   --fit-h: max(16rem, calc(100dvh - 17rem));
 }
-html, body { background: #111214; color: #e7e7ea; }
-body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Bengali", sans-serif; -webkit-tap-highlight-color: transparent; }
+html, body { background: var(--color-desk); color: #ece7df; }
+body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Bengali", sans-serif; -webkit-tap-highlight-color: transparent; -webkit-font-smoothing: antialiased; }
 
 @layer components {
-  .card { @apply rounded-2xl bg-[#17181c] ring-1 ring-white/[0.06] p-4 sm:p-5; }
-  .section-title { @apply text-sm font-semibold text-zinc-200; }
-  .btn-primary { @apply inline-flex items-center justify-center gap-2 rounded-xl bg-amber-300 text-black font-semibold text-sm px-4 h-11 hover:bg-amber-200 active:scale-[.98] transition disabled:opacity-40 disabled:pointer-events-none; }
-  .btn-secondary { @apply inline-flex items-center justify-center gap-2 rounded-xl bg-white/10 text-zinc-100 font-medium text-sm px-4 h-11 hover:bg-white/15 transition; }
-  .btn-ghost { @apply inline-flex items-center gap-1.5 rounded-lg px-2 py-1 min-h-9 text-zinc-300 hover:bg-white/5; }
-  .btn-icon { @apply grid place-items-center size-10 rounded-lg hover:bg-white/5 disabled:opacity-30; }
-  .swatch { @apply relative grid place-items-center aspect-square rounded-xl transition min-h-11; }
-  .seg { @apply grid grid-cols-2 rounded-xl bg-white/[0.04] p-1; }
-  .seg > button { @apply h-9 rounded-lg text-sm text-zinc-400; }
-  .seg > button.on { @apply bg-white/10 text-white font-medium; }
-  .field { @apply flex items-center justify-between gap-2 rounded-xl bg-white/[0.04] px-3 h-11 text-sm text-zinc-300; }
-  .field input[type="color"] { @apply size-7 rounded-md bg-transparent border-0 p-0 cursor-pointer; }
-  .input { @apply rounded-lg bg-black/30 ring-1 ring-white/10 px-3 h-10 text-sm outline-none focus:ring-amber-300; }
+  .card { @apply rounded-xl bg-panel ring-1 ring-line p-4 sm:p-5; }
+  .section-title { @apply text-sm font-semibold text-zinc-100; }
+  /* small capitals above a group of things */
+  .eyebrow { @apply text-[11px] font-medium uppercase tracking-[0.09em] text-zinc-500; }
+  .btn-primary { @apply inline-flex items-center justify-center gap-2 rounded-lg bg-amber-300 text-[#1b1506] font-semibold text-sm px-4 h-11 hover:bg-amber-200 active:translate-y-px transition-colors disabled:opacity-40 disabled:pointer-events-none; box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.25), 0 1px 2px rgb(0 0 0 / 0.4); }
+  .btn-secondary { @apply inline-flex items-center justify-center gap-2 rounded-lg bg-raised text-zinc-100 font-medium text-sm px-4 h-11 ring-1 ring-line hover:bg-[#2c2a26] transition-colors disabled:opacity-40; }
+  .btn-ghost { @apply inline-flex items-center gap-1.5 rounded-md px-2 py-1 min-h-9 text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100 transition-colors; }
+  .btn-icon { @apply grid place-items-center size-10 rounded-md text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100 transition-colors disabled:opacity-30 disabled:pointer-events-none; }
+  .btn-icon[aria-pressed="true"] { @apply bg-raised text-amber-300 ring-1 ring-line; }
+  /* a row of choices: the chosen one is a raised key */
+  .seg { @apply grid grid-cols-2 gap-0.5 rounded-lg bg-black/30 p-0.5 ring-1 ring-line; }
+  .seg > button { @apply h-9 rounded-md px-1.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors truncate; }
+  .seg > button.on { @apply bg-raised text-zinc-100 font-medium; box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 1px 2px rgb(0 0 0 / 0.35); }
+  .field { @apply flex items-center justify-between gap-2 rounded-lg bg-black/25 ring-1 ring-line px-3 h-10 text-[13px] text-zinc-300; }
+  .field input[type="color"] { @apply size-6 rounded bg-transparent border-0 p-0 cursor-pointer; }
+  .input { @apply rounded-lg bg-black/30 ring-1 ring-line px-3 h-10 text-sm outline-none placeholder:text-zinc-500 focus:ring-amber-300/70; }
+  /* a paint chip of a theme */
+  .chip { @apply relative grid place-items-center size-9 rounded-md text-[13px] font-semibold ring-1 ring-white/15 transition-transform hover:-translate-y-0.5; }
+  .chip[aria-checked="true"] { @apply ring-2 ring-amber-300; outline: 2px solid var(--color-panel); outline-offset: -4px; }
 }
-:focus-visible { outline: 2px solid #fcd34d; outline-offset: 2px; }
+
+/* range inputs: a thin track, filled between --from and --to (set on the element) */
+input[type="range"].range { appearance: none; -webkit-appearance: none; background: transparent; height: 1.75rem; width: 100%; cursor: pointer; }
+input[type="range"].range::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: linear-gradient(to right, rgb(255 244 226 / 0.14) var(--from, 0%), var(--color-amber-300) var(--from, 0%), var(--color-amber-300) var(--to, 50%), rgb(255 244 226 / 0.14) var(--to, 50%)); }
+input[type="range"].range::-moz-range-track { height: 3px; border-radius: 2px; background: linear-gradient(to right, rgb(255 244 226 / 0.14) var(--from, 0%), var(--color-amber-300) var(--from, 0%), var(--color-amber-300) var(--to, 50%), rgb(255 244 226 / 0.14) var(--to, 50%)); }
+input[type="range"].range::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -6.5px; border-radius: 50%; background: #f3efe8; border: 0; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.6); }
+input[type="range"].range::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: #f3efe8; border: 0; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.6); }
+
+/* the arrow of a section that opens and closes */
+details > summary { list-style: none; cursor: pointer; }
+details > summary::-webkit-details-marker { display: none; }
+details[open] > summary .turn { transform: rotate(90deg); }
+
+:focus-visible { outline: 2px solid var(--color-amber-300); outline-offset: 2px; }
+::selection { background: rgb(239 182 76 / 0.3); }
+/* thin scroll bars inside panels */
+* { scrollbar-width: thin; scrollbar-color: rgb(255 244 226 / 0.18) transparent; }
 
 /* people who ask for less motion get none: no transitions, no smooth scrolling */
 @media (prefers-reduced-motion: reduce) {

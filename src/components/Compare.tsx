@@ -17,7 +17,7 @@ export function Compare({ before, after, style, pan = false, live = false, child
   return (
     <div
       ref={ref}
-      className={`relative mx-auto select-none rounded shadow-2xl overflow-hidden ${pan ? "" : "touch-pan-y"}`}
+      className={`relative mx-auto select-none rounded-[3px] shadow-2xl ring-1 ring-white/10 overflow-hidden ${pan ? "" : "touch-pan-y"}`}
       style={style}
       onPointerDown={(e) => {
         const onHandle = !!(e.target as HTMLElement).closest("[role=slider]");
@@ -60,8 +60,8 @@ export function Compare({ before, after, style, pan = false, live = false, child
           <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M9 6l-6 6 6 6M15 6l6 6-6 6" /></svg>
         </button>
       </div>
-      <span className="absolute top-2 left-2 text-[11px] px-1.5 py-0.5 rounded bg-black/60 text-white">Original</span>
-      <span className="absolute top-2 right-2 text-[11px] px-1.5 py-0.5 rounded bg-black/60 text-white">{live ? "Preview" : "Dark"}</span>
+      <span className="absolute top-2 left-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white">Original</span>
+      <span className="absolute top-2 right-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white">{live ? "Preview" : "Dark"}</span>
     </div>
   );
 }

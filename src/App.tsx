@@ -353,17 +353,15 @@ export default function App() {
 
   return (
     <div className="min-h-dvh flex flex-col">
-      <header className="border-b border-white/5 bg-[#111214]/90 backdrop-blur sticky top-0 z-20 pt-[env(safe-area-inset-top)]">
-        <div className="mx-auto max-w-7xl px-[max(1rem,env(safe-area-inset-left))] h-14 flex items-center gap-3">
-          <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="size-8" />
-          <div className="min-w-0">
-            <h1 className="text-[15px] font-semibold leading-tight">Dark PDF Converter</h1>
-            <p className="text-xs text-zinc-400 leading-tight truncate">PDF · Scans · Office · EPUB · Images → Dark Mode</p>
-          </div>
-          <span className="ml-auto hidden sm:inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 text-emerald-300 text-xs px-2.5 py-1">
-            <Icon name="lock" className="size-3.5" /> Files never leave your device
-          </span>
-          <a href={REPO_URL} target="_blank" rel="noreferrer" className="ml-auto sm:ml-2 p-2 rounded-lg hover:bg-white/5 text-zinc-300" aria-label="Source code on GitHub">
+      <header className="border-b border-line bg-desk/90 backdrop-blur sticky top-0 z-20 pt-[env(safe-area-inset-top)]">
+        <div className="mx-auto max-w-[88rem] px-[max(1rem,env(safe-area-inset-left))] h-14 flex items-center gap-3">
+          <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" className="size-7" />
+          <h1 className="font-display text-[19px] leading-none tracking-[-0.01em] whitespace-nowrap">Dark PDF <span className="text-zinc-400">Converter</span></h1>
+          <p className="hidden lg:block pl-3 ml-1 border-l border-line text-[13px] text-zinc-400 truncate">Documents in dark mode, with the text still text</p>
+          <p className="ml-auto hidden sm:flex items-center gap-1.5 text-[13px] text-zinc-400 whitespace-nowrap">
+            <Icon name="lock" className="size-3.5 text-emerald-300" /> Files never leave your device
+          </p>
+          <a href={REPO_URL} target="_blank" rel="noreferrer" className="btn-icon ml-auto sm:ml-1" aria-label="Source code on GitHub" title="Source code on GitHub">
             <Icon name="github" className="size-5" />
           </a>
         </div>
@@ -371,7 +369,7 @@ export default function App() {
 
       {appUpdate && (
         <div className="bg-amber-300/10 text-amber-200 text-sm" role="status">
-          <div className="mx-auto max-w-7xl px-[max(1rem,env(safe-area-inset-left))] py-2 flex items-center gap-3">
+          <div className="mx-auto max-w-[88rem] px-[max(1rem,env(safe-area-inset-left))] py-2 flex items-center gap-3">
             <p className="flex-1">A new version of Dark PDF Converter is ready.</p>
             <button className="btn-ghost text-amber-200 font-medium" disabled={busy} title={busy ? "Available when the conversion has finished" : undefined}
               onClick={() => { if (!unsaved || window.confirm("Reload now? Converted files that were not downloaded will be lost.")) { leaving.current = true; appUpdate.postMessage("skip-waiting"); } }}>
@@ -383,12 +381,12 @@ export default function App() {
       )}
 
       {/* phone: one column; tablet (md): settings beside the preview; desktop (lg): wider settings column */}
-      <main className="mx-auto w-full max-w-7xl px-[max(1rem,env(safe-area-inset-left))] py-4 sm:py-5 grid gap-4 sm:gap-5 md:grid-cols-[minmax(0,320px)_minmax(0,1fr)] md:grid-rows-[auto_1fr] lg:grid-cols-[400px_minmax(0,1fr)] flex-1">
+      <main className="mx-auto w-full max-w-[88rem] px-[max(1rem,env(safe-area-inset-left))] py-4 grid gap-4 md:grid-cols-[minmax(0,320px)_minmax(0,1fr)] md:grid-rows-[auto_1fr] lg:grid-cols-[384px_minmax(0,1fr)] flex-1">
         {/* phone: files, then the preview, then the settings, so that a changed setting is seen right above it */}
-        <section className="flex flex-col gap-5 min-w-0 md:col-start-1 md:row-start-1">
+        <section className="flex flex-col gap-4 min-w-0 md:col-start-1 md:row-start-1" aria-label="Files">
           <DropZone onFiles={addFiles} compact={jobs.length > 0} />
           {notice && (
-            <div role="alert" className="flex items-start gap-2 text-sm text-amber-300 bg-amber-500/10 rounded-lg pl-3 pr-1 py-1">
+            <div role="alert" className="flex items-start gap-2 text-[13px] text-amber-200 bg-amber-300/[0.08] ring-1 ring-amber-300/20 rounded-lg pl-3 pr-1 py-1">
               <p className="py-1 flex-1">{notice}</p>
               <button onClick={() => setNotice(null)} className="btn-icon size-8 shrink-0" aria-label="Dismiss message"><Icon name="x" className="size-4" /></button>
             </div>
@@ -398,11 +396,11 @@ export default function App() {
           {/* the files and the Convert button come right after the drop zone: on a phone they were below
               every setting, a long scroll away from where the files were added */}
           {jobs.length > 0 && (
-            <div className="card">
-              <div className="flex items-center gap-2 mb-3">
+            <div className="card !p-0 overflow-hidden">
+              <div className="flex items-center gap-2 pl-4 sm:pl-5 pr-2 h-12 border-b border-line">
                 <h2 className="section-title">Files</h2>
-                <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runDone + 1} of ${runDone + 1 + runWaiting}` : jobs.length}</span>
-                <div className="ml-auto flex items-center gap-1">
+                <span className="text-xs text-zinc-400 tabular-nums">{busy && runningJob ? `converting ${runDone + 1} of ${runDone + 1 + runWaiting}` : jobs.length}</span>
+                <div className="ml-auto flex items-center">
                   {doneCount > 1 && (pendingCount > 0 || lockedCount > 0 || busy) && (
                     <button onClick={downloadAll} disabled={zipping} className="btn-ghost text-xs disabled:opacity-50" title={outdatedCount ? "Only files converted with the current settings are included" : undefined}>
                       <Icon name="download" className="size-3.5" /> {zipping ? "Zipping…" : `All (ZIP, ${doneCount})`}
@@ -417,7 +415,7 @@ export default function App() {
                 </div>
               </div>
               {/* a long list scrolls by itself, so that the Convert button stays near */}
-              <ul className={`flex flex-col gap-2 ${jobs.length > 6 ? "max-h-[27rem] overflow-y-auto overscroll-contain -mr-2 pr-2" : ""}`}>
+              <ul className={`flex flex-col gap-0.5 p-2 ${jobs.length > 6 ? "max-h-[24rem] overflow-y-auto overscroll-contain" : ""}`}>
                 {jobs.map((j) => (
                   <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultKey !== jobKey(j)} large={j.file.size > largeFileLimit()} saver={kindOf(j.file) === "pdf" && usesMemorySaver(settings, j)}
                     onSelect={() => {
@@ -429,8 +427,8 @@ export default function App() {
                     onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun(j.id); }} />
                 ))}
               </ul>
-              {outdatedCount > 0 && !busy && <p className="mt-3 text-xs text-amber-300">{outdatedCount === 1 ? "1 file was" : `${outdatedCount} files were`} converted with other settings. Press Convert to update.</p>}
-              <div className="mt-4 flex gap-2">
+              {outdatedCount > 0 && !busy && <p className="px-4 sm:px-5 py-2.5 border-t border-line text-xs text-amber-300">{outdatedCount === 1 ? "1 file was" : `${outdatedCount} files were`} converted with other settings. Press Convert to update.</p>}
+              <div className="flex gap-2 p-3 border-t border-line bg-black/15">
                 {busy ? (
                   <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
                 ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
@@ -450,7 +448,7 @@ export default function App() {
 
         </section>
 
-        <section ref={previewRef} className="min-w-0 scroll-mt-16 md:col-start-2 md:row-start-1 md:row-span-2 md:sticky md:top-[4.75rem] md:self-start">
+        <section ref={previewRef} aria-label="Preview" className="min-w-0 scroll-mt-16 md:col-start-2 md:row-start-1 md:row-span-2 md:sticky md:top-[4.5rem] md:self-start">
           <Preview job={selectedJob} renderer={render.current} renderGen={renderGen} cover={settings.cover} options={options}
             look={selectedJob ? lookKey(settings, selectedJob) : ""} current={!!selectedJob && current(selectedJob)}
             paused={selectedJob?.status === "converting" && kindOf(selectedJob.file) === "pdf" && usesMemorySaver(settings, selectedJob)}
@@ -459,22 +457,22 @@ export default function App() {
             onLocked={(id) => setJobs((js) => js.map((j) => (j.id === id && j.status === "queued" && !j.password ? { ...j, status: "password", error: PASSWORD_MESSAGE } : j)))} />
         </section>
 
-        <section className="flex flex-col gap-5 min-w-0 md:col-start-1 md:row-start-2">
+        <section className="flex flex-col gap-4 min-w-0 md:col-start-1 md:row-start-2" aria-label="Settings">
           <SettingsPanel settings={settings} set={setSetting} password={newPassword} onPassword={(v) => { setNewPassword(v); setPasswordRev((n) => n + 1); }} />
         </section>
       </main>
 
       {dragging && (
         <div className="fixed inset-0 z-40 pointer-events-none grid place-items-center bg-black/60 p-4" aria-hidden="true">
-          <div className="rounded-2xl border-2 border-dashed border-amber-300 bg-[#17181c] px-8 py-6 text-center">
-            <Icon name="upload" className="size-8 mx-auto text-amber-300" />
-            <p className="mt-2 font-medium">Drop the files to add them</p>
+          <div className="rounded-xl border border-dashed border-amber-300 bg-panel px-10 py-7 text-center shadow-2xl">
+            <Icon name="upload" className="size-7 mx-auto text-amber-300" />
+            <p className="mt-3 font-display text-xl">Drop the files to add them</p>
           </div>
         </div>
       )}
 
-      <footer className="border-t border-white/5 text-xs text-zinc-400">
-        <div className="mx-auto max-w-7xl px-[max(1rem,env(safe-area-inset-left))] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] flex flex-col sm:flex-row gap-2 sm:items-center">
+      <footer className="border-t border-line text-xs text-zinc-500">
+        <div className="mx-auto max-w-[88rem] px-[max(1rem,env(safe-area-inset-left))] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] flex flex-col sm:flex-row gap-2 sm:items-center">
           <p>Everything runs locally in your browser with WebAssembly. No uploads, no tracking.</p>
           <p className="sm:ml-auto">Free & open source (AGPL-3.0) ·{" "}
             <a className="underline hover:text-zinc-300" href={__COMMIT__ ? `${REPO_URL}/tree/${__COMMIT__}` : REPO_URL} target="_blank" rel="noreferrer">Source code</a> ·{" "}

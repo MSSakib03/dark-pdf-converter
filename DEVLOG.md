@@ -445,6 +445,20 @@ Fixed:
 - Checked: smoke checks for all of the above; in the browser at desktop and phone width with generated files.
   Not checked: a real phone (share menu, HEIC), the print dialog itself, Office files made by Office.
 
+## Interface redesign (2026-12-25)
+
+- One look for the whole page: warm near-black surfaces, a single amber accent, thin lines in place of boxes inside
+  boxes, tighter corners, and a serif (system fonts only) for the few large words. The colours are set once in
+  `src/index.css` (`@theme`): the zinc and amber scales are replaced there, so every component follows.
+- Settings are one panel with four parts that open and close (Theme, Pages and pictures, Output file, This
+  device). A closed part says what is chosen inside; which parts are open is remembered.
+- Theme picker: the chosen theme is shown as a piece of a page (name, sample text, link, contrast), with the
+  sliders applied. The 18 themes are rows of paint chips by family (`family` in `themes.js`).
+- Files: a slim "add files" row, rows with a file tag in the colour of the format, the action button in a footer.
+- Preview: grouped toolbar, the tools for many pages behind "Several pages", an empty state that shows a light and
+  a dark page.
+- Checked in the browser at 1280 px and 375 px: no sideways scrolling, every control at least 32 px high.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page
