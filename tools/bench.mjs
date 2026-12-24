@@ -9,7 +9,7 @@ const input = new Uint8Array(fs.readFileSync(inPath));
 let peak = process.memoryUsage().rss;
 const t0 = Date.now();
 const { bytes, report } = convertPdf(mupdf, input, {
-  theme: THEMES[0],
+  theme: { bg: THEMES[0].bg, text: THEMES[0].text },
   onProgress: () => { peak = Math.max(peak, process.memoryUsage().rss); },
 });
 peak = Math.max(peak, process.memoryUsage().rss);

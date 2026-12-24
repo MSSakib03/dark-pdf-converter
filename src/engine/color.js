@@ -65,13 +65,33 @@ export const rgbToHex = (c) => "#" + c.map((v) => Math.round(clamp01(v) * 255).t
 const smoothstep = (e0, e1, x) => { const t = clamp01((x - e0) / (e1 - e0)); return t * t * (3 - 2 * t); };
 
 /**
+ * Apply the brightness and contrast settings (-100..100, 0 = as designed) to a theme's colours.
+ * Brightness lifts or lowers everything; contrast moves the text away from or towards the background.
+ */
+export function adjustTheme(theme) {
+  const br = Math.max(-100, Math.min(100, theme.brightness ?? 0)) / 100, ct = Math.max(-100, Math.min(100, theme.contrast ?? 0)) / 100;
+  if (!br && !ct) return theme;
+  const shift = (hex, f) => { const [L, C, h] = rgbToOklch(hexToRgb(hex)); return rgbToHex(oklchToRgb(f(L), C, h)); };
+  const bgL = rgbToOklab(hexToRgb(theme.bg))[0];
+  // text never gets closer than about 4.5:1 to the background: it must stay readable
+  const lift = (L) => { const c = ct >= 0 ? L + (1 - L) * ct : L + (L - bgL) * 0.3 * ct; return clamp01(c + br * 0.12); };
+  const bg = shift(theme.bg, (L) => clamp01((ct >= 0 ? L * (1 - ct * 0.6) : L - ct * 0.06) + br * 0.12));
+  const readable = (hex) => (contrast(hexToRgb(hex), hexToRgb(bg)) >= 4.5 ? hex : shift(hex, () => Math.max(bgL + 0.52, 0.72)));
+  const out = { ...theme, bg, text: readable(shift(theme.text, lift)), brightness: 0, contrast: 0 };
+  if (theme.link) out.link = readable(shift(theme.link, (L) => clamp01(L + br * 0.12)));
+  return out;
+}
+
+/**
  * Build a mapper for a theme. The lightness transfer T(L) is monotonically decreasing:
  * T(1) = bg lightness, T(0) = text lightness, with a concave curve fitted to
  * Microsoft Word's measured behaviour (L 0.97->0.32, 0.95->0.33, 0.92->0.38).
  */
 export function createMapper(theme, opts = {}) {
+  theme = adjustTheme(theme);
   const bg = hexToRgb(theme.bg);
   const text = hexToRgb(theme.text);
+  const link = theme.link ? hexToRgb(theme.link) : null;
   const bgL = rgbToOklab(bg)[0];
   const textL = rgbToOklab(text)[0];
   const gamma = opts.curve ?? 0.8;            // fitted exponent
@@ -140,5 +160,13 @@ export function createMapper(theme, opts = {}) {
     return mapPaint(rgb);
   }
 
-  return { bg, text, bgL, textL, T, mapPaint, mapText, mapSurface, ensureContrast };
+  /**
+   * Colour to paint with the Screen blend mode in place of a Multiply/Darken paint: the page background
+   * becomes a dimmed tint of the original colour, and light text underneath stays light.
+   */
+  function screenPaint(rgb) {
+    return bg.map((b, i) => clamp01(1 - (1 - (b + (rgb[i] - b) * 0.4)) / Math.max(0.05, 1 - b)));
+  }
+
+  return { bg, text, link, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, ensureContrast };
 }

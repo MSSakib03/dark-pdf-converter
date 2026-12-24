@@ -53,7 +53,7 @@ async function run(name, contextOpts) {
   // per-page override: keep page 1 unchanged, convert again, check the report
   await page.getByRole("button", { name: previewButton }).click();
   await page.getByRole("radio", { name: "Keep", exact: true }).click();
-  await page.getByText("Press Convert to apply").waitFor({ timeout: 10_000 });
+  await page.getByText("These settings are not in the converted file yet").waitFor({ timeout: 10_000 });
   await page.getByRole("button", { name: /^Convert/ }).click();
   await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 120_000 });
   await page.getByText("Detected: kept (manual)").waitFor({ timeout: 30_000 });
@@ -66,7 +66,7 @@ async function run(name, contextOpts) {
     await page.waitForTimeout(1500);
     await ctx.setOffline(true);
     await page.reload();
-    await page.getByText("Drop PDF or Word files here").waitFor({ timeout: 15_000 });
+    await page.getByText("Drop your files here").waitFor({ timeout: 15_000 });
     await page.setInputFiles('input[type="file"]', [files.find((f) => /\.pdf$/i.test(f)) ?? files[0]]);
     await page.getByRole("button", { name: /^Convert/ }).click();
     await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 120_000 });

@@ -1,14 +1,14 @@
 // Main-thread clients for the conversion and preview workers.
-import type { ToConvertWorker, FromConvertWorker, ToRenderWorker, FromRenderWorker, ThemeColors, ConvertOptions, ConversionReport } from "./protocol";
+import type { ToConvertWorker, FromConvertWorker, ToRenderWorker, FromRenderWorker, ConvertOptions, ConversionReport, FileKind, Hit, TextLayer } from "./protocol";
 
-export interface ConvertResult { kind: "pdf" | "docx"; output: ArrayBuffer; report: ConversionReport }
-type Progress = { page: number; total: number; stage: string };
+interface Raw { kind: FileKind; output: ArrayBuffer; report?: ConversionReport }
+export type Progress = { page: number; total: number; stage: string };
 
 /** One conversion at a time; cancel() terminates the worker (the only way to stop WASM mid-page). */
 export class ConvertClient {
   private worker: Worker | null = null;
   private ready: Promise<void> | null = null;
-  private pending: { jobId: string; resolve: (r: ConvertResult) => void; reject: (e: Error & { code?: string }) => void; onProgress: (p: Progress) => void } | null = null;
+  private pending: { jobId: string; resolve: (r: Raw) => void; reject: (e: Error & { code?: string }) => void; onProgress: (p: Progress) => void } | null = null;
 
   /** Messages posted while the worker is still loading the WASM module can be lost: wait for "ready". */
   private ensure(): Promise<Worker> {
@@ -22,7 +22,13 @@ export class ConvertClient {
       if (!this.pending || m.jobId !== this.pending.jobId) return;
       if (m.type === "progress") this.pending.onProgress(m);
       else if (m.type === "done") { const p = this.pending; this.pending = null; p.resolve({ kind: m.kind, output: m.output, report: m.report }); }
-      else if (m.type === "error") { const p = this.pending; this.pending = null; p.reject(Object.assign(new Error(m.message), { code: m.code })); }
+      else if (m.type === "error") {
+        const p = this.pending; this.pending = null;
+        // after an engine failure (typically out of memory) the WASM module is unusable or full:
+        // the next file gets a fresh worker instead of failing too
+        if (m.code === "internal") { w.terminate(); if (this.worker === w) { this.worker = null; this.ready = null; } }
+        p.reject(Object.assign(new Error(m.message), { code: m.code }));
+      }
     };
     w.onerror = (ev) => {
       ev.preventDefault();
@@ -38,13 +44,23 @@ export class ConvertClient {
   /** Start loading the engine early (e.g. when the first file is added). */
   warmUp() { void this.ensure(); }
 
-  convert(jobId: string, name: string, bytes: ArrayBuffer, theme: ThemeColors, options: ConvertOptions, onProgress: (p: Progress) => void) {
-    return new Promise<ConvertResult>((resolve, reject) => {
-      this.pending = { jobId, resolve, reject, onProgress };
-      const msg: ToConvertWorker = { type: "convert", jobId, name, bytes, theme, options };
+  private run(msg: ToConvertWorker, onProgress: (p: Progress) => void) {
+    return new Promise<Raw>((resolve, reject) => {
+      const mine = { jobId: msg.jobId, resolve, reject, onProgress };
+      this.pending = mine;
       // transfer the input: the worker owns it from now on (avoids a second copy of large files)
-      this.ensure().then((w) => { if (this.pending?.jobId === jobId) w.postMessage(msg, [bytes]); });
+      this.ensure().then((w) => { if (this.pending === mine) w.postMessage(msg, [msg.bytes]); });
     });
+  }
+
+  async convert(jobId: string, bytes: ArrayBuffer, options: ConvertOptions, onProgress: (p: Progress) => void) {
+    const r = await this.run({ type: "convert", jobId, bytes, options }, onProgress);
+    return { kind: r.kind, output: r.output, report: r.report! };
+  }
+
+  /** Lay the text found by OCR over the pages of a converted PDF. */
+  async addText(jobId: string, bytes: ArrayBuffer, layers: TextLayer[], options: ConvertOptions) {
+    return (await this.run({ type: "add-text", jobId, bytes, layers, options: { outputPassword: options.outputPassword, compress: options.compress } }, () => {})).output;
   }
 
   cancel() {
@@ -56,6 +72,7 @@ export class ConvertClient {
   }
 }
 
+export interface Rendered { png: ArrayBuffer; width: number; height: number; pageType?: string }
 type Waiter = { resolve: (v: any) => void; reject: (e: Error) => void };
 
 /**
@@ -82,24 +99,28 @@ export class RenderClient {
     w.onmessage = (ev: MessageEvent<FromRenderWorker>) => {
       const m = ev.data;
       if (m.type === "ready") { markReady(); return; }
-      const key = m.type === "opened" ? "open:" + m.key : m.type === "rendered" ? m.reqId : m.reqId ?? "open:" + m.key;
+      const key = m.type === "opened" ? "open:" + m.key : "key" in m && m.reqId === undefined ? "open:" + m.key : m.reqId!;
       const waiter = this.waiting.get(key);
       if (!waiter) return;
       this.waiting.delete(key);
-      if (m.type === "render-error") waiter.reject(new Error(m.message)); else waiter.resolve(m);
+      if (m.type !== "render-error") { waiter.resolve(m); return; }
+      waiter.reject(Object.assign(new Error(m.message), { fatal: m.fatal }));
+      if (m.fatal) this.restart(w); // out of memory: the engine cannot be used any more
     };
     // a crashed worker (e.g. out of memory) would leave every request waiting forever: fail them and start over
-    w.onerror = (ev) => {
-      ev.preventDefault();
-      w.terminate();
-      const waiters = [...this.waiting.values()];
-      this.waiting.clear();
-      this.opened.clear();
-      this.start();
-      for (const x of waiters) x.reject(new Error("The preview stopped unexpectedly."));
-      this.onRestart?.();
-    };
+    w.onerror = (ev) => { ev.preventDefault(); this.restart(w); };
     this.worker = w;
+  }
+
+  private restart(w: Worker) {
+    if (this.worker !== w) return;
+    w.terminate();
+    const waiters = [...this.waiting.values()];
+    this.waiting.clear();
+    this.opened.clear();
+    this.start();
+    for (const x of waiters) x.reject(Object.assign(new Error("The preview stopped unexpectedly."), { fatal: true }));
+    this.onRestart?.();
   }
 
   /** Post once the worker is ready (to the worker that is current then, e.g. after a restart). */
@@ -129,18 +150,52 @@ export class RenderClient {
     return result;
   }
 
-  render(key: string, page: number, width: number): Promise<{ png: ArrayBuffer; width: number; height: number }> {
+  private request<T>(make: (reqId: number) => ToRenderWorker, transfer: Transferable[] = []) {
     const reqId = ++this.seq;
-    return new Promise((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       this.waiting.set(reqId, { resolve, reject });
-      this.post({ type: "render", reqId, key, page, width });
+      this.post(make(reqId), transfer);
     });
+  }
+  render(key: string, page: number, width: number) {
+    return this.request<Rendered>((reqId) => ({ type: "render", reqId, key, page, width }));
+  }
+  // Live conversions take up to seconds each: one runs, and only the newest one waits. Otherwise a few
+  // theme changes in a row would hold up everything that is asked for after them.
+  private liveRunning = false;
+  private liveNext: { run: () => Promise<unknown>; drop: () => void } | null = null;
+  private newest<T>(run: () => Promise<T>) {
+    return new Promise<T>((resolve, reject) => {
+      this.liveNext?.drop();
+      this.liveNext = { run: () => run().then(resolve, reject), drop: () => reject(new Error("Superseded")) };
+      void this.pump();
+    });
+  }
+  private async pump() {
+    if (this.liveRunning) return;
+    this.liveRunning = true;
+    while (this.liveNext) { const n = this.liveNext; this.liveNext = null; await n.run(); }
+    this.liveRunning = false;
+  }
+
+  /** A page of an open original as it will look with these settings. */
+  live(key: string, page: number, width: number, options: ConvertOptions, settingsKey: string) {
+    return this.newest(() => this.request<Rendered>((reqId) => ({ type: "live", reqId, key, page, width, options, settingsKey })));
+  }
+  /** The whole file converted, for formats that the page draws itself. */
+  async liveFile(bytes: ArrayBuffer, options: ConvertOptions) {
+    return (await this.newest(() => this.request<{ bytes: ArrayBuffer }>((reqId) => ({ type: "live-file", reqId, bytes, options }), [bytes]))).bytes;
+  }
+  search(key: string, text: string) {
+    return this.request<{ hits: Hit[]; more: boolean }>((reqId) => ({ type: "search", reqId, key, text }));
   }
 
   close(key: string) {
     this.opened.delete(key);
     this.post({ type: "close", key });
   }
+
+  dispose() { this.worker.terminate(); this.waiting.clear(); this.opened.clear(); }
 
   /** Free every open document except the given ones (keeps the worker's memory to one file). */
   closeAllExcept(keep: string[]) {

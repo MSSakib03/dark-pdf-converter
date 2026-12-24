@@ -79,6 +79,9 @@ export function tokenize(src) {
     if (c === 0x29 || c === 0x3e || c === 0x5d || c === 0x7b || c === 0x7d) { i++; return { type: "junk", raw: src.slice(start, i) }; }
     const word = readRegular();
     if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(word)) return { type: "number", raw: word, value: parseFloat(word) };
+    // malformed numbers of real-world producers ("--5", "12-34", "-", "1e-5"): no operator starts like
+    // this, and read as one it would swallow the operands collected so far
+    if (/^[+\-.\d]/.test(word)) return { type: "number", raw: word, value: parseFloat(word.replace(/^[+-]+(?=[+-])/, "")) || 0 };
     if (word === "true" || word === "false") return { type: "bool", raw: word, value: word === "true" };
     if (word === "null") return { type: "null", raw: word };
     i = start; return null; // operator
@@ -106,7 +109,8 @@ export function tokenize(src) {
         j = src.indexOf("EI", j);
         if (j < 0) { j = n; break; }
         const before = code(j - 1), after = j + 2 < n ? code(j + 2) : 0x20;
-        if ((WS.has(before) || before === 0x3e) && (WS.has(after) || j + 2 >= n)) break;
+        // "EI" can also occur inside the binary data: real content (plain text) must follow it
+        if ((WS.has(before) || before === 0x3e) && (WS.has(after) || j + 2 >= n) && !/[^\t\n\f\r\x20-\x7e]/.test(src.slice(j + 2, j + 12))) break;
         j += 2;
       }
       out.push({ op: "BI", operands: [], inline: { dictRaw, data: src.slice(dataStart, j) } });

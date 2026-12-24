@@ -11,12 +11,17 @@ const VERSION = "__VERSION__";
 const ASSETS = __ASSETS__;
 const CACHE = `dark-pdf-${VERSION}`;
 const PAGE = new URL("./", self.location).href;
+// text recognition files: cached when OCR is first used, kept across app updates
+const OCR_CACHE = "darkpdf-ocr-__OCR_VERSION__";
+const OCR = /\/ocr\/[\d.]+\/[^/]+$/;
 const HASHED = /\/assets\/.+-[A-Za-z0-9_-]{8,}\.\w+$/;
 
 self.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    await cache.addAll(ASSETS.map((a) => new URL(a, self.location).href));
+    // "reload": past the browser's HTTP cache (GitHub Pages: 10 minutes), which could still hold the
+    // previous page; it would point at files that this cache does not have
+    await cache.addAll(ASSETS.map((a) => new Request(new URL(a, self.location).href, { cache: "reload" })));
     // first install (no older version controls a page): take over right away
     if (!self.registration.active) await self.skipWaiting();
   })());
@@ -27,7 +32,7 @@ self.addEventListener("message", (event) => { if (event.data === "skip-waiting")
 
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
-    for (const key of await caches.keys()) if (key.startsWith("dark-pdf-") && key !== CACHE) await caches.delete(key);
+    for (const key of await caches.keys()) if (key.startsWith("dark-pdf-") && key !== CACHE || key.startsWith("darkpdf-ocr-") && key !== OCR_CACHE) await caches.delete(key);
     await self.clients.claim();
   })());
 });
@@ -36,7 +41,7 @@ const store = (event, req, res) => {
   // only complete responses: a partial (206) or failed response must not replace a good copy
   if (res.status !== 200) return;
   const copy = res.clone();
-  event.waitUntil(caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {}));
+  event.waitUntil(caches.open(OCR.test(new URL(req.url).pathname) ? OCR_CACHE : CACHE).then((c) => c.put(req, copy)).catch(() => {}));
 };
 
 self.addEventListener("fetch", (event) => {
@@ -48,18 +53,21 @@ self.addEventListener("fetch", (event) => {
     event.respondWith((async () => {
       try {
         const res = await Promise.race([fetch(req), new Promise((_, fail) => setTimeout(() => fail(new Error("timeout")), 3000))]);
-        if (url.href.split(/[?#]/)[0] === PAGE) store(event, PAGE, res);
+        // not stored: this cache keeps the page that belongs to its own files. After a deploy the
+        // network page needs files of the new version, and would not start offline
         return res;
       } catch {
-        return (await caches.match(PAGE)) || Response.error();
+        return (await caches.match(PAGE, { ignoreVary: true })) || Response.error();
       }
     })());
     return;
   }
 
   event.respondWith((async () => {
-    const hit = await caches.match(req);
-    if (hit && HASHED.test(url.pathname)) return hit;
+    // ignoreVary: there is one copy of each file. Some servers send "Vary: Origin", and modules loaded
+    // on demand are requested with an Origin header that the request at install time did not have
+    const hit = await caches.match(req, { ignoreVary: true });
+    if (hit && (HASHED.test(url.pathname) || OCR.test(url.pathname))) return hit;
     const network = fetch(req).then((res) => { store(event, req, res); return res; });
     if (hit) { event.waitUntil(network.catch(() => {})); return hit; } // refresh in the background
     return network;

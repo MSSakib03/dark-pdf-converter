@@ -15,7 +15,7 @@ for (const f of fs.readdirSync(dir).filter((x) => x.toLowerCase().endsWith(".pdf
   const input = new Uint8Array(fs.readFileSync(path.join(dir, f)));
   let bytes, report;
   try {
-    ({ bytes, report } = convertPdf(mupdf, input, { theme }));
+    ({ bytes, report } = convertPdf(mupdf, input, { theme: { bg: theme.bg, text: theme.text } }));
   } catch (e) {
     // password-protected files cannot be checked without their password: report and go on
     if (e.code === "password-required") { console.log(`SKIP ${f.padEnd(14)} password-protected`); continue; }

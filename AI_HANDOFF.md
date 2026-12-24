@@ -11,7 +11,7 @@
 
 | | |
 |---|---|
-| **What** | A free, privacy-first web app that converts PDF, scanned PDF and DOCX documents to **Dark Mode**. Not a colour inverter: every element is recoloured by its role. |
+| **What** | A free, privacy-first web app that converts PDF, scanned PDF, DOCX, PPTX, XLSX, EPUB, JPG and PNG files to **Dark Mode**. Not a colour inverter: every element is recoloured by its role. |
 | **Live site** | https://mssakib03.github.io/dark-pdf-converter/ |
 | **Repository** | https://github.com/MSSakib03/dark-pdf-converter (public) |
 | **Deploy branch** | `main` (default branch). Work goes through pull requests (checked by `.github/workflows/check.yml`); every push/merge to `main` builds and deploys to GitHub Pages automatically. |
@@ -84,11 +84,18 @@ a Chrome-generated PDF with gradients and dark pages, scanned books (yellowed pa
 ```
 src/
   engine/
-    pdf.js        convertPdf(mupdf, bytes, {theme, password, imageMode, pageModes, onProgress}) -> {bytes, report}
+    convert.js    convertFile(mupdf, fflate, bytes, options) -> {kind, bytes, report}: entry point for every format
+    pdf.js        convertPdf(mupdf, bytes, options) -> {bytes, report}; `only` + `onPage`: one page, for the live preview
                   page analyser (digital / scanned / already-dark), image processing, saving, warnings
     annots.js     annotation appearance streams, highlights (Screen blend), form-field /DA and /MK
     rewrite.js    content-stream rewriter: graphics-state tracking, lazy colour emission, path buffering,
                   backdrop model, shading/gradient remapping, dark "surfaces", two-pass analysis
+    functions.js  PDF function evaluator (types 0, 2, 3, 4) for spot colours and gradients
+    shading.js    colour-remapped gradients of every type (1-7)
+    fonts.js      widths of drawn text; spatial.js: grid indexes for backdrop areas and text points
+    ocr.js        addTextLayers(): lays OCR text (one-page PDFs from Tesseract) over the pages
+    media.js      pictures in Office files / e-books, and PNG/JPEG files; errors.js: ConversionError
+    drawing.js    DrawingML colours (theme, tints); used by pptx.js and xlsx.js. epub.js: CSS and XHTML
     tokenizer.js  binary-safe content-stream lexer/serializer (inline images, dicts, arrays, strings)
     color.js      OKLab/OKLCH, WCAG contrast, createMapper(theme): mapPaint / mapText / mapSurface / ensureContrast
     images.js     image classifier (diagram / photo-on-paper / photo), 3D LUT, transforms, samplers
@@ -96,9 +103,10 @@ src/
     docx.js       convertDocx(): DOCX -> dark DOCX by recolouring WordprocessingML/DrawingML + images
     themes.js     15 built-in themes (bg, text, link). "word" = calibrated to Microsoft Word dark mode
   worker/         convert.worker.ts, render.worker.ts
-  lib/            protocol.ts (worker messages, types), workers.ts (ConvertClient, RenderClient)
-  components/     Compare.tsx (before/after slider), DropZone.tsx, Icon.tsx
-  App.tsx         whole UI (themes, options, file list, preview, per-page Auto/Keep/Invert)
+  lib/            protocol.ts (worker messages, types), workers.ts (ConvertClient, RenderClient), jobs.ts, settings.ts
+                  (settings, result fingerprints), store.ts (IndexedDB), ocr.ts (Tesseract), device.ts, ranges.ts
+  components/     SettingsPanel, FileRow, Preview (pages, zoom, search, thumbnails), DocxView, Compare, DropZone, ui, Icon
+  App.tsx         file list, conversion queue, OCR step, storage
   main.tsx, index.css
 public/           favicon.svg, icons, manifest.webmanifest
 sw/sw.js          service-worker template (filled in by the build)
@@ -144,6 +152,13 @@ DEVLOG.md         development log with all measurements and decisions
 - Save options: `garbage=compact,compress=yes,encrypt=none` (`decrypt` is deprecated). Identical images are stored once.
 - `PDFObject.Null` has no document; guard with `isNull()` before `resolve()`.
 - In Node, Playwright is installed globally: load it with `createRequire(import.meta.url)("playwright")`.
+- Tesseract's files are served from this site (`dist/ocr/<version>/`, copied from node_modules by `vite.config.ts`; never
+  the library's default CDN). They are not in the offline install; the service worker caches them on first use.
+- Converted images are drawn under new names; `dropUnused()` in pdf.js removes originals that no page draws.
+- Live previews are slow for scans (seconds): RenderClient runs one and keeps only the newest request waiting.
+- Service worker lookups need `ignoreVary: true`: with a `Vary: Origin` server, modules loaded on demand (OCR, Word preview)
+  were not found in the cache offline.
+- MuPDF's save options are one comma-separated string: a password with a comma would break it (rejected).
 - Never emit colour operators between path construction and the painting operator (Acrobat may reject it).
 
 ---
@@ -184,12 +199,10 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 
 - Digital signatures become invalid after conversion (a warning is shown).
 - DOCX -> dark PDF is not supported in the browser (dark DOCX is produced instead).
-- Faded halftone photos inside scanned *text* pages are not always detected (users can set the page to Keep).
+- Very faint photos inside scanned *text* pages can be missed (users can set the page to Keep).
 - Very large scanned books may run out of memory on low-RAM phones.
-- Not handled yet: blend modes in page content (annotation highlights are handled), Type3 glyph colours,
-  tiling patterns, sampled-function (type 0/4) and mesh (4-7) shadings, inline images (BI/ID/EI), exact
-  Separation/DeviceN tint transforms. Pages with tens of thousands of objects are slow (backdrop lookups are linear).
-- The dark copy of a password-protected PDF has no password (a warning says so).
+- PPTX/XLSX output was only checked on generated files, not in PowerPoint or Excel. No preview for them.
+- Unused originals stay in the file when a page shares its resources dictionary with forms, patterns or fonts.
 
 ---
 
@@ -197,17 +210,13 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 
 1. ~~Annotations and highlights~~ (done 2026-12-20, `src/engine/annots.js`). Annotations without an appearance
    stream (drawn by the viewer itself) are still left as they are.
-2. **Transparency groups / blend modes** in content streams (ExtGState `BM`, soft masks) without breaking masks.
-3. **Memory on phones:** process scanned pages in tiles or downscale when `navigator.deviceMemory` is low; show a warning
-   before converting very large files.
-4. **Optional OCR text layer** for scanned PDFs with tesseract.js (English + Bengali `ben`), opt-in, lazy-loaded.
-5. **Better photo detection** inside scanned text pages (layout analysis).
-6. **Live theme preview before conversion** (convert only the visible page in the worker).
-7. **Exact spot colours:** evaluate Separation/DeviceN tint transforms instead of the current approximation.
-8. **Tiling patterns and type 0/4 shadings.**
+2. ~~Blend modes in content streams~~ (Multiply/Darken done 2026-12-24).
+3. ~~Memory saver and warning, OCR, faded photos, live preview~~ (done 2026-12-24). Check them with real files and phones.
+4. Preview for PPTX and XLSX.
+7. ~~Exact spot colours~~, ~~tiling patterns~~ (done 2026-12-24, `functions.js`).
+8. ~~Shadings of every type, Type3 glyph colours~~ (done 2026-12-24).
 9. Unit tests for `color.js` / `tokenizer.js` (CI already runs `tools/smoke.mjs`).
-10. **Inline images** (BI/ID/EI): convert like image XObjects. **Spatial index** (grid) for backdrop regions and text
-    points, for very dense pages.
+10. ~~Inline images, spatial index~~ (done 2026-12-24).
 
 For each item: implement -> test (regression + e2e, plus visual check of before/after renders) -> fix -> retest ->
 update `DEVLOG.md` -> commit as MSSakib03 (no AI attribution) on a branch -> pull request (CI must pass) -> merge ->

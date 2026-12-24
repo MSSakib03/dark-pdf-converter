@@ -1,7 +1,7 @@
 {
   "name": "Dark PDF Converter",
   "short_name": "Dark PDF",
-  "description": "Convert PDF, scanned PDF and DOCX documents to Dark Mode. Free, private, runs entirely in your browser.",
+  "description": "Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB and image files to Dark Mode. Free, private, runs entirely in your browser.",
   "id": "./",
   "lang": "en",
   "dir": "ltr",
@@ -46,6 +46,22 @@
         ],
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [
           ".docx"
+        ],
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation": [
+          ".pptx"
+        ],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [
+          ".xlsx"
+        ],
+        "application/epub+zip": [
+          ".epub"
+        ],
+        "image/png": [
+          ".png"
+        ],
+        "image/jpeg": [
+          ".jpg",
+          ".jpeg"
         ]
       }
     }

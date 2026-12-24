@@ -6,6 +6,24 @@
 
 import { rgbToOklab } from "./color.js";
 
+/** Smaller copy of RGB(A) pixels (box filter over whole source pixels). */
+export function shrink(px, w, h, nc, W, H) {
+  const out = new Uint8ClampedArray(W * H * nc);
+  const x0 = Array.from({ length: W + 1 }, (_, i) => Math.floor((i * w) / W));
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.floor((y * h) / H), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * h) / H));
+    for (let x = 0; x < W; x++) {
+      const a = x0[x], b = Math.max(a + 1, x0[x + 1]), n = (b - a) * (y1 - y0);
+      for (let c = 0; c < nc; c++) {
+        let s = 0;
+        for (let yy = y0; yy < y1; yy++) for (let i = (yy * w + a) * nc + c, e = (yy * w + b) * nc; i < e; i += nc) s += px[i];
+        out[(y * W + x) * nc + c] = s / n;
+      }
+    }
+  }
+  return out;
+}
+
 /** 3D LUT (N^3) of mapper.mapPaint for fast per-pixel mapping with trilinear interpolation. */
 export function buildLut(mapper, N = 33) {
   const lut = new Float32Array(N * N * N * 3);
@@ -48,6 +66,33 @@ function downscale(px, w, h, nc, max) {
   return { small: out, W, H, f };
 }
 
+/**
+ * An image with transparency, judged by what is visible of it. The hidden pixels are usually black, so
+ * looking at the raw pixels a transparent logo or drawing seems to be a dark photo.
+ * alpha: one byte per pixel (255 = visible).
+ * Returns { cls, ref } where ref is the image on white paper (RGB), for classify() and transform().
+ */
+export function classifyMasked(px, w, h, nc, alpha) {
+  const ref = new Uint8ClampedArray(w * h * 3);
+  let vis = 0, soft = 0, light = 0, dark = 0;
+  for (let k = 0; k < w * h; k++) {
+    const a = alpha[k] / 255, i = k * nc, o = k * 3;
+    for (let c = 0; c < 3; c++) ref[o + c] = px[i + c] * a + 255 * (1 - a);
+    if (alpha[k] < 8) continue;
+    vis++;
+    if (alpha[k] < 240) soft++;
+    const Y = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
+    if (Y > 200) light++; else if (Y < 60) dark++;
+  }
+  const seeThrough = vis < w * h * 0.98;
+  // white artwork on a transparent ground was made for a dark surface; a dark, mostly translucent
+  // image is a drop shadow (light, it would become a glow): both stay as they are
+  if (!vis || (seeThrough && light > vis * 0.9) || (soft > vis * 0.6 && dark > vis * 0.9)) return { cls: "photo", ref };
+  // dark line art or lettering on a transparent ground
+  if (seeThrough && dark > vis * 0.9) return { cls: "diagram", ref };
+  return { cls: classify(ref, w, h, 3).cls, ref };
+}
+
 /** Paper mask: light, low-chroma pixels flood-filled from the image border (on downscaled image). */
 function paperMask(small, W, H) {
   const cand = new Uint8Array(W * H);
@@ -60,6 +105,12 @@ function paperMask(small, W, H) {
   const push = (x, y) => { const j = y * W + x; if (cand[j] && !mask[j]) { mask[j] = 1; stack.push(j); } };
   for (let x = 0; x < W; x++) { push(x, 0); push(x, H - 1); }
   for (let y = 0; y < H; y++) { push(0, y); push(W - 1, y); }
+  // a framed picture (chart or screenshot with an outline): the paper starts just inside the frame
+  const d = Math.round(Math.min(W, H) * 0.02) + 1;
+  if (W > 4 * d && H > 4 * d) {
+    for (let x = d; x < W - d; x++) { push(x, d); push(x, H - 1 - d); }
+    for (let y = d; y < H - d; y++) { push(d, y); push(W - 1 - d, y); }
+  }
   while (stack.length) {
     const j = stack.pop(), x = j % W, y = (j / W) | 0;
     if (x > 0) push(x - 1, y); if (x < W - 1) push(x + 1, y); if (y > 0) push(x, y - 1); if (y < H - 1) push(x, y + 1);
@@ -68,6 +119,11 @@ function paperMask(small, W, H) {
 }
 
 export function classify(px, w, h, nc) {
+  if (w < 8 || h < 8) { // too small to analyse (1-pixel backgrounds, rules): light ones are paper
+    let sum = 0;
+    for (let i = 0; i < w * h * nc; i += nc) sum += 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
+    return { cls: sum / (w * h) > 215 ? "diagram" : "photo", stats: {} };
+  }
   const { small, W, H } = downscale(px, w, h, nc, 256);
   const { mask, cand } = paperMask(small, W, H);
   let paper = 0, light = 0, flat = 0, nonPaper = 0, sat = 0;
@@ -112,6 +168,7 @@ export function classify(px, w, h, nc) {
 
 /**
  * Transform pixels in place (RGB, nc components incl. optional alpha).
+ * opts.ref: the image on white paper (RGB) when it has transparency; its shape decides what is paper.
  * Returns a sampler(u, v) for backdrop lookups (u,v in 0..1, v=0 at top row).
  */
 export function transform(px, w, h, nc, cls, lut, opts = {}) {
@@ -120,7 +177,7 @@ export function transform(px, w, h, nc, cls, lut, opts = {}) {
   if (cls === "diagram") {
     for (let i = 0; i < w * h * nc; i += nc) { lutApply(lut, px[i], px[i + 1], px[i + 2], tmp, 0); px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2]; }
   } else if (cls === "photo-on-paper") {
-    const { small, W, H, f } = downscale(px, w, h, nc, 512);
+    const { small, W, H, f } = opts.ref ? downscale(opts.ref, w, h, 3, 512) : downscale(px, w, h, nc, 512);
     const { mask } = paperMask(small, W, H);
     // Document region = everything except "solid" picture content. Solid content is the
     // morphological opening of the non-paper mask: thin structures (text, rules, arrows)
