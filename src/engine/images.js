@@ -325,6 +325,13 @@ export function transform(px, w, h, nc, cls, lut, opts = {}) {
     for (let i = 0; i < w * h * nc; i += nc) { px[i] *= opts.photoDim; px[i + 1] *= opts.photoDim; px[i + 2] *= opts.photoDim; }
   } else same = true;
   const after = same ? before : downscale(px, w, h, nc, 256);
+  const s = sampler(before, after);
+  s.before = before; s.after = after; // what the sampler is made of: a helper worker hands these over
+  return s;
+}
+
+/** Backdrop lookup for text over an image, from the small copies before and after the change. */
+export function sampler(before, after) {
   const { W, H } = before;
   // Sampler: average colour (3x3 on the small grid) after transformation, plus whether it changed.
   return (u, v) => {

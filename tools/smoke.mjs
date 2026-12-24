@@ -3,7 +3,7 @@
 //   node tools/smoke.mjs
 import * as mupdf from "mupdf";
 import * as fflate from "fflate";
-import { convertPdf } from "../src/engine/pdf.js";
+import { convertPdf, convertPdfSteps } from "../src/engine/pdf.js";
 import { convertDocx } from "../src/engine/docx.js";
 import { convertFile } from "../src/engine/convert.js";
 import { addTextLayers } from "../src/engine/ocr.js";
@@ -597,6 +597,23 @@ check("white inline image turns dark", luma(pixel(run(makePdf([{ content: "q 200
   const lut = buildLut(createMapper({ bg: THEMES[0].bg, text: THEMES[0].text })), one = map.slice(), two = map.slice();
   const s1 = transform(one, W, H, 3, "diagram", lut)(0.5, 0.5), s2 = transform(two, W, H, 3, "diagram", lut, { before: m.down })(0.5, 0.5);
   check("the faster image path gives the same pixels", one.every((v, i) => v === two[i]) && JSON.stringify(s1) === JSON.stringify(s2) && one[0] < 80, `corner ${one[0]}`);
+}
+
+{ // helpers prepare the images of their pages ahead; the file must be the same as without them
+  const drawing = (seed) => image(120, 120, (x, y) => ((x + seed) % 30 < 2 || y % 30 < 2 ? [20, 20, 20] : [255, 255, 255]));
+  const pic = (seed) => image(120, 120, (x, y) => { const v = 60 + ((x * 7 + y * 13 + seed) % 97); return [v + 40, v, v / 2]; });
+  const masked = (d) => { const im = d.addImage(drawing(3)); im.put("SMask", d.addImage(image(120, 120, (x, y) => (x > 20 && y > 20 ? 255 : 0)))); return im; };
+  const input = makePdf([0, 1, 2, 3, 4].map((p) => ({ content: "BT /F1 12 Tf 20 20 Td (page) Tj ET q 200 0 0 200 50 50 cm /A Do Q q 100 0 0 100 300 300 cm /B Do Q q 80 0 0 80 300 60 cm /C Do Q",
+    resources: res({ XObject: (d) => ({ A: d.addImage(drawing(p)), B: d.addImage(pic(p)), C: masked(d) }) }) })));
+  const all = (steps) => { for (;;) { const r = steps.next(); if (r.done) return r.value; } };
+  const plain = run(input), ready = new Map();
+  for (let h = 0; h < 2; h++) all(convertPdfSteps(mupdf, input, { theme, pages: (i) => i % 2 === h, collect: (key, e) => ready.set(key, structuredClone(e)) }));
+  let taken = 0;
+  const helped = all(convertPdfSteps(mupdf, input, { theme, imageCache: { take: (key) => { const e = ready.get(key); if (e) taken++; return e; } } }));
+  const a = plain.bytes, b = helped.bytes;
+  let first = -1; if (a.length === b.length) for (let i = 0; i < a.length && first < 0; i++) if (a[i] !== b[i]) first = i;
+  // the only bytes that may differ are the random file ID at the end of the file
+  check("helpers that prepare images give the same file", a.length === b.length && (first < 0 || a.length - first <= 80) && taken >= 10, `${taken} images taken, lengths ${a.length}/${b.length}`);
 }
 
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");

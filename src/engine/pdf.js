@@ -13,7 +13,7 @@ import { ConversionError } from "./errors.js";
 import { CMYK_STEPS, rewriteStream, setCmykTable } from "./rewrite.js";
 import { convertAnnotations } from "./annots.js";
 import { bytesToLatin1, latin1ToBytes } from "./tokenizer.js";
-import { buildLut, shrink, classify, classifyMasked, transform, _internal as IMG } from "./images.js";
+import { buildLut, shrink, classify, classifyMasked, transform, sampler, _internal as IMG } from "./images.js";
 import { processScan } from "./scan.js";
 import { Points, Regions } from "./spatial.js";
 
@@ -71,11 +71,22 @@ export function withoutBrokenTail(input) {
 }
 
 export function convertPdf(mupdf, input, options) {
-  const owned = []; // the documents and the input: freed even when the conversion fails or is cancelled
-  try { return convert(mupdf, input, options, owned); } finally { free(...owned); }
+  const steps = convertPdfSteps(mupdf, input, options);
+  for (;;) { const r = steps.next(); if (r.done) return r.value; }
 }
 
-function convert(mupdf, input, options, owned) {
+/**
+ * The same conversion in steps: yields the number (0-based) of each page before it is converted, so that a
+ * worker can wait there for images that helpers prepare ahead (options.imageCache: { take(key) }).
+ * A helper converts only options.pages, reports every prepared image through options.collect(key, entry)
+ * and saves nothing.
+ */
+export function* convertPdfSteps(mupdf, input, options) {
+  const owned = []; // the documents and the input: freed even when the conversion fails or is cancelled
+  try { return yield* convert(mupdf, input, options, owned); } finally { free(...owned); }
+}
+
+function* convert(mupdf, input, options, owned) {
   const t0 = Date.now();
   const { theme, password, onProgress = () => {}, shouldCancel = () => false } = options;
   const imageMode = options.imageMode ?? "smart";
@@ -208,7 +219,17 @@ function convert(mupdf, input, options, owned) {
     const key = num + "|" + cls0;
     const hit = replaced.get(key);
     if (hit) return hit;
-    const obj = ref; // never resolve(): it breaks stream objects on save (see rewrite.js)
+    // what the result depends on besides the image itself: its class and, when the file is made smaller, its size
+    const full = key + "|" + (compress ? Math.round(size * 100) : 0);
+    const ahead = options.imageCache?.take(full);
+    if (ahead) return placeImage(ref, key, ahead, null);
+    const { e, live } = prepareImage(ref, cls0, size);
+    options.collect?.(full, e);
+    return placeImage(ref, key, e, live);
+  }
+
+  /** The first half: decode the image, decide what it is and work out its new pixels. Changes nothing in the document. */
+  function prepareImage(ref, cls0, size) {
     const img = doc.loadImage(ref);
     let pix = img.toPixmap();
     const maskImg = img.getMask();
@@ -247,46 +268,70 @@ function convert(mupdf, input, options, owned) {
     }
     const masked = alpha ? classifyMasked(px, w, h, nc, alpha) : null;
     const judged = cls0 === "auto" ? masked ?? classify(px, w, h, nc) : null;
-    const before = judged && !masked ? judged.down : undefined; // the small copy classify() made of these pixels
+    const small = judged && !masked ? judged.down : undefined; // the small copy classify() made of these pixels
     let cls = judged ? judged.cls : cls0 === "layer" ? "diagram" : cls0;
-    let sample, newRef = null;
+    const e = { made: null, masks: false, scan: false, before: null, after: null, alpha: null, w: 0, h: 0 };
+    let live = null;
     if (cls === "scan") {
-      pictureScan = !!processScan(px, w, h, nc, mapper, lut, IMG.lutApply, { photoDim: 0.9 * photoDim, pictureDim: 0.85 * photoDim }).picturePage;
-      const ni = new mupdf.Image(pix.asJPEG(compress?.quality ?? 82));
-      newRef = doc.addImage(ni);
-      free(ni);
-      sample = () => ({ color: mapper.bg, changed: true });
+      e.pictureScan = !!processScan(px, w, h, nc, mapper, lut, IMG.lutApply, { photoDim: 0.9 * photoDim, pictureDim: 0.85 * photoDim }).picturePage;
+      e.made = { jpeg: pix.asJPEG(compress?.quality ?? 82).slice() };
+      e.scan = true;
     } else if (cls !== "photo") {
-      sample = transform(px, w, h, nc, cls, lut, { ref: masked?.ref, photoDim: 0.92 * photoDim, before });
+      const s = transform(px, w, h, nc, cls, lut, { ref: masked?.ref, photoDim: 0.92 * photoDim, before: small });
+      e.before = s.before; e.after = s.after;
       if (nc === 4) for (let k = 0; k < w * h; k++) if (!alpha[k]) px[k * 4] = px[k * 4 + 1] = px[k * 4 + 2] = 0; // stays premultiplied
-      const wasJpeg = nc === 3 && /DCTDecode/.test(obj.get("Filter").toString());
-      const ni = wasJpeg ? new mupdf.Image(pix.asJPEG(compress?.quality ?? 88)) : new mupdf.Image(pix);
-      newRef = doc.addImage(ni);
-      free(ni);
-      const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
-      // an explicit stencil mask (a stream) still fits the new image; a colour-key mask (an array of
-      // sample ranges) does not, because the colours have changed
-      const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
+      const wasJpeg = nc === 3 && /DCTDecode/.test(ref.get("Filter").toString());
+      if (wasJpeg) e.made = { jpeg: pix.asJPEG(compress?.quality ?? 88).slice() };
+      else if (options.collect) e.made = { raw: px.slice(), w, h, alpha: nc === 4 }; // a helper hands the pixels over
+      else { e.made = { pix: true }; live = pix; }
+      e.masks = true;
     } else {
-      sample = transform(px, w, h, nc, "keep", lut, { before });
+      const s = transform(px, w, h, nc, "keep", lut, { before: small });
+      e.before = s.before; e.after = s.after;
       // a photo stays as it is, unless photos are dimmed or the file is to become smaller
       if (nc === 3 && !(alpha && photoDim === 1) && (photoDim < 1 || (compress && (reduced || (ref.isStream() && w * h > 40000))))) {
         if (photoDim < 1) for (let i = 0; i < w * h * nc; i++) px[i] *= photoDim;
         const jpeg = pix.asJPEG(compress?.quality ?? 88).slice();
         const raw = ref.readRawStream(), before = raw.length;
         free(raw);
-        if (photoDim < 1 || jpeg.length < before * 0.9) {
-          const ni = new mupdf.Image(jpeg);
-          newRef = doc.addImage(ni);
-          free(ni);
-          const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
-          const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
-        }
+        if (photoDim < 1 || jpeg.length < before * 0.9) { e.made = { jpeg }; e.masks = true; }
       }
     }
-    free(pix);
-    if (alpha) { // text over a see-through part has what lies below the image behind it
-      const inner = sample;
+    if (!live) free(pix);
+    if (alpha) { e.alpha = alpha; e.w = w; e.h = h; }
+    return { e, live };
+  }
+
+  /**
+   * The second half: put the prepared image into the document. The entry comes from prepareImage() just
+   * now, or from a helper worker that prepared it ahead (options.imageCache); both give the same file.
+   */
+  function placeImage(ref, key, e, live) {
+    const obj = ref; // never resolve(): it breaks stream objects on save (see rewrite.js)
+    let newRef = null;
+    if (e.pictureScan !== undefined) pictureScan = e.pictureScan;
+    if (e.made) {
+      let ni;
+      if (e.made.jpeg) ni = new mupdf.Image(e.made.jpeg);
+      else if (live) { ni = new mupdf.Image(live); free(live); }
+      else {
+        const pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, e.made.w, e.made.h], e.made.alpha);
+        pix.getPixels().set(e.made.raw);
+        ni = new mupdf.Image(pix);
+        free(pix);
+      }
+      newRef = doc.addImage(ni);
+      free(ni);
+      if (e.masks) {
+        const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
+        // an explicit stencil mask (a stream) still fits the new image; a colour-key mask (an array of
+        // sample ranges) does not, because the colours have changed
+        const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
+      }
+    }
+    let sample = e.scan ? () => ({ color: mapper.bg, changed: true }) : sampler(e.before, e.after);
+    if (e.alpha) { // text over a see-through part has what lies below the image behind it
+      const inner = sample, { alpha, w, h } = e;
       sample = (u, v) => (alpha[Math.min(h - 1, Math.max(0, Math.floor(v * h))) * w + Math.min(w - 1, Math.max(0, Math.floor(u * w)))] < 128 ? null : inner(u, v));
     }
     // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
@@ -548,9 +593,14 @@ function convert(mupdf, input, options, owned) {
     turn(i);
     return { type, pages: n, result: options.onPage(doc, i) };
   }
+  // a helper: only these pages (a list of page numbers, or a function that says yes or no)
+  const listed = Array.isArray(options.pages) ? new Set(options.pages) : null;
+  const mine = listed ? (i) => listed.has(i) : options.pages ?? null;
   for (let i = 0; i < n; i++) {
     if (shouldCancel()) throw new ConversionError("cancelled", "Conversion cancelled.");
     if (removed(i + 1)) { pageReports.push({ page: i + 1, type: "removed" }); continue; }
+    if (mine && !mine(i)) continue;
+    yield i;
     onProgress({ page: i + 1, total: n, stage: "Analysing page" });
     const page = doc.loadPage(i);
     converted = null;
@@ -565,8 +615,9 @@ function convert(mupdf, input, options, owned) {
       pageReports.push({ page: i + 1, type: "kept (damaged)" });
     } finally { free(page); }
     // decoded images and fonts of finished pages are not needed any more
-    if (options.saveMemory) mupdf.emptyStore();
+    if (options.saveMemory || mine) mupdf.emptyStore();
   }
+  if (mine) return { helper: true, pages: n };
   const left = [...Array(n).keys()].filter((i) => !removed(i + 1));
   if (!left.length) throw new ConversionError("no-pages", "Every page of this file is removed. Restore at least one page.");
   if (failedPages.length === left.length) throw new ConversionError("corrupt", "None of the pages could be converted. The PDF may be damaged.");

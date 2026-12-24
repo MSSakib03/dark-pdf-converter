@@ -28,6 +28,7 @@ export interface ConvertOptions {
   pageEdits?: PageEdits;
   direction?: "dark" | "light"; // light: a dark PDF becomes a light one again, for printing
   fileName?: string; // text files are recognised by their name
+  helpers?: number; // PDF: helper workers that prepare images on other cores (set by ConvertClient)
 }
 
 /** Mode a page gets when none was chosen for it: covers may be kept. */
