@@ -13,11 +13,18 @@ Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB and image files to **Dar
   light, coloured stamps and handwriting keep their hue, covers are kept as pictures.
 - **Word documents** are converted to a dark DOCX: colours change, the layout stays exactly as in Word.
 - **More formats.** PPTX, XLSX and EPUB stay in their format with dark colours; JPG and PNG pictures of pages and
-  diagrams turn dark, photos are left alone.
+  diagrams turn dark, photos are left alone. WebP, AVIF, GIF, BMP and (where the browser can open it) HEIC
+  pictures are taken as PNG. Text, Markdown and HTML files become a dark web page.
+- **Choose the pages.** Leave pages out, convert only some ("1-5, 10"), turn a page, or draw a box around a part
+  that must stay as in the original (a photo, a chart, a stamp).
+- **Merge.** The converted PDFs and pictures as one PDF, in the order of the list, with a bookmark per file.
+- **Back to light.** A dark PDF can be made white again for printing; photos stay as they are.
+- **Save as PDF.** Word documents and text files can be printed to a dark PDF with the print dialog of the browser.
+- **Share menu.** Once installed on a phone, files can be sent to the app from the share menu of other apps.
 - **Live preview.** The page you look at is converted with the current settings before you convert the file. Zoom,
-  thumbnails and text search included; Word documents have an approximate preview.
+  thumbnails and text search included; Word, Excel and PowerPoint files have an approximate preview.
 - **Searchable scans (OCR).** Optional Bangla and English text recognition adds hidden text to scanned pages.
-- **15 themes + your own**, saved by name, with link colour, brightness, contrast and photo brightness.
+- **18 themes + your own** (15 dark, 3 light paper tones for the day), saved by name, with link colour, brightness, contrast and photo brightness.
 - **Per-page control.** Pages can be set to *Auto*, *Keep* or *Invert*, one by one or as a list ("1-5, 10").
 - **Output options.** Smaller files (images at 150 or 100 dpi), a password for the dark PDF, a memory saver for phones.
 - **Survives a refresh.** Files and results are kept in the browser for up to 7 days (can be turned off).
@@ -74,10 +81,18 @@ Development notes and measurements are in [DEVLOG.md](DEVLOG.md); a complete pro
 ## Known limitations
 
 - Digital signatures become invalid after conversion (the content changes). A warning is shown next to the converted file.
-- DOCX → dark PDF is not done in the browser. Export a PDF from Word (File → Save as → PDF) and convert that PDF.
+- DOCX → dark PDF goes through the print dialog of the browser ("Save as PDF" in the preview): the pages are the
+  approximate preview, not Word's own layout. For the exact layout, export a PDF from Word and convert that PDF.
+- Text, Markdown and HTML files become a dark HTML page, not a PDF (the PDF engine has no Bengali or Arabic font);
+  "Save as PDF" prints it. Markdown: headings, lists, quotes, code, links, bold and italic; no tables.
+- A PDF made light again has its text twice in the file (searching finds each hit twice). Bright drawings on a dark
+  page turn dark, as text does.
+- The share menu needs the installed app and a browser that supports it (Chrome and Edge on Android); it was
+  tested in a simulation, not on a phone. HEIC pictures open only where the browser can decode them (Safari).
 - Very faint photos inside scanned text pages can still be missed; set such a page to *Keep*.
 - Flags and logos drawn as shapes are recoloured like other drawings (white parts turn dark); set such a page to *Keep*.
-- PPTX and XLSX have no preview. Old Office files (.doc, .ppt, .xls) and DRM-protected e-books are not supported.
+- The Excel and PowerPoint previews are simple: no charts, number formats, fonts or effects, and at most 200 rows
+  and 30 columns of a sheet. Old Office files (.doc, .ppt, .xls) and DRM-protected e-books are not supported.
 - Text recognition makes mistakes, more with poor scans, and does not read handwriting.
 - Results of password-protected PDFs are not kept after a refresh.
 - Very large documents depend on the memory of your device. Measured in Node on a desktop CPU: a 350-page

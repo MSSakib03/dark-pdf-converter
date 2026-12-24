@@ -17,6 +17,10 @@ export const THEMES = [
   { id: "green-dark", name: "Green Dark", bg: "#0F1C14", text: "#D3E8D8", link: "#7FD99A" },
   { id: "high-contrast", name: "High Contrast", bg: "#000000", text: "#FFFFFF", link: "#FFD400" },
   { id: "night-red", name: "Night Red", bg: "#140A0A", text: "#E8B4A8", link: "#FF8A75", note: "Low blue light for night reading" },
+  // light themes: softer than white paper, for reading by day
+  { id: "sepia", name: "Sepia (light)", bg: "#F4ECD8", text: "#3B2F1E", link: "#8A4B0F", note: "Warm paper for reading by day" },
+  { id: "soft-paper", name: "Soft Paper (light)", bg: "#E9E9E4", text: "#2A2A2A", link: "#1A4FA0", note: "Grey paper: less glare than white" },
+  { id: "green-tint", name: "Green Tint (light)", bg: "#DCEADC", text: "#1E2C21", link: "#1D5C38", note: "Pale green, easy on the eyes" },
 ];
 
 export const DEFAULT_THEME_ID = "word";

@@ -5,7 +5,13 @@ export interface ThemeColors { bg: string; text: string; link?: string; brightne
 export type PageMode = "auto" | "keep" | "invert";
 export type CoverMode = "convert" | "keep-front" | "keep-both";
 export type Compression = "off" | "balanced" | "small";
-export type FileKind = "pdf" | "docx" | "pptx" | "xlsx" | "epub" | "png" | "jpg";
+export type FileKind = "pdf" | "docx" | "pptx" | "xlsx" | "epub" | "png" | "jpg" | "html"; // html: made from a text file
+/** Changes to one page. keep: areas left as in the original, as fractions of the page before any rotation. */
+export interface PageEdit { remove?: boolean; rotate?: number; keep?: Area[] }
+export type Area = [number, number, number, number];
+export type PageEdits = Record<number, PageEdit>;
+/** A converted file that goes into a merged PDF. */
+export interface MergePart { bytes: ArrayBuffer; kind: "pdf" | "png" | "jpg"; name: string; password?: string }
 
 /** Options of the engine (src/engine/convert.js). */
 export interface ConvertOptions {
@@ -19,6 +25,9 @@ export interface ConvertOptions {
   saveMemory?: boolean;
   outputPassword?: string;
   findUnsearchable?: boolean; // report the pages that need OCR
+  pageEdits?: PageEdits;
+  direction?: "dark" | "light"; // light: a dark PDF becomes a light one again, for printing
+  fileName?: string; // text files are recognised by their name
 }
 
 /** Mode a page gets when none was chosen for it: covers may be kept. */
@@ -32,6 +41,7 @@ export interface TextLayer { page: number; pdf: Uint8Array }
 
 export type ToConvertWorker =
   | { type: "convert"; jobId: string; bytes: ArrayBuffer; options: ConvertOptions }
+  | { type: "merge"; jobId: string; bytes: ArrayBuffer; parts: MergePart[]; options: Pick<ConvertOptions, "outputPassword" | "compress"> }
   | { type: "add-text"; jobId: string; bytes: ArrayBuffer; layers: TextLayer[]; options: Pick<ConvertOptions, "outputPassword" | "compress"> };
 
 export type FromConvertWorker =
@@ -48,6 +58,7 @@ export interface ConversionReport {
   warnings: string[];
   pageReports?: { page: number; type: string }[];
   unsearchable?: number[]; // pages without any text (1-based)
+  light?: boolean; // made light instead of dark
 }
 
 /** A search hit: page (0-based) and its rectangles as fractions of the page (x, y, width, height). */
@@ -55,7 +66,7 @@ export interface Hit { page: number; rects: [number, number, number, number][] }
 
 export type ToRenderWorker =
   | { type: "open"; key: string; bytes: ArrayBuffer; password?: string }
-  | { type: "render"; reqId: number; key: string; page: number; width: number }
+  | { type: "render"; reqId: number; key: string; page: number; width: number; rotate?: number }
   // a page as it will look with the given settings (nothing is saved)
   | { type: "live"; reqId: number; key: string; page: number; width: number; options: ConvertOptions; settingsKey: string }
   // a whole file converted for the preview (Word documents are drawn by the page itself)

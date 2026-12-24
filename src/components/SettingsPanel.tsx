@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { THEMES } from "../engine/themes.js";
 import { adjustTheme, contrast, hexToRgb } from "../engine/color.js";
-import { themeColors, type CustomTheme, type Settings } from "../lib/settings";
+import { DEFAULTS, themeColors, type CustomTheme, type Settings } from "../lib/settings";
 import type { CoverMode } from "../lib/protocol";
 import { Icon } from "./Icon";
 import { radioKeys, Segmented, Slider } from "./ui";
@@ -17,6 +17,9 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
   settings: Settings; set: (p: Partial<Settings>) => void; password: string; onPassword: (v: string) => void;
 }) {
   const [showPw, setShowPw] = useState(false);
+  // saved themes and the draft are kept: only the choices go back to how the app starts
+  const reset: Partial<Settings> = { ...DEFAULTS, custom: s.custom, saved: s.saved };
+  const changed = (Object.keys(reset) as (keyof Settings)[]).some((k) => reset[k] !== s[k]);
   const builtIn = THEMES.find((t) => t.id === s.themeId);
   const own = s.saved.find((t) => t.id === s.themeId);
   const colors = adjustTheme(themeColors(s)) as { bg: string; text: string };
@@ -78,6 +81,11 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
 
       <div className="card flex flex-col gap-4">
         <div>
+          <h2 className="section-title mb-2.5">Direction <span className="font-normal text-zinc-400">(PDF)</span></h2>
+          <Segmented label="Direction" value={s.direction} onChange={(direction) => set({ direction })} options={[{ id: "dark", label: "Make dark" }, { id: "light", label: "Make light" }]} />
+          <p className={hint}>{s.direction === "dark" ? "Pages get the colours of the chosen theme." : "For printing: dark pages of a PDF become white with dark text, photos stay as they are. The theme is not used."}</p>
+        </div>
+        <div>
           <h2 className="section-title mb-2.5">Images</h2>
           <Segmented label="Image handling" value={s.imageMode} onChange={(imageMode) => set({ imageMode })} options={[{ id: "smart", label: "Smart" }, { id: "keep", label: "Keep original" }]} />
           <p className={hint}>{s.imageMode === "smart" ? "Diagrams and white backgrounds inside images turn dark; photos stay as they are." : "Images are left untouched (like Microsoft Word)."}</p>
@@ -124,6 +132,7 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
           <input type="checkbox" checked={s.remember} onChange={(e) => set({ remember: e.target.checked })} className="mt-0.5 size-4 accent-amber-300" />
           <span>Remember files on this device<span className="block text-xs text-zinc-400 leading-relaxed">The list and the results are still here after a refresh, for up to 7 days. Turn it off on a shared computer.</span></span>
         </label>
+        {changed && <button type="button" className="btn-ghost text-xs self-start" onClick={() => set(reset)}>Reset all settings</button>}
       </div>
     </>
   );

@@ -1,0 +1,114 @@
+// Text files (TXT, Markdown, HTML) -> one dark web page. The page keeps the text as text, reflows on any
+// screen and uses the fonts of the device, so every script is shown (MuPDF has no Bengali or Arabic font).
+// A PDF is made from it with the browser's own "Save as PDF".
+
+import { htmlRecolorer } from "./epub.js";
+import { ConversionError } from "./errors.js";
+
+const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** UTF-8, or UTF-16 with a byte order mark. */
+export function decodeText(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+  return new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "");
+}
+
+/** Markdown inside one line: code, links, images, bold, italic, strike-through. */
+function inline(text) {
+  const keep = [];
+  const hold = (html) => `\u0001${keep.push(html) - 1}\u0001`;
+  let s = text.replace(/``([^`]+)``|`([^`]+)`/g, (_, a, b) => hold(`<code>${esc(a ?? b)}</code>`));
+  s = esc(s)
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => hold(`<img alt="${alt}" src="${url.replace(/"/g, "%22")}"/>`))
+    .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? `<a href="${url.replace(/"/g, "%22")}">${label}</a>` : label))
+    .replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, '<a href="$1">$1</a>')
+    .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "<strong>$2</strong>")
+    .replace(/(^|[^\w*])(\*|_)(?=\S)([^*_]*?\S)\2(?![\w*])/g, "$1<em>$3</em>")
+    .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>");
+  return s.replace(/\u0001(\d+)\u0001/g, (_, k) => keep[Number(k)]);
+}
+
+/** A small Markdown reader: headings, paragraphs, lists, quotes, code blocks, tables, rules. */
+export function markdownToHtml(md) {
+  const lines = md.replace(/\r\n?/g, "\n").split("\n"), out = [];
+  let i = 0;
+  const list = (indent) => { // consecutive items of one list, nested ones by indentation
+    const ordered = /^\s*\d+[.)]\s/.test(lines[i]);
+    let html = ordered ? "<ol>" : "<ul>";
+    while (i < lines.length) {
+      const m = /^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
+      if (!m || m[1].length < indent) break;
+      if (m[1].length <= indent + 1 && /^\s*\d/.test(lines[i]) !== ordered) break; // another kind of list starts
+      if (m[1].length > indent + 1) { html = html.replace(/<\/li>$/, "") + list(m[1].length) + "</li>"; continue; }
+      const task = /^\[([ xX])\]\s+(.*)$/.exec(m[2]);
+      html += `<li>${task ? (task[1] === " " ? "\u2610 " : "\u2611 ") + inline(task[2]) : inline(m[2])}`;
+      i++;
+      while (i < lines.length && lines[i].trim() && !/^\s*(?:[-*+]|\d+[.)])\s/.test(lines[i]) && /^\s+/.test(lines[i])) html += " " + inline(lines[i++].trim());
+      html += "</li>";
+    }
+    return html + (ordered ? "</ol>" : "</ul>");
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    let m;
+    if (!line.trim()) { i++; continue; }
+    if ((m = /^\s*(```|~~~)/.exec(line))) {
+      const code = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) code.push(lines[i]);
+      i++;
+      out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
+    } else if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) { out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); i++; }
+    else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push("<hr/>"); i++; }
+    else if (/^\s*>/.test(line)) {
+      const quote = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ""));
+      out.push(`<blockquote>${markdownToHtml(quote.join("\n"))}</blockquote>`);
+    } else if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(line)) out.push(list(/^\s*/.exec(line)[0].length));
+    else if (line.includes("|") && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1] ?? "")) {
+      const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+      let html = `<table><thead><tr>${cells(line).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) html += `<tr>${cells(lines[i]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
+      out.push(html + "</tbody></table>");
+    } else if (/^(=+|-+)\s*$/.test(lines[i + 1] ?? "") && line.trim()) { const h = lines[i + 1][0] === "=" ? 1 : 2; out.push(`<h${h}>${inline(line.trim())}</h${h}>`); i += 2; }
+    else {
+      const para = [];
+      for (; i < lines.length && lines[i].trim() && !/^\s*(#{1,6}\s|>|```|~~~|(?:[-*+]|\d+[.)])\s)/.test(lines[i]); i++) para.push(inline(lines[i].trim().replace(/\\$/, "")) + (/ {2,}$|\\$/.test(lines[i]) ? "<br/>" : ""));
+      out.push(`<p>${para.join("\n")}</p>`);
+    }
+  }
+  return out.join("\n");
+}
+
+/** The style of a page made from plain text or Markdown, in the colours of the theme. */
+function sheet(r, hex) {
+  const mix = (t) => hex(r.mapper.bg.map((v, i) => v + (r.mapper.text[i] - v) * t));
+  return `body{max-width:46rem;margin:0 auto;padding:2rem 1.25rem;font:1rem/1.65 system-ui,-apple-system,"Segoe UI","Noto Sans","Noto Sans Bengali",sans-serif;overflow-wrap:anywhere}
+h1,h2,h3,h4,h5,h6{line-height:1.3;margin:1.6em 0 .6em}h1{font-size:1.9rem}h2{font-size:1.5rem}h3{font-size:1.25rem}
+pre,code{font-family:ui-monospace,Consolas,"Noto Sans Mono",monospace;font-size:.92em}code{background:${mix(0.1)};padding:.1em .3em;border-radius:.25em}
+pre{background:${mix(0.08)};padding:.9em 1em;border-radius:.4em;overflow:auto;white-space:pre-wrap}pre code{background:none;padding:0}
+blockquote{margin:1em 0;padding:.1em 1em;border-left:.25em solid ${mix(0.3)};color:${mix(0.75)}}hr{border:0;border-top:1px solid ${mix(0.25)};margin:2em 0}
+table{border-collapse:collapse;margin:1em 0}th,td{border:1px solid ${mix(0.28)};padding:.35em .7em;text-align:left}th{background:${mix(0.1)}}img{max-width:100%}
+pre.plain{background:none;padding:0;font-size:1rem;line-height:1.6}`;
+}
+
+/**
+ * @param {Uint8Array} input
+ * @param {"txt"|"md"|"html"} format
+ * @returns {{ bytes: Uint8Array, warnings: string[] }}
+ */
+export function convertText(input, format, { theme }) {
+  const text = decodeText(input), r = htmlRecolorer(theme), warnings = [];
+  const hex = (rgb) => "#" + rgb.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0")).join("");
+  if (text.includes("\u0000")) throw new ConversionError("unsupported", "This does not look like a text file.");
+  let html;
+  if (format === "html") {
+    html = r.page(text);
+    if (/<link\b[^>]*rel\s*=\s*["']?stylesheet/i.test(text)) warnings.push("This page uses style sheets from other files. Their colours are not changed.");
+  } else {
+    const body = format === "md" ? markdownToHtml(text) : `<pre class="plain">${esc(text)}</pre>`;
+    const title = esc((format === "md" ? /^#\s+(.+)$/m.exec(text)?.[1] : null) ?? text.trim().split("\n")[0]?.slice(0, 80) ?? "");
+    html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>${title}</title>${r.base}<style>${sheet(r, hex)}</style></head><body>\n${body}\n</body></html>\n`;
+  }
+  return { bytes: new TextEncoder().encode(html), warnings };
+}

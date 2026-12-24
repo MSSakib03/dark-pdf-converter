@@ -13,6 +13,7 @@ export interface Settings {
   custom: CustomTheme;
   saved: CustomTheme[];
   imageMode: "smart" | "keep";
+  direction: "dark" | "light"; // light: turn a dark PDF light again (not remembered)
   cover: CoverMode;
   brightness: number; contrast: number; // -100..100
   photoDim: number; // brightness of photos in percent, 30..100
@@ -23,9 +24,9 @@ export interface Settings {
   remember: boolean; // keep files and results across reloads
 }
 
-const DEFAULTS: Settings = {
+export const DEFAULTS: Settings = {
   themeId: DEFAULT_THEME_ID, custom: { id: "custom", name: "", bg: "#1B1D22", text: "#E6E6E6", link: "#7CB7FF" }, saved: [],
-  imageMode: "smart", cover: "convert", brightness: 0, contrast: 0, photoDim: 100, compress: "off", ocr: "off", memory: "auto", passwordMode: "none", remember: true,
+  imageMode: "smart", cover: "convert", brightness: 0, contrast: 0, photoDim: 100, compress: "off", ocr: "off", memory: "auto", passwordMode: "none", remember: true, direction: "dark",
 };
 const HEX = /^#[0-9A-F]{6}$/i;
 const theme = (v: any, d: CustomTheme): CustomTheme | null => (v && HEX.test(v.bg) && HEX.test(v.text)
@@ -65,16 +66,16 @@ export const usesMemorySaver = (s: Settings, j: Job) => s.memory === "on" || (s.
 
 /** Everything a conversion of this file needs. */
 export function optionsFor(s: Settings, j: Job, newPassword: string): ConvertOptions {
-  const o: ConvertOptions = { theme: themeColors(s), imageMode: s.imageMode, photoDim: s.photoDim / 100, pageModes: j.pageModes, compress: s.compress };
+  const o: ConvertOptions = { theme: themeColors(s), imageMode: s.imageMode, photoDim: s.photoDim / 100, pageModes: j.pageModes, compress: s.compress, fileName: j.file.name };
   if (kindOf(j.file) !== "pdf") return o;
-  return { ...o, password: j.password, cover: s.cover, saveMemory: usesMemorySaver(s, j), findUnsearchable: s.ocr !== "off",
+  return { ...o, password: j.password, pageEdits: j.pageEdits, direction: s.direction, cover: s.cover, saveMemory: usesMemorySaver(s, j), findUnsearchable: s.ocr !== "off",
     outputPassword: s.passwordMode === "new" ? newPassword : s.passwordMode === "same" ? j.password : undefined };
 }
 
 /** The part of the settings that changes how pages look (for the live preview). */
 export function lookKey(s: Settings, j: Job) {
   const kind = kindOf(j.file);
-  return JSON.stringify([themeColors(s), s.imageMode, s.photoDim, hasPages(kind) ? j.pageModes ?? {} : 0, kind === "pdf" ? [s.cover, s.compress, usesMemorySaver(s, j)] : kind === "jpg" ? s.compress : 0]);
+  return JSON.stringify([themeColors(s), s.imageMode, s.photoDim, hasPages(kind) ? j.pageModes ?? {} : 0, kind === "pdf" ? [s.cover, s.compress, usesMemorySaver(s, j), j.pageEdits ?? {}, s.direction] : kind === "jpg" ? s.compress : 0]);
 }
 /** All settings that matter for a file: its result is outdated when this changes. */
 export function resultKey(s: Settings, j: Job, passwordRev: number) {

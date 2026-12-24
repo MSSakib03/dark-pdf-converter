@@ -3,7 +3,7 @@ import { zip } from "fflate";
 import { ConvertClient, RenderClient } from "./lib/workers";
 import { OcrClient } from "./lib/ocr";
 import { largeFileLimit } from "./lib/device";
-import { download, fmtSize, isSupported, kindOf, newId, outName, type Job } from "./lib/jobs";
+import { download, fmtSize, isSupported, kindOf, MIME, newId, OTHER_PICTURE, outName, toPng, type Job } from "./lib/jobs";
 import { lookKey, optionsFor, resultKey, usesMemorySaver, useSettings, type Settings } from "./lib/settings";
 import { deleteAll, deleteJob, loadJobs, saveJob } from "./lib/store";
 import { DropZone } from "./components/DropZone";
@@ -18,8 +18,11 @@ import type { ConversionReport, ConvertOptions } from "./lib/protocol";
 const REPO_URL = "https://github.com/MSSakib03/dark-pdf-converter";
 const MAX_BYTES = 300 * 1024 * 1024;
 const PASSWORD_MESSAGE = "This PDF is password-protected. Enter the password to convert it.";
-/** A job needs (re)conversion when it was never converted, failed, or was converted with other settings. */
-const needsWork = (j: Job, key: string) => j.status === "queued" || j.status === "error" || (j.status === "done" && j.resultKey !== key);
+/**
+ * A job needs (re)conversion when it was never converted or was converted with other settings. A file that
+ * failed is tried again when the settings change, or when the user asks for it ("Try again" on the file).
+ */
+const needsWork = (j: Job, key: string) => j.status === "queued" || (j.status === "error" && j.errorKey !== key) || (j.status === "done" && j.resultKey !== key);
 
 /** "a.pdf", "a.pdf" -> "a.pdf", "a (2).pdf": ZIP entries must have distinct names. */
 function uniqueName(name: string, used: Set<string>) {
@@ -42,6 +45,9 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [announce, setAnnounce] = useState(""); // screen-reader status (finished, failed, needs password)
   const [zipping, setZipping] = useState(false);
+  const [merging, setMerging] = useState(false);
+  const [dragging, setDragging] = useState(false); // files are being dragged over the page
+  const [finishedAway, setFinishedAway] = useState(false); // a run ended while the tab was in the background
   const [renderGen, setRenderGen] = useState(0); // bumps when the preview worker restarted after a crash
   const [appUpdate, setAppUpdate] = useState<ServiceWorker | null>(null); // a new version is ready (see main.tsx)
   useEffect(() => {
@@ -108,11 +114,20 @@ export default function App() {
     if (patch.remember === true) { latest.current.settings = { ...latest.current.settings, remember: true }; for (const j of jobsRef.current) store(j.id); }
   };
 
-  const addFiles = useCallback((files: File[]) => {
-    if (!files.length) return; // e.g. a drop of text or of an empty folder
+  const addFiles = useCallback(async (given: File[]) => {
+    if (!given.length) return; // e.g. a drop of text or of an empty folder
     const accepted: Job[] = [];
     const rejected: string[] = [];
+    // pictures the engine cannot read (WebP, AVIF, GIF, BMP, HEIC) are decoded by the browser, if it can
+    const files: File[] = [];
+    for (const f of given) {
+      if (!OTHER_PICTURE.test(f.name)) { files.push(f); continue; }
+      try { files.push(await toPng(f)); }
+      catch { rejected.push(`${f.name}: this browser cannot open this kind of picture${/\.hei[cf]$/i.test(f.name) ? " (HEIC opens in Safari; elsewhere, save it as JPG first)" : ""}.`); }
+    }
+    const same = (a: File, b: File) => a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
     for (const f of files) {
+      if (jobsRef.current.some((j) => same(j.file, f)) || accepted.some((j) => same(j.file, f))) { rejected.push(`${f.name} is already in the list.`); continue; }
       if (!isSupported(f.name)) { rejected.push(`${f.name}: this file type is not supported.`); continue; }
       if (f.size > MAX_BYTES) { rejected.push(`${f.name}: larger than ${fmtSize(MAX_BYTES)}.`); continue; }
       accepted.push({ id: newId(), file: f, status: "queued" });
@@ -129,8 +144,15 @@ export default function App() {
   // Files dropped anywhere on the page are added (instead of the browser opening them and leaving the app).
   useEffect(() => {
     const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
-    const onOver = (e: DragEvent) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer!.dropEffect = "copy"; } };
+    // dragover repeats while the files are over the page: the hint goes away shortly after the last one
+    let hide = 0;
+    const onOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); e.dataTransfer!.dropEffect = "copy";
+      setDragging(true); clearTimeout(hide); hide = window.setTimeout(() => setDragging(false), 200);
+    };
     const onDrop = (e: DragEvent) => {
+      clearTimeout(hide); setDragging(false);
       if (!hasFiles(e) || e.defaultPrevented) return; // the drop zone handles its own drops
       e.preventDefault();
       void filesFromDrop(e.dataTransfer!).then(addFiles);
@@ -143,11 +165,26 @@ export default function App() {
     window.addEventListener("dragover", onOver);
     window.addEventListener("drop", onDrop);
     window.addEventListener("paste", onPaste);
-    return () => { window.removeEventListener("dragover", onOver); window.removeEventListener("drop", onDrop); window.removeEventListener("paste", onPaste); };
+    return () => { clearTimeout(hide); window.removeEventListener("dragover", onOver); window.removeEventListener("drop", onDrop); window.removeEventListener("paste", onPaste); };
   }, [addFiles]);
 
   // installed app opened with "Open with → Dark PDF" (manifest file_handlers)
   useEffect(() => {
+    // files sent from the share menu of a phone: the service worker left them in a cache of this device
+    if (new URLSearchParams(location.search).has("shared") && "caches" in window) {
+      history.replaceState(null, "", location.pathname);
+      void (async () => {
+        try {
+          const cache = await caches.open("darkpdf-shared"), files: File[] = [];
+          for (const key of await cache.keys()) {
+            const res = await cache.match(key);
+            if (res) files.push(new File([await res.blob()], decodeURIComponent(res.headers.get("X-Name") ?? "shared"), { type: res.headers.get("Content-Type") ?? "" }));
+          }
+          await caches.delete("darkpdf-shared");
+          void addFiles(files);
+        } catch { /* nothing shared */ }
+      })();
+    }
     const lq = (window as unknown as { launchQueue?: { setConsumer: (f: (p: { files?: { getFile: () => Promise<File> }[] }) => void) => void } }).launchQueue;
     lq?.setConsumer(async (params) => { if (params.files?.length) addFiles(await Promise.all(params.files.map((h) => h.getFile()))); });
   }, [addFiles]);
@@ -216,13 +253,14 @@ export default function App() {
           const err = e as Error & { code?: string };
           if (err.code === "password-required" || err.code === "password-wrong") { update(j.id, { status: "password", error: err.message, progress: undefined }); setAnnounce(`${j.file.name}: ${err.message}`); }
           else if (err.code === "cancelled") update(j.id, restore);
-          else { update(j.id, { status: "error", error: err.message || "Conversion failed.", progress: undefined }); setAnnounce(`${j.file.name} could not be converted.`); }
+          else { update(j.id, { status: "error", error: err.message || "Conversion failed.", errorKey: key, progress: undefined }); setAnnounce(`${j.file.name} could not be converted.`); }
         }
         if (!cancelRequested.current) setRunDone((n) => n + 1);
       }
     } finally {
       running.current = false;
       setBusy(false);
+      if (document.hidden && !cancelRequested.current) setFinishedAway(true);
     }
   };
 
@@ -239,12 +277,17 @@ export default function App() {
     setSelected((s) => (s === id ? (rest[Math.min(i, rest.length - 1)]?.id ?? null) : s));
   };
   const current = (j: Job) => j.status === "done" && !!j.result && j.resultKey === jobKey(j);
+  const downloadOne = (j: Job) => {
+    if (!j.result) return;
+    download(j.result.output, outName(j.file, j.result.kind, j.result.report.light), MIME[j.result.kind]);
+    update(j.id, { downloaded: true }); store(j.id);
+  };
   /** ZIP of the up-to-date results (built in a worker by fflate, so the page stays responsive). */
   const downloadAll = async () => {
     const done = jobs.filter(current);
     const files: Record<string, Blob> = {};
     const used = new Set<string>();
-    for (const j of done) files[uniqueName(outName(j.file, j.result!.kind), used)] = j.result!.output;
+    for (const j of done) files[uniqueName(outName(j.file, j.result!.kind, j.result!.report.light), used)] = j.result!.output;
     setZipping(true);
     try {
       const data: Record<string, Uint8Array> = {};
@@ -264,6 +307,21 @@ export default function App() {
   const pendingCount = jobs.filter((j) => needsWork(j, jobKey(j))).length;
   const lockedCount = jobs.filter((j) => j.status === "password").length; // waiting for a password
   const doneCount = jobs.filter(current).length;
+  const mergeable = (j: Job) => current(j) && /^(pdf|png|jpg)$/.test(j.result!.kind);
+  const mergeCount = jobs.filter(mergeable).length;
+  /** The converted PDFs and pictures as one PDF, in the order of the list. */
+  const mergeAll = async () => {
+    const list = jobs.filter(mergeable);
+    setMerging(true);
+    try {
+      const parts = await Promise.all(list.map(async (j) => ({ bytes: await j.result!.output.arrayBuffer(), kind: j.result!.kind as "pdf" | "png" | "jpg", name: j.file.name, password: optionsFor(settings, j, newPassword).outputPassword })));
+      const out = await convert.current.merge(`merge-${Date.now()}`, parts, { compress: settings.compress, outputPassword: settings.passwordMode === "new" ? newPassword : undefined }, () => {});
+      download(new Uint8Array(out), "merged-dark.pdf", "application/pdf");
+      const skipped = doneCount - list.length;
+      setNotice(skipped ? `${skipped} converted ${skipped === 1 ? "file is" : "files are"} not in the merged PDF: only PDFs and pictures can be merged.` : null);
+    } catch (e) { setNotice((e as Error).message || "The files could not be merged."); }
+    finally { setMerging(false); }
+  };
   const outdatedCount = jobs.filter((j) => j.status === "done" && !current(j)).length;
   const unsaved = jobs.some((j) => j.result && !j.downloaded && !j.stored); // lost when the page is left
   const runningJob = jobs.find((j) => j.status === "converting") ?? null;
@@ -281,8 +339,13 @@ export default function App() {
   }, [busy, unsaved]);
   // progress in the tab title, for when the tab is in the background
   useEffect(() => {
-    document.title = runningJob ? `${runPct}% · ${runningJob.file.name} — Dark PDF Converter` : "Dark PDF Converter";
-  }, [runningJob?.id, runPct]);
+    document.title = runningJob ? `${runPct}% · ${runningJob.file.name} — Dark PDF Converter` : finishedAway ? "✓ Finished — Dark PDF Converter" : "Dark PDF Converter";
+  }, [runningJob?.id, runPct, finishedAway]);
+  useEffect(() => {
+    const seen = () => { if (!document.hidden) setFinishedAway(false); };
+    document.addEventListener("visibilitychange", seen);
+    return () => document.removeEventListener("visibilitychange", seen);
+  }, []);
   useEffect(() => { if (render.current) render.current.onRestart = () => setRenderGen((g) => g + 1); });
   const selectedJob = jobs.find((j) => j.id === selected) ?? null;
   if (!render.current && typeof Worker !== "undefined") render.current = new RenderClient();
@@ -320,8 +383,9 @@ export default function App() {
       )}
 
       {/* phone: one column; tablet (md): settings beside the preview; desktop (lg): wider settings column */}
-      <main className="mx-auto w-full max-w-7xl px-[max(1rem,env(safe-area-inset-left))] py-4 sm:py-5 grid gap-4 sm:gap-5 md:grid-cols-[minmax(0,320px)_minmax(0,1fr)] lg:grid-cols-[400px_minmax(0,1fr)] flex-1">
-        <section className="flex flex-col gap-5 min-w-0">
+      <main className="mx-auto w-full max-w-7xl px-[max(1rem,env(safe-area-inset-left))] py-4 sm:py-5 grid gap-4 sm:gap-5 md:grid-cols-[minmax(0,320px)_minmax(0,1fr)] md:grid-rows-[auto_1fr] lg:grid-cols-[400px_minmax(0,1fr)] flex-1">
+        {/* phone: files, then the preview, then the settings, so that a changed setting is seen right above it */}
+        <section className="flex flex-col gap-5 min-w-0 md:col-start-1 md:row-start-1">
           <DropZone onFiles={addFiles} compact={jobs.length > 0} />
           {notice && (
             <div role="alert" className="flex items-start gap-2 text-sm text-amber-300 bg-amber-500/10 rounded-lg pl-3 pr-1 py-1">
@@ -339,15 +403,21 @@ export default function App() {
                 <h2 className="section-title">Files</h2>
                 <span className="text-xs text-zinc-400">{busy && runningJob ? `converting ${runDone + 1} of ${runDone + 1 + runWaiting}` : jobs.length}</span>
                 <div className="ml-auto flex items-center gap-1">
-                  {doneCount > 1 && (
+                  {doneCount > 1 && (pendingCount > 0 || lockedCount > 0 || busy) && (
                     <button onClick={downloadAll} disabled={zipping} className="btn-ghost text-xs disabled:opacity-50" title={outdatedCount ? "Only files converted with the current settings are included" : undefined}>
                       <Icon name="download" className="size-3.5" /> {zipping ? "Zipping…" : `All (ZIP, ${doneCount})`}
+                    </button>
+                  )}
+                  {mergeCount > 1 && !busy && (
+                    <button onClick={mergeAll} disabled={merging} className="btn-ghost text-xs disabled:opacity-50" title="One PDF from the converted PDFs and pictures, in this order">
+                      <Icon name="merge" className="size-3.5" /> {merging ? "Merging…" : `Merge (${mergeCount})`}
                     </button>
                   )}
                   {!busy && <button onClick={clearAll} className="btn-ghost text-xs">Clear</button>}
                 </div>
               </div>
-              <ul className="flex flex-col gap-2">
+              {/* a long list scrolls by itself, so that the Convert button stays near */}
+              <ul className={`flex flex-col gap-2 ${jobs.length > 6 ? "max-h-[27rem] overflow-y-auto overscroll-contain -mr-2 pr-2" : ""}`}>
                 {jobs.map((j) => (
                   <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultKey !== jobKey(j)} large={j.file.size > largeFileLimit()} saver={kindOf(j.file) === "pdf" && usesMemorySaver(settings, j)}
                     onSelect={() => {
@@ -355,6 +425,7 @@ export default function App() {
                       // on narrow screens the preview sits below the file list: bring it into view
                       if (!window.matchMedia("(min-width: 768px)").matches) previewRef.current?.scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
                     }} onRemove={() => remove(j.id)} onDownloaded={() => { update(j.id, { downloaded: true }); store(j.id); }}
+                    onRetry={() => { update(j.id, { status: "queued", error: undefined, errorKey: undefined }); setAutoRun(j.id); }}
                     onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun(j.id); }} />
                 ))}
               </ul>
@@ -362,27 +433,45 @@ export default function App() {
               <div className="mt-4 flex gap-2">
                 {busy ? (
                   <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
+                ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
+                  // everything is converted: the next step is to save it
+                  <button onClick={() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll())} disabled={zipping} className="btn-primary flex-1">
+                    <Icon name="download" className="size-4" /> {zipping ? "Zipping…" : doneCount === 1 ? "Download" : `Download all (ZIP, ${doneCount})`}
+                  </button>
                 ) : (
                   <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
                     <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
-                      : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "All converted"}
+                      : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "Nothing to convert"}
                   </button>
                 )}
               </div>
             </div>
           )}
 
-          <SettingsPanel settings={settings} set={setSetting} password={newPassword} onPassword={(v) => { setNewPassword(v); setPasswordRev((n) => n + 1); }} />
         </section>
 
-        <section ref={previewRef} className="min-w-0 scroll-mt-16 md:sticky md:top-[4.75rem] md:self-start">
+        <section ref={previewRef} className="min-w-0 scroll-mt-16 md:col-start-2 md:row-start-1 md:row-span-2 md:sticky md:top-[4.75rem] md:self-start">
           <Preview job={selectedJob} renderer={render.current} renderGen={renderGen} cover={settings.cover} options={options}
             look={selectedJob ? lookKey(settings, selectedJob) : ""} current={!!selectedJob && current(selectedJob)}
             paused={selectedJob?.status === "converting" && kindOf(selectedJob.file) === "pdf" && usesMemorySaver(settings, selectedJob)}
             onPageModes={(pageModes) => { if (selectedJob) { update(selectedJob.id, { pageModes }); store(selectedJob.id); } }}
+            onPageEdits={(pageEdits) => { if (selectedJob) { update(selectedJob.id, { pageEdits }); store(selectedJob.id); } }}
             onLocked={(id) => setJobs((js) => js.map((j) => (j.id === id && j.status === "queued" && !j.password ? { ...j, status: "password", error: PASSWORD_MESSAGE } : j)))} />
         </section>
+
+        <section className="flex flex-col gap-5 min-w-0 md:col-start-1 md:row-start-2">
+          <SettingsPanel settings={settings} set={setSetting} password={newPassword} onPassword={(v) => { setNewPassword(v); setPasswordRev((n) => n + 1); }} />
+        </section>
       </main>
+
+      {dragging && (
+        <div className="fixed inset-0 z-40 pointer-events-none grid place-items-center bg-black/60 p-4" aria-hidden="true">
+          <div className="rounded-2xl border-2 border-dashed border-amber-300 bg-[#17181c] px-8 py-6 text-center">
+            <Icon name="upload" className="size-8 mx-auto text-amber-300" />
+            <p className="mt-2 font-medium">Drop the files to add them</p>
+          </div>
+        </div>
+      )}
 
       <footer className="border-t border-white/5 text-xs text-zinc-400">
         <div className="mx-auto max-w-7xl px-[max(1rem,env(safe-area-inset-left))] pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] flex flex-col sm:flex-row gap-2 sm:items-center">

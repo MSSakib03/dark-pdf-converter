@@ -57,6 +57,19 @@ export const saveOptions = ({ compress, outputPassword }) => "garbage=compact,co
  *           onProgress?: (p: {page: number, total: number, stage: string}) => void,
  *           shouldCancel?: () => boolean }} options
  */
+/**
+ * A PDF that was cut off inside its closing table (an interrupted download) cannot be opened, although every
+ * page is still there. Without the broken tail MuPDF rebuilds the table from the objects.
+ * @returns the file up to its last complete object, or null when there is nothing to cut
+ */
+export function withoutBrokenTail(input) {
+  const find = (word, from) => { outer: for (let i = from; i >= 0; i--) { for (let k = 0; k < word.length; k++) if (input[i + k] !== word.charCodeAt(k)) continue outer; return i; } return -1; };
+  const head = String.fromCharCode(...input.subarray(0, 1024));
+  if (!head.includes("%PDF-")) return null;
+  const end = find("endobj", input.length - 6);
+  return end > 0 && end + 6 < input.length ? input.subarray(0, end + 6) : null;
+}
+
 export function convertPdf(mupdf, input, options) {
   const owned = []; // the documents and the input: freed even when the conversion fails or is cancelled
   try { return convert(mupdf, input, options, owned); } finally { free(...owned); }
@@ -77,9 +90,17 @@ function convert(mupdf, input, options, owned) {
   let doc, origDoc, srcBuf;
   try {
     // one WASM-side copy of the input shared by both documents (saves the file size in memory)
-    owned.push(srcBuf = new mupdf.Buffer(input));
-    owned.unshift(doc = new mupdf.PDFDocument(srcBuf));
-    owned.unshift(origDoc = new mupdf.PDFDocument(srcBuf));
+    const open = (bytes) => {
+      owned.push(srcBuf = new mupdf.Buffer(bytes));
+      owned.unshift(doc = new mupdf.PDFDocument(srcBuf));
+      owned.unshift(origDoc = new mupdf.PDFDocument(srcBuf));
+    };
+    try { open(input); } catch (e) {
+      const cut = isFatal(e) ? null : withoutBrokenTail(input);
+      if (!cut) throw e;
+      free(...owned.splice(0)); doc = origDoc = undefined;
+      open(cut);
+    }
   } catch (e) {
     if (isFatal(e)) throw e;
     throw new ConversionError("corrupt", "This file could not be opened as a PDF. It may be damaged or not a PDF.");
@@ -286,10 +307,52 @@ function convert(mupdf, input, options, owned) {
     for (let k = 0; k < p.length; k += nc) { const Y = (0.2126 * p[k] + 0.7152 * p[k + 1] + 0.0722 * p[k + 2]) | 0; hist[Y]++; tot++; if (Y < 80) dark++; }
     let acc = 0, p90 = 255; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= tot * 0.1) { p90 = v; break; } }
     free(pix);
-    return { darkFraction: dark / tot, p90: p90 / 255 };
+    let half = 0, median = 0; for (let v = 0; v < 256; v++) { half += hist[v]; if (half >= tot / 2) { median = v; break; } }
+    return { darkFraction: dark / tot, p90: p90 / 255, median: median / 255 };
   }
 
   const n = doc.countPages();
+  // Changes to single pages: { remove, rotate (90, 180, 270), keep: areas left as in the original }.
+  // An area is [x0, y0, x1, y1] in fractions of the page as it is shown before any rotation.
+  const pageEdits = options.pageEdits ?? {};
+  const removed = (p) => !!pageEdits[p]?.remove;
+  const turn = (i) => {
+    const deg = pageEdits[i + 1]?.rotate;
+    if (!deg) return;
+    const pobj = doc.findPage(i), cur = pobj.getInheritable("Rotate");
+    pobj.put("Rotate", ((((cur.isNumber() ? cur.asNumber() : 0) + deg) % 360) + 360) % 360);
+  };
+  /** Draw the original page again inside the kept areas, on top of the converted page. */
+  function keepAreas(i, page, pobj, res, src, bounds, body) {
+    const areas = (pageEdits[i + 1]?.keep ?? []).filter((a) => Array.isArray(a) && a.length === 4 && a.every(Number.isFinite));
+    if (!areas.length) return body;
+    // page space of the viewer (top left origin) -> PDF user space
+    const [a, b, c, d, e, f] = page.getTransform(), det = a * d - b * c || 1;
+    const toPdf = (x, y) => { const u = x - e, v = y - f; return [(d * u - c * v) / det, (a * v - b * u) / det]; };
+    const fm = doc.newDictionary();
+    fm.put("Type", doc.newName("XObject")); fm.put("Subtype", doc.newName("Form"));
+    const bb = doc.newArray(); [-32000, -32000, 32000, 32000].forEach((v) => bb.push(v)); fm.put("BBox", bb);
+    let r = res;
+    if (!r.isDictionary()) { r = doc.newDictionary(); pobj.put("Resources", r); }
+    // the page and the form share the resources: as one object of its own (a dictionary written into both
+    // would have its references renumbered twice when the file is saved)
+    if (!r.isIndirect()) { r = doc.addObject(r); pobj.put("Resources", r); }
+    fm.put("Resources", r);
+    const form = doc.addStream(latin1ToBytes(src), fm);
+    let xo = r.get("XObject");
+    if (!xo.isDictionary()) { xo = doc.newDictionary(); r.put("XObject", xo); }
+    const name = "DkOrig" + (i + 1);
+    xo.put(name, form);
+    const n4 = (v) => (Math.round(v * 1000) / 1000).toString();
+    let out = body;
+    for (const [ax0, ay0, ax1, ay1] of areas) {
+      const X = (t) => bounds[0] + Math.min(1, Math.max(0, t)) * (bounds[2] - bounds[0]), Y = (t) => bounds[1] + Math.min(1, Math.max(0, t)) * (bounds[3] - bounds[1]);
+      const pts = [[X(ax0), Y(ay0)], [X(ax1), Y(ay0)], [X(ax1), Y(ay1)], [X(ax0), Y(ay1)]].map(([x, y]) => toPdf(x, y).map(n4).join(" "));
+      const path = `${pts[0]} m ${pts[1]} l ${pts[2]} l ${pts[3]} l h`;
+      out += `\nq ${path} W n 1 g ${path} f /${name} Do Q`; // white paper first: the original page has none of its own
+    }
+    return out;
+  }
   // covers are left unchanged on request; a mode chosen for that page itself still wins
   const coverPages = new Set();
   if ((options.cover === "keep-front" || options.cover === "keep-both") && pageModes[1] === undefined) { pageModes[1] = "keep"; coverPages.add(1); }
@@ -332,6 +395,66 @@ function convert(mupdf, input, options, owned) {
       for (const name of unused) e.xo.delete(name);
     }
   }
+  /**
+   * The other direction, for printing: a dark page becomes a light one. Nothing is rewritten. The page is
+   * drawn twice, once as it is and once inverted (Difference with white) and brightened until its
+   * background is white (ColorDodge); the second drawing gives only its lightness (Luminosity), so colours
+   * keep their hue. Photos would turn into negatives: they are drawn once more, unchanged, on top.
+   */
+  function lightenPage(i, page) {
+    const { darkFraction, median } = pageLuma(i);
+    if (darkFraction <= 0.5) return "already light (kept)";
+    onProgress({ page: i + 1, total: n, stage: "Making page light" });
+    const pobj = page.getObject(), c = pobj.get("Contents");
+    let src = "";
+    if (c.isArray()) for (let k = 0; k < c.length; k++) { if (c.get(k).isStream()) src += readStream(c.get(k)) + "\n"; }
+    else if (c.isStream()) src = readStream(c);
+    let res = pobj.getInheritable("Resources");
+    if (!res.isDictionary()) res = doc.newDictionary();
+    if (!res.isIndirect()) res = doc.addObject(res);
+    const dict = (entries) => { const d = doc.newDictionary(); for (const [k, v] of Object.entries(entries)) d.put(k, typeof v === "string" ? doc.newName(v) : v); return d; };
+    const arr = (list) => { const a = doc.newArray(); list.forEach((v) => a.push(v)); return a; };
+    const BIG = [-32000, -32000, 32000, 32000], all = "-32000 -32000 64000 64000 re f";
+    const orig = doc.addStream(latin1ToBytes(src), dict({ Type: "XObject", Subtype: "Form", BBox: arr(BIG), Resources: res }));
+    const gs = (bm) => doc.addObject(dict({ Type: "ExtGState", BM: bm }));
+    const group = dict({ S: "Transparency", I: true, CS: "DeviceRGB" });
+    const dodge = Math.min(0.6, median + 0.04).toFixed(3); // the level of the dark background, which becomes white
+    const inverted = doc.addStream(latin1ToBytes(`1 g ${all} /O Do /Diff gs 1 g ${all} /Dodge gs ${dodge} g ${all}`),
+      dict({ Type: "XObject", Subtype: "Form", BBox: arr(BIG), Group: group, Resources: dict({ XObject: dict({ O: orig }), ExtGState: dict({ Diff: gs("Difference"), Dodge: gs("ColorDodge") }) }) }));
+    // photos: large pictures with many middle tones or with colour
+    const b = origDoc.loadPage(i), keep = [];
+    const dev = new mupdf.Device({ fillImage(img, m) {
+      const w = Math.hypot(m[0], m[1]), h = Math.hypot(m[2], m[3]);
+      if (w < 40 || h < 40 || keep.length >= 40) return;
+      let pix = null, small = null;
+      try {
+        pix = img.toPixmap();
+        const iw = pix.getWidth(), ih = pix.getHeight(), nc = pix.getNumberOfComponents(), p = pix.getPixels(), step = Math.max(1, Math.floor(Math.sqrt(iw * ih / 4000)));
+        if (nc < 3) { // grey: a photo has many middle tones
+          let mid = 0, tot = 0;
+          for (let y = 0; y < ih; y += step) for (let x = 0; x < iw; x += step) { const v = p[(y * iw + x) * nc]; tot++; if (v > 50 && v < 205) mid++; }
+          if (mid / tot > 0.5) keep.push(m);
+        } else {
+          let mid = 0, col = 0, tot = 0;
+          for (let y = 0; y < ih; y += step) for (let x = 0; x < iw; x += step) { const k = (y * iw + x) * nc, r = p[k], g = p[k + 1], bl = p[k + 2], Y = 0.2126 * r + 0.7152 * g + 0.0722 * bl; tot++; if (Y > 50 && Y < 205) mid++; if (Math.max(r, g, bl) - Math.min(r, g, bl) > 40) col++; }
+          if (mid / tot > 0.5 || col / tot > 0.3) keep.push(m);
+        }
+      } catch { /* an image that cannot be decoded is inverted with the rest */ } finally { free(pix, small); }
+    } });
+    try { b.run(dev, mupdf.Matrix.identity); dev.close(); } finally { free(dev, b); }
+    const [ta, tb, tc, td, te, tf] = page.getTransform(), det = ta * td - tb * tc || 1;
+    const toPdf = (x, y) => { const u = x - te, v = y - tf; return [(td * u - tc * v) / det, (ta * v - tb * u) / det].map((q) => (Math.round(q * 100) / 100).toString()).join(" "); };
+    let body = `q 1 g ${all} /DkO Do /DkLum gs /DkInv Do Q`;
+    for (const m of keep) { // the unit square of the image in viewer space -> PDF space
+      const pt = (x, y) => toPdf(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+      body += `\nq ${pt(0, 0)} m ${pt(1, 0)} l ${pt(1, 1)} l ${pt(0, 1)} l h W n /DkO Do Q`;
+    }
+    pobj.put("Resources", dict({ XObject: dict({ DkO: orig, DkInv: inverted }), ExtGState: dict({ DkLum: gs("Luminosity") }) }));
+    pobj.put("Contents", doc.addStream(latin1ToBytes(body), {}));
+    pobj.put("Group", dict({ S: "Transparency", CS: "DeviceRGB" }));
+    return "made light";
+  }
+  const toLight = options.direction === "light";
   let converted = null; // names used by the page that was just converted; null when it was left as it is
   /** Convert page i (0-based) in place; returns its type for the report. */
   function convertPage(i, page) {
@@ -343,7 +466,7 @@ function convert(mupdf, input, options, owned) {
 
     const opage = origDoc.loadPage(i);
     const { darkFraction, p90 } = pageLuma(i);
-    const b = opage.getBounds();
+    const b = opage.getBounds().slice();
     const pageArea = (b[2] - b[0]) * (b[3] - b[1]);
     // Image coverage: scanners and PDF tools often store one page as several strips, so large images
     // are summed. Text: only painted text counts; the invisible OCR layer of a searchable scan
@@ -386,8 +509,12 @@ function convert(mupdf, input, options, owned) {
     ctx.textPoints = textPoints;
     ctx.links = linkRects(pobj);
     ctx.used = { res, names: new Set(), all: false };
-    const body = rewriteStream(src, res, ctx);
+    let body = rewriteStream(src, res, ctx);
     converted = ctx.used;
+    if (pageEdits[i + 1]?.keep?.length) {
+      body = "q\n" + body + "\nQ" + keepAreas(i, page, pobj, res, src, b, "");
+      converted = null; // the originals are drawn again: nothing of this page may be dropped
+    }
     ctx.used = null; // annotations have resources of their own
     const mb = pobj.getInheritable("MediaBox");
     const [x0, y0, x1, y1] = mb.isArray() && mb.length === 4 ? [0, 1, 2, 3].map((k) => mb.get(k).asNumber()) : [0, 0, 612, 792]; // no page size: US Letter
@@ -415,17 +542,19 @@ function convert(mupdf, input, options, owned) {
   if (options.only !== undefined) {
     const i = Math.min(n - 1, Math.max(0, options.only)), page = doc.loadPage(i);
     let type;
-    try { type = convertPage(i, page); } finally { free(page); }
+    try { type = removed(i + 1) ? "removed" : toLight ? lightenPage(i, page) : convertPage(i, page); } finally { free(page); }
+    turn(i);
     return { type, pages: n, result: options.onPage(doc, i) };
   }
   for (let i = 0; i < n; i++) {
     if (shouldCancel()) throw new ConversionError("cancelled", "Conversion cancelled.");
+    if (removed(i + 1)) { pageReports.push({ page: i + 1, type: "removed" }); continue; }
     onProgress({ page: i + 1, total: n, stage: "Analysing page" });
     const page = doc.loadPage(i);
     converted = null;
     try {
-      pageReports.push({ page: i + 1, type: convertPage(i, page) });
-      noteXObjects(page.getObject(), converted);
+      pageReports.push({ page: i + 1, type: toLight ? lightenPage(i, page) : convertPage(i, page) });
+      noteXObjects(page.getObject(), toLight ? null : converted);
     } catch (e) {
       noteXObjects(page.getObject(), null);
       if (isFatal(e)) throw e;
@@ -436,18 +565,22 @@ function convert(mupdf, input, options, owned) {
     // decoded images and fonts of finished pages are not needed any more
     if (options.saveMemory) mupdf.emptyStore();
   }
-  if (failedPages.length === n) throw new ConversionError("corrupt", "None of the pages could be converted. The PDF may be damaged.");
+  const left = [...Array(n).keys()].filter((i) => !removed(i + 1));
+  if (!left.length) throw new ConversionError("no-pages", "Every page of this file is removed. Restore at least one page.");
+  if (failedPages.length === left.length) throw new ConversionError("corrupt", "None of the pages could be converted. The PDF may be damaged.");
   if (failedPages.length) warnings.push(`${failedPages.length === 1 ? "Page" : "Pages"} ${failedPages.slice(0, 10).join(", ")}${failedPages.length > 10 ? "…" : ""} could not be converted (damaged) and stayed as in the original.`);
   if (badImages.size) warnings.push(badImages.size === 1 ? "1 damaged image was left unchanged." : `${badImages.size} damaged images were left unchanged.`);
 
   onProgress({ page: n, total: n, stage: "Saving" });
   dropUnused();
+  for (let i = 0; i < n; i++) turn(i);
+  if (left.length < n) doc.rearrangePages(left); // also drops the bookmarks and links that led to the removed pages
   const outBuf = doc.saveToBuffer(saveOptions({ compress: options.compress, outputPassword }));
   const bytes = outBuf.asUint8Array().slice();
   free(outBuf);
   if (stats.approxColor) warnings.push("Some spot colours were approximated.");
   return {
     bytes,
-    report: { pages: n, ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, pageReports, warnings, stats, unsearchable },
+    report: { pages: left.length, ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, pageReports, warnings, stats, unsearchable, light: options.direction === "light" || undefined },
   };
 }

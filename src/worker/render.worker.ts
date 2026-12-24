@@ -3,7 +3,7 @@
 import * as mupdf from "mupdf";
 import * as fflate from "fflate";
 import { convertFile } from "../engine/convert.js";
-import { convertPdf } from "../engine/pdf.js";
+import { convertPdf, withoutBrokenTail } from "../engine/pdf.js";
 import type { ToRenderWorker, FromRenderWorker, Hit } from "../lib/protocol";
 
 interface Open { doc: mupdf.Document; bytes: Uint8Array; isPdf: boolean; live?: { key: string; doc: mupdf.Document; type?: string } }
@@ -16,15 +16,17 @@ const mimeOf = (b: Uint8Array) => (b[0] === 0x89 ? "image/png" : b[0] === 0xff &
 const close = (key: string) => { const d = docs.get(key); docs.delete(key); d?.live?.doc.destroy(); d?.doc.destroy(); };
 const isFatal = (e: unknown) => e instanceof WebAssembly.RuntimeError || /memory|abort|malloc/i.test(String((e as Error)?.message));
 
-function toPng(doc: mupdf.Document, index: number, width: number) {
+function toPng(doc: mupdf.Document, index: number, width: number, rotate = 0) {
   const page = doc.loadPage(Math.min(Math.max(0, index), doc.countPages() - 1));
   let pix: mupdf.Pixmap | null = null;
   try {
     const b = page.getBounds();
-    const pw = Math.max(1, b[2] - b[0]), ph = Math.max(1, b[3] - b[1]);
+    const turned = rotate % 180 !== 0;
+    const pw = Math.max(1, turned ? b[3] - b[1] : b[2] - b[0]), ph = Math.max(1, turned ? b[2] - b[0] : b[3] - b[1]);
     // fit the requested width, but never more than ~16 megapixels (very tall or tiny pages)
     const scale = Math.min(width / pw, Math.sqrt(16e6 / (pw * ph)));
-    pix = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
+    const m = rotate ? mupdf.Matrix.concat(mupdf.Matrix.scale(scale, scale), mupdf.Matrix.rotate(rotate)) : mupdf.Matrix.scale(scale, scale);
+    pix = page.toPixmap(m, mupdf.ColorSpace.DeviceRGB, false, true);
     return { png: pix.asPNG().slice().buffer as ArrayBuffer, width: pix.getWidth(), height: pix.getHeight() };
   } finally { pix?.destroy(); page.destroy(); }
 }
@@ -60,7 +62,12 @@ self.onmessage = async (ev: MessageEvent<ToRenderWorker>) => {
     if (msg.type === "open") {
       close(msg.key);
       const bytes = new Uint8Array(msg.bytes), mime = mimeOf(bytes);
-      const doc = mupdf.Document.openDocument(bytes, mime);
+      let doc: mupdf.Document;
+      try { doc = mupdf.Document.openDocument(bytes, mime); } catch (e) {
+        const cut = mime === "application/pdf" ? withoutBrokenTail(bytes) : null; // a file cut off at its end
+        if (!cut) throw e;
+        doc = mupdf.Document.openDocument(cut, mime);
+      }
       if (doc.needsPassword() && !(msg.password && doc.authenticatePassword(msg.password))) {
         doc.destroy();
         throw new Error("Password required");
@@ -70,7 +77,7 @@ self.onmessage = async (ev: MessageEvent<ToRenderWorker>) => {
     } else if (msg.type === "render") {
       const d = docs.get(msg.key);
       if (!d) throw new Error("Document not open");
-      const r = toPng(d.doc, msg.page, msg.width);
+      const r = toPng(d.doc, msg.page, msg.width, msg.rotate);
       post({ type: "rendered", reqId: msg.reqId, ...r }, [r.png]);
     } else if (msg.type === "live") {
       const d = docs.get(msg.key);

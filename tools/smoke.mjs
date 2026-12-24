@@ -9,6 +9,7 @@ import { convertFile } from "../src/engine/convert.js";
 import { addTextLayers } from "../src/engine/ocr.js";
 import { adjustTheme, contrast, hexToRgb } from "../src/engine/color.js";
 import { THEMES } from "../src/engine/themes.js";
+import { mergeToPdf } from "../src/engine/merge.js";
 
 const word = THEMES.find((t) => t.id === "word"), theme = { bg: word.bg, text: word.text };
 let failed = 0;
@@ -480,6 +481,103 @@ check("white inline image turns dark", luma(pixel(run(makePdf([{ content: "q 200
 {
   const b = run(makePdf([{ content: "0.07 0.07 0.2 rg 20 20 260 200 re f 1 G 6 w 50 100 m 250 100 l S 1 g BT /F1 14 Tf 60 150 Td (white) Tj ET" }])).bytes;
   check("white line on a dark picture stays white", luma(pixel(b, 0, 150, 100)) > 230, say(pixel(b, 0, 150, 100)));
+}
+
+// black text on a marker that keeps its bright colour stays black (it was turned into a mid grey)
+{
+  const b = run(makePdf([{ content: "1 1 0 rg 20 130 260 60 re f BT /F1 40 Tf 0 g 30 145 Td (IIII) Tj ET" }])).bytes;
+  const pix = mupdf.Document.openDocument(b, "application/pdf").loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true);
+  let darkest = 255;
+  for (let y = 300 - 185; y < 300 - 135; y++) for (let x = 25; x < 120; x++) { const i = (y * pix.getWidth() + x) * 3; darkest = Math.min(darkest, luma([...pix.getPixels().subarray(i, i + 3)])); }
+  check("black text on a yellow marker stays black", darkest < 30 && luma(pixel(b, 0, 250, 160)) > 150, String(Math.round(darkest)));
+}
+// a typed comment that has no appearance stream: the viewer draws it from /C and /DA
+{
+  const doc = new mupdf.PDFDocument(makePdf([{ content: "BT /F1 20 Tf 0 g 30 250 Td (Page) Tj ET" }]));
+  const a = doc.newDictionary(), put = (k, arr) => { const x = doc.newArray(); arr.forEach((v) => x.push(v)); a.put(k, x); };
+  a.put("Type", doc.newName("Annot")); a.put("Subtype", doc.newName("FreeText")); put("Rect", [30, 100, 250, 160]); put("C", [1, 1, 1]);
+  a.put("Contents", doc.newString("Note")); a.put("DA", doc.newString("0 g /Helv 14 Tf"));
+  const list = doc.newArray(); list.push(doc.addObject(a)); doc.findPage(0).put("Annots", list);
+  const out = new mupdf.PDFDocument(run(doc.saveToBuffer("").asUint8Array().slice()).bytes), c = out.findPage(0).get("Annots").get(0).get("C");
+  check("comment box without an appearance turns dark", c.isArray() && c.get(0).asNumber() < 0.4, c.toString());
+}
+// DOCX: a black highlight with white text stays as it is, a coloured underline is readable, and a file
+// without settings and styles gets both (page colour shown, plain text light)
+{
+  const enc = new TextEncoder(), dec = new TextDecoder(), W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  const files = {
+    "[Content_Types].xml": enc.encode('<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>'),
+    "word/document.xml": enc.encode(`<w:document ${W}><w:body><w:p><w:r><w:rPr><w:color w:val="FFFFFF"/><w:highlight w:val="black"/></w:rPr><w:t>a</w:t></w:r><w:r><w:rPr><w:u w:val="single" w:color="000000"/></w:rPr><w:t>b</w:t></w:r></w:p></w:body></w:document>`),
+  };
+  const got = fflate.unzipSync(convertDocx(mupdf, fflate, fflate.zipSync(files), { theme }).bytes), doc = dec.decode(got["word/document.xml"]);
+  check("docx black highlight with white text is kept", /w:fill="000000"/.test(doc) && /<w:color w:val="FFFFFF"\/>/.test(doc), doc.match(/<w:rPr>.*?<\/w:rPr>/)?.[0]);
+  check("docx underline colour is readable", !/<w:u [^>]*w:color="000000"/.test(doc));
+  check("docx without settings and styles gets both", !!got["word/settings.xml"] && /displayBackgroundShape/.test(dec.decode(got["word/settings.xml"])) && /<w:color /.test(dec.decode(got["word/styles.xml"] ?? new Uint8Array())) && /settings\.xml/.test(dec.decode(got["word/_rels/document.xml.rels"] ?? new Uint8Array())));
+}
+
+// a PDF cut off inside its closing table (an interrupted download) is still converted
+{
+  const whole = makePdf([{ content: "BT /F1 40 Tf 0 g 30 120 Td (Hello) Tj ET" }]), tail = Buffer.from(whole).lastIndexOf("endobj");
+  const cut = whole.slice(0, tail + 6 + Math.floor((whole.length - tail - 6) / 2));
+  let out = null; try { out = run(cut); } catch { /* reported below */ }
+  check("PDF cut off at the end is converted", !!out && luma(pixel(out.bytes, 0, 10, 290)) < 60 && out.report.warnings.some((w) => /repaired/.test(w)));
+}
+// e-books: hsl() colours, every colour name, system colours and the colour attributes of old HTML;
+// spreadsheets: no style sheet at all, and formatted text without a colour inside a cell
+{
+  const enc = (s) => new TextEncoder().encode(s), txt = (z, n) => new TextDecoder().decode(fflate.unzipSync(z)[n] ?? new Uint8Array());
+  const conv = (files) => convertFile(mupdf, fflate, fflate.zipSync(files), { theme });
+  const epub = conv({ mimetype: enc("application/epub+zip"), "META-INF/container.xml": enc("<c/>"), "s.css": enc("p{color:hsl(0,0%,0%)} i{color:DarkSlateGray} b{color:windowtext;box-shadow:0 0 3px #000}"),
+    "a.xhtml": enc('<html><head><title>t</title></head><body text="#000000" link="#0000FF"><hr color="black"/><p>black</p></body></html>') });
+  const css = txt(epub.bytes, "s.css"), page = txt(epub.bytes, "a.xhtml");
+  check("epub: hsl, named and system colours change, a shadow does not", !/hsl|DarkSlateGray|windowtext/.test(css) && css.includes("3px #000"), css);
+  check("epub: body text and link attributes change, words do not", !page.includes('text="#000000"') && !page.includes('link="#0000FF"') && !page.includes('color="black"') && page.includes("<p>black</p>"), page.slice(-160));
+  const xlsx = conv({ "[Content_Types].xml": enc('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>'), "xl/workbook.xml": enc("<w/>"),
+    "xl/sharedStrings.xml": enc("<sst><si><r><rPr><b/></rPr><t>a</t></r></si></sst>"), "xl/worksheets/sheet1.xml": enc("<worksheet/>") });
+  check("xlsx without a style sheet gets a dark one", /<fgColor rgb="FF262626"\/>/.test(txt(xlsx.bytes, "xl/styles.xml")) && /styles\.xml/.test(txt(xlsx.bytes, "xl/_rels/workbook.xml.rels")) && /styles\+xml/.test(txt(xlsx.bytes, "[Content_Types].xml")));
+  check("xlsx formatted text without a colour is light", /<rPr><b\/><color rgb="FFF6F6F6"\/><\/rPr>/.test(txt(xlsx.bytes, "xl/sharedStrings.xml")), txt(xlsx.bytes, "xl/sharedStrings.xml"));
+}
+
+// pages chosen by the user: left out, turned, and an area kept as in the original
+{
+  const text = (s) => ({ content: `BT /F1 40 Tf 0 g 30 120 Td (${s}) Tj ET` });
+  const three = makePdf([text("One"), text("Two"), text("Three")]);
+  const out = run(three, { pageEdits: { 2: { remove: true }, 3: { rotate: 90 } } });
+  const d = mupdf.Document.openDocument(out.bytes, "application/pdf"), b = d.loadPage(1).getBounds();
+  check("a removed page is left out, a turned page is turned", d.countPages() === 2 && out.report.pages === 2 && d.loadPage(1).toStructuredText().asText().includes("Three") && Math.round(b[2] - b[0]) === 300 && luma(pixel(out.bytes, 1, 10, 10)) < 60);
+  let code = ""; try { run(three, { pageEdits: { 1: { remove: true }, 2: { remove: true }, 3: { remove: true } } }); } catch (e) { code = e.code; }
+  check("removing every page is refused", code === "no-pages", code);
+  const kept = run(makePdf([{ content: "1 0 0 rg 0 150 150 150 re f" }]), { pageEdits: { 1: { keep: [[0, 0, 0.5, 0.5]] } } }).bytes;
+  check("a kept area stays as in the original, the rest turns dark", luma(pixel(kept, 0, 290, 10)) < 60 && pixel(kept, 0, 75, 225)[0] > 240 && pixel(kept, 0, 75, 225)[1] < 20, String(pixel(kept, 0, 75, 225)));
+}
+// the way back: a dark PDF becomes light again, a light page is left alone
+{
+  const dark = run(makePdf([{ content: "BT /F1 40 Tf 0 g 30 120 Td (Hello) Tj ET" }])).bytes;
+  const light = run(dark, { direction: "light" });
+  check("a dark page is made light", luma(pixel(light.bytes, 0, 10, 290)) > 235 && light.report.light === true && /light/.test(light.report.pageReports[0].type), String(pixel(light.bytes, 0, 10, 290)));
+  const same = run(makePdf([{ content: "BT /F1 40 Tf 0 g 30 120 Td (Hello) Tj ET" }]), { direction: "light" });
+  check("a light page stays as it is when made light", luma(pixel(same.bytes, 0, 10, 290)) > 235 && /kept/.test(same.report.pageReports[0].type));
+  let code = ""; try { convertFile(mupdf, fflate, fflate.zipSync({ "word/document.xml": new Uint8Array(1) }), { theme, direction: "light", fileName: "a.docx" }); } catch (e) { code = e.code; }
+  check("only PDFs can be made light", code === "unsupported", code);
+}
+// light themes, text files and merging
+{
+  const sepia = THEMES.find((t) => t.id === "sepia"), page = convertPdf(mupdf, makePdf([{ content: "BT /F1 40 Tf 0 g 30 120 Td (Hello) Tj ET" }]), { theme: { bg: sepia.bg, text: sepia.text } }).bytes;
+  const px = pixel(page, 0, 10, 290), want = hexToRgb(sepia.bg);
+  check("a light theme gives its paper colour", px.every((v, i) => Math.abs(v - want[i] * (want[i] <= 1 ? 255 : 1)) < 6), String(px));
+  const enc = (s) => new TextEncoder().encode(s), dec = (b) => new TextDecoder().decode(b);
+  const md = convertFile(mupdf, fflate, enc("# Title\n\nSome **bold** text and বাংলা.\n\n- one\n- two\n\n<script>alert(1)</script>"), { theme, fileName: "notes.md" });
+  const html = dec(md.bytes);
+  check("Markdown becomes a dark web page", md.kind === "html" && /<h1[^>]*>Title<\/h1>/.test(html) && /<strong>bold<\/strong>/.test(html) && html.includes("বাংলা") && /<li>one<\/li>/.test(html) && !/<script>alert/.test(html) && html.toLowerCase().includes(theme.bg.toLowerCase()), html.slice(0, 200));
+  const txt = dec(convertFile(mupdf, fflate, enc("a < b\nsecond line"), { theme, fileName: "a.txt" }).bytes);
+  check("plain text keeps its lines and signs", txt.includes("a &lt; b") && txt.includes("second line"));
+  const web = dec(convertFile(mupdf, fflate, enc('<html><body bgcolor="#FFFFFF"><p style="color:#000000">Hi</p></body></html>'), { theme, fileName: "p.html" }).bytes);
+  check("a web page is recoloured", !/#000000|#FFFFFF/i.test(web) && web.includes("Hi"), web.slice(0, 300));
+  const one = run(makePdf([{ content: "0 g 10 10 50 50 re f" }, { content: "0 g 10 10 50 50 re f" }])).bytes;
+  const png = (() => { const p = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 40, 20], false); p.clear(30); const b = p.asPNG(); p.destroy(); return b; })();
+  const merged = mergeToPdf(mupdf, [{ bytes: one, kind: "pdf", name: "first.pdf" }, { bytes: png, kind: "png", name: "picture.png" }], {});
+  const m = mupdf.Document.openDocument(merged.bytes, "application/pdf"), marks = m.loadOutline() ?? [];
+  check("files merge into one PDF with a bookmark each", m.countPages() === 3 && merged.pages === 3 && marks.length === 2 && marks[1].title === "picture.png", JSON.stringify(marks.map((o) => o.title)));
 }
 
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");

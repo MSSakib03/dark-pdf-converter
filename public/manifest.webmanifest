@@ -1,7 +1,7 @@
 {
   "name": "Dark PDF Converter",
   "short_name": "Dark PDF",
-  "description": "Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB and image files to Dark Mode. Free, private, runs entirely in your browser.",
+  "description": "Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB, text and image files to Dark Mode. Free, private, runs entirely in your browser.",
   "id": "./",
   "lang": "en",
   "dir": "ltr",
@@ -62,8 +62,83 @@
         "image/jpeg": [
           ".jpg",
           ".jpeg"
+        ],
+        "text/plain": [
+          ".txt"
+        ],
+        "text/markdown": [
+          ".md",
+          ".markdown"
+        ],
+        "text/html": [
+          ".html",
+          ".htm"
+        ],
+        "image/webp": [
+          ".webp"
+        ],
+        "image/avif": [
+          ".avif"
+        ],
+        "image/gif": [
+          ".gif"
+        ],
+        "image/bmp": [
+          ".bmp"
+        ],
+        "image/heic": [
+          ".heic",
+          ".heif"
         ]
       }
     }
-  ]
+  ],
+  "share_target": {
+    "action": "./share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [
+        {
+          "name": "files",
+          "accept": [
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/epub+zip",
+            "image/png",
+            "image/jpeg",
+            "text/plain",
+            "text/markdown",
+            "text/html",
+            "image/webp",
+            "image/avif",
+            "image/gif",
+            "image/bmp",
+            "image/heic",
+            ".pdf",
+            ".docx",
+            ".pptx",
+            ".xlsx",
+            ".epub",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".txt",
+            ".md",
+            ".markdown",
+            ".html",
+            ".htm",
+            ".webp",
+            ".avif",
+            ".gif",
+            ".bmp",
+            ".heic",
+            ".heif"
+          ]
+        }
+      ]
+    }
+  }
 }

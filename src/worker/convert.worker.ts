@@ -3,6 +3,7 @@ import * as mupdf from "mupdf";
 import * as fflate from "fflate";
 import { convertFile } from "../engine/convert.js";
 import { addTextLayers } from "../engine/ocr.js";
+import { mergeToPdf } from "../engine/merge.js";
 import type { ToConvertWorker, FromConvertWorker, ConversionReport, FileKind } from "../lib/protocol";
 
 const post = (msg: FromConvertWorker, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
@@ -18,6 +19,11 @@ self.onmessage = (ev: MessageEvent<ToConvertWorker>) => {
       const result = convertFile(mupdf, fflate, new Uint8Array(msg.bytes), { ...msg.options, onProgress }) as { kind: FileKind; bytes: Uint8Array; report: ConversionReport };
       const out = own(result.bytes);
       post({ type: "done", jobId, kind: result.kind, output: out, report: result.report }, [out]);
+    } else if (msg.type === "merge") {
+      const onProgress = (p: { page: number; total: number; stage: string }) => post({ type: "progress", jobId, ...p });
+      const merged = mergeToPdf(mupdf, msg.parts.map((p) => ({ ...p, bytes: new Uint8Array(p.bytes) })), { ...msg.options, onProgress }) as { bytes: Uint8Array };
+      const out = own(merged.bytes);
+      post({ type: "done", jobId, kind: "pdf", output: out }, [out]);
     } else if (msg.type === "add-text") {
       const out = own(addTextLayers(mupdf, new Uint8Array(msg.bytes), msg.layers, msg.options));
       post({ type: "done", jobId, kind: "pdf", output: out }, [out]);

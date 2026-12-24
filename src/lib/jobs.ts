@@ -1,5 +1,5 @@
 // The files in the list and what is known about them.
-import type { ConversionReport, FileKind, PageMode } from "./protocol";
+import type { ConversionReport, FileKind, PageEdits, PageMode } from "./protocol";
 import type { Progress } from "./workers";
 
 export type Status = "queued" | "converting" | "done" | "error" | "password";
@@ -13,8 +13,10 @@ export interface Job {
   result?: ConvertResult;
   resultKey?: string; // the settings the result was made with
   error?: string;
+  errorKey?: string; // the settings it failed with: not tried again by itself until they change
   password?: string;
   pageModes?: Record<number, PageMode>; // 1-based page -> manual mode
+  pageEdits?: PageEdits; // 1-based page -> removed, turned, areas kept
   downloaded?: boolean; // the current result was saved (no "leave page?" warning for it)
   stored?: boolean; // the current result survives a reload (see store.ts)
 }
@@ -24,15 +26,30 @@ export const MIME: Record<FileKind, string> = {
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  epub: "application/epub+zip", png: "image/png", jpg: "image/jpeg",
+  epub: "application/epub+zip", png: "image/png", jpg: "image/jpeg", html: "text/html",
 };
-const EXTENSION = /\.(pdf|docx|pptx|xlsx|epub|png|jpe?g)$/i;
-export const ACCEPT = [".pdf,.docx,.pptx,.xlsx,.epub,.png,.jpg,.jpeg", ...Object.values(MIME)].join(",");
-export const isSupported = (name: string) => EXTENSION.test(name);
-export const kindOf = (f: File) => (EXTENSION.exec(f.name)?.[1].toLowerCase().replace("jpeg", "jpg") ?? "pdf") as FileKind;
+const EXTENSION = /\.(pdf|docx|pptx|xlsx|epub|png|jpe?g|txt|text|md|markdown|html?|xhtml)$/i;
+/** Pictures the browser can open but the engine cannot: they are turned into PNG when they are added. */
+export const OTHER_PICTURE = /\.(webp|avif|gif|bmp|heic|heif)$/i;
+export const ACCEPT = [".pdf,.docx,.pptx,.xlsx,.epub,.png,.jpg,.jpeg,.txt,.md,.markdown,.html,.htm,.webp,.avif,.gif,.bmp,.heic,.heif", ...Object.values(MIME), "text/plain,text/markdown,image/webp,image/avif,image/gif,image/bmp,image/heic,image/heif"].join(",");
+export const isSupported = (name: string) => EXTENSION.test(name) || OTHER_PICTURE.test(name);
+export const kindOf = (f: File) => { const e = EXTENSION.exec(f.name)?.[1].toLowerCase() ?? "pdf"; return (/^(txt|text|md|markdown|html?|xhtml)$/.test(e) ? "html" : e.replace("jpeg", "jpg")) as FileKind; };
+
+/** A WebP, AVIF, GIF, BMP or HEIC picture as a PNG file, decoded by the browser. Rejects when it cannot. */
+export async function toPng(file: File): Promise<File> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
+    const blob = await new Promise<Blob | null>((ok) => canvas.toBlob(ok, "image/png"));
+    if (!blob) throw new Error("no picture");
+    return new File([blob], file.name.replace(OTHER_PICTURE, "") + ".png", { type: "image/png", lastModified: file.lastModified });
+  } finally { bitmap.close(); }
+}
 /** Kinds whose pages can be drawn in the preview (Word documents are drawn in another way). */
 export const hasPages = (k: FileKind) => k === "pdf" || k === "epub" || k === "png" || k === "jpg";
-export const outName = (f: File, kind: FileKind) => f.name.replace(EXTENSION, "") + `-dark.${kind}`;
+export const outName = (f: File, kind: FileKind, light = false) => f.name.replace(EXTENSION, "") + `-${light ? "light" : "dark"}.${kind}`;
 export const fmtSize = (b: number) => (b < 1024 * 1024 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
 
 let seq = 0;
