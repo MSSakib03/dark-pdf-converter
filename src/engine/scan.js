@@ -75,14 +75,17 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
 
   // --- normalise (into a scratch RGB buffer at full resolution) ---
   const norm = new Uint8ClampedArray(w * h * 3);
+  const X0 = new Int32Array(w), X1 = new Int32Array(w), TX = new Float64Array(w);
+  for (let x = 0; x < w; x++) { const fx = clamp((x + 0.5) / B - 0.5, 0, pm.W - 1); X0[x] = (fx | 0) * 3; X1[x] = Math.min(pm.W - 1, (fx | 0) + 1) * 3; TX[x] = fx - (fx | 0); }
   for (let y = 0; y < h; y++) {
     const fy = clamp((y + 0.5) / B - 0.5, 0, pm.H - 1), y0 = fy | 0, y1 = Math.min(pm.H - 1, y0 + 1), ty = fy - y0;
+    const m = pm.map, r0 = y0 * pm.W * 3, r1 = y1 * pm.W * 3;
     for (let x = 0; x < w; x++) {
-      const fx = clamp((x + 0.5) / B - 0.5, 0, pm.W - 1), x0 = fx | 0, x1 = Math.min(pm.W - 1, x0 + 1), tx = fx - x0;
+      const x0 = X0[x], x1 = X1[x], tx = TX[x];
       const i = (y * w + x) * nc, o = (y * w + x) * 3;
       for (let c = 0; c < 3; c++) {
-        const a = pm.map[(y0 * pm.W + x0) * 3 + c] * (1 - tx) + pm.map[(y0 * pm.W + x1) * 3 + c] * tx;
-        const b = pm.map[(y1 * pm.W + x0) * 3 + c] * (1 - tx) + pm.map[(y1 * pm.W + x1) * 3 + c] * tx;
+        const a = m[r0 + x0 + c] * (1 - tx) + m[r0 + x1 + c] * tx;
+        const b = m[r1 + x0 + c] * (1 - tx) + m[r1 + x1 + c] * tx;
         const p = a * (1 - ty) + b * ty;
         norm[o + c] = (px[i + c] / Math.max(24, p)) * 255;
       }
@@ -138,17 +141,28 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   // (dimmed). A rectangular photo on a text page is kept by itself and the text around it is converted.
   // Coloured cover: paper clearly tinted in a hue that ageing does not produce (yellow/brown 60-110 deg).
   const paperHue = ((Math.atan2(pb, pa) * 180) / Math.PI + 360) % 360;
-  const colouredCover = paperChroma > 0.08 || (paperChroma > 0.035 && (paperHue < 60 || paperHue > 110));
+  // The paper colour can come from a white label on the cover, so the pixels are counted as well.
+  let coloured = 0, seen = 0;
+  for (let y = 4; y < h; y += 9) for (let x = 4; x < w; x += 9, seen++) {
+    const i = (y * w + x) * nc, [, a, b] = rgbToOklab([px[i] / 255, px[i + 1] / 255, px[i + 2] / 255]);
+    const hue = ((Math.atan2(b, a) * 180) / Math.PI + 360) % 360;
+    if (Math.hypot(a, b) > 0.05 && (hue < 60 || hue > 110)) coloured++;
+  }
+  const colouredCover = coloured > seen * 0.3 || paperChroma > 0.08 || (paperChroma > 0.035 && (paperHue < 60 || paperHue > 110));
   const picturePage = photoFrac >= (opts.picturePageFrac ?? 0.5) || irregular / (BW * BH) >= 0.12 || colouredCover;
-  if (picturePage) {
+  // Photo plates: several photos with captions on white paper. The photos are kept, the paper turns dark.
+  // Pale photos are only partly found above, so every page with a large photo is looked at this way.
+  const plate = (picturePage || photoFrac >= 0.12) && !colouredCover ? platePhotos(px, w, h, nc, pm) : null;
+  if (picturePage && !plate) {
     const dimP = opts.pictureDim ?? 0.85;
     for (let k = 0; k < w * h; k++) { const i = k * nc; px[i] *= dimP; px[i + 1] *= dimP; px[i + 2] *= dimP; }
     return { paper: paper.map((v) => +v.toFixed(3)), paperL: +pL.toFixed(3), photoFrac: +photoFrac.toFixed(3), picturePage: true };
   }
   // rectangular photos get their exact outline, other shapes a soft mask
+  if (plate) { rects.length = 0; photoBlk.fill(0); }
   const photos = rects.map((q) => exactRect(q, px, w, h, nc, fB, (0.2126 * paper[0] + 0.7152 * paper[1] + 0.0722 * paper[2]) * 255));
   for (const q of rects) for (let y = q.y0; y <= q.y1; y++) for (let x = q.x0; x <= q.x1; x++) photoBlk[y * BW + x] = 0;
-  const photoSoft = irregular > 0 ? blur(photoBlk, BW, BH, 1) : null;
+  const photoSoft = irregular > 0 && !plate ? blur(photoBlk, BW, BH, 1) : null;
 
   // --- local paper tint (coloured covers keep a dark version of their colour) ---
   const tintMap = new Float32Array(pm.W * pm.H * 3); // additive shift relative to theme bg (0..255)
@@ -179,12 +193,19 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
     return Math.max(dark, sat * satGain);
   };
   const A = new Uint8Array(w * h);
-  for (let k = 0; k < w * h; k++) A[k] = Math.round(smooth(lo, hi, inkness(k * 3)) * 255);
+  for (let k = 0; k < w * h; k++) { const v = inkness(k * 3); if (v > lo) A[k] = Math.round(smooth(lo, hi, v) * 255); }
   const removed = despeckle(A, w, h, opts);
 
+  // most of a page is plain paper: its colour is looked up once
+  const ground = [0, 0, 0];
+  lutApply(lut, 255, 255, 255, ground, 0);
+  const plain = !anyTint && !photoSoft && !plate;
   for (let y = 0; y < h; y++) {
+    const inRow = photos.some((q) => y >= q.y0 && y <= q.y1);
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * nc, o = (y * w + x) * 3;
+      if (plate && plate[y * w + x]) { px[i] *= dim; px[i + 1] *= dim; px[i + 2] *= dim; continue; }
+      if (plain && !inRow && A[y * w + x] === 0) { px[i] = ground[0]; px[i + 1] = ground[1]; px[i + 2] = ground[2]; continue; }
       let r = norm[o], g = norm[o + 1], b = norm[o + 2];
       const dark = inkness(o);
       const alpha = A[y * w + x] / 255;
@@ -201,11 +222,11 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
         const a = bilinear(photoSoft, BW, BH, Math.min(BW - 1, x / fB), Math.min(BH - 1, y / fB));
         if (a > 0) { tmp[0] = tmp[0] * (1 - a) + px[i] * dim * a; tmp[1] = tmp[1] * (1 - a) + px[i + 1] * dim * a; tmp[2] = tmp[2] * (1 - a) + px[i + 2] * dim * a; }
       }
-      if (photos.length && photos.some((q) => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1)) { tmp[0] = px[i] * dim; tmp[1] = px[i + 1] * dim; tmp[2] = px[i + 2] * dim; }
+      if (inRow && photos.some((q) => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1)) { tmp[0] = px[i] * dim; tmp[1] = px[i + 1] * dim; tmp[2] = px[i + 2] * dim; }
       px[i] = tmp[0]; px[i + 1] = tmp[1]; px[i + 2] = tmp[2];
     }
   }
-  return { paper: paper.map((v) => +v.toFixed(3)), paperL: +pL.toFixed(3), paperChroma: +paperChroma.toFixed(3), photoFrac: +photoFrac.toFixed(3), block: B, tinted: anyTint, specksRemoved: removed };
+  return { paper: paper.map((v) => +v.toFixed(3)), paperL: +pL.toFixed(3), paperChroma: +paperChroma.toFixed(3), photoFrac: +photoFrac.toFixed(3), plate: !!plate, block: B, tinted: anyTint, specksRemoved: removed };
 }
 
 /**
@@ -258,16 +279,21 @@ function despeckle(A, w, h, opts = {}) {
 /**
  * Pale photos (faded halftones, washed-out prints): areas where even the brightest pixels of a block
  * are clearly darker than the page's paper. Not photos: shadows along a page edge (book gutter) and
- * stains, which show ordinary text on evenly darker paper.
+ * stains, which are smooth or show ordinary text on evenly darker paper.
  */
 function fadedPhotos(px, w, h, nc, fB, BW, BH, paperY) {
-  const cand = new Uint8Array(BW * BH), texty = new Uint8Array(BW * BH), mean = new Float32Array(BW * BH);
+  const cand = new Uint8Array(BW * BH), texty = new Uint8Array(BW * BH), calm = new Uint8Array(BW * BH), mean = new Float32Array(BW * BH);
   const hist = new Uint32Array(256);
   for (let by = 0; by < BH; by++) for (let bx = 0; bx < BW; bx++) {
     const x1 = Math.min(w, (bx + 1) * fB), y1 = Math.min(h, (by + 1) * fB), j = by * BW + bx;
     hist.fill(0);
-    let n = 0, sum = 0;
-    for (let y = by * fB; y < y1; y += 2) for (let x = bx * fB; x < x1; x += 2) { const i = (y * w + x) * nc, Y = (px[i] * 54 + px[i + 1] * 183 + px[i + 2] * 19) >> 8; hist[Y]++; sum += Y; n++; }
+    let n = 0, sum = 0, grain = 0;
+    for (let y = by * fB; y < y1; y += 2) for (let x = bx * fB; x < x1; x += 2) {
+      const i = (y * w + x) * nc, Y = (px[i] * 54 + px[i + 1] * 183 + px[i + 2] * 19) >> 8;
+      hist[Y]++; sum += Y; n++;
+      if (x > 1 && y > 1 && x < w - 2 && y < h - 2) grain += Math.abs(4 * px[i + 1] - px[i + 1 - 2 * nc] - px[i + 1 + 2 * nc] - px[i + 1 - 2 * w * nc] - px[i + 1 + 2 * w * nc]) / 4;
+    }
+    calm[j] = grain < n * 1.6 ? 1 : 0;
     let acc = 0, bright = 255;
     for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= n * 0.08) { bright = v; break; } }
     let ink = 0, ground = 0;
@@ -283,13 +309,152 @@ function fadedPhotos(px, w, h, nc, fB, BW, BH, paperY) {
     if (c.members.length < Math.max(6, (BW * BH) / 50)) continue;
     const cw = c.x1 - c.x0 + 1, ch = c.y1 - c.y0 + 1;
     const edge = ((c.x0 === 0 || c.x1 === BW - 1) && ch > BH * 0.5) || ((c.y0 === 0 || c.y1 === BH - 1) && cw > BW * 0.5);
-    let text = 0, s = 0, s2 = 0;
-    for (const j of c.members) { text += texty[j]; s += mean[j]; s2 += mean[j] * mean[j]; }
+    const border = c.x0 === 0 || c.y0 === 0 || c.x1 === BW - 1 || c.y1 === BH - 1;
+    let text = 0, s = 0, s2 = 0, smoothN = 0;
+    for (const j of c.members) { text += texty[j]; smoothN += calm[j]; s += mean[j]; s2 += mean[j] * mean[j]; }
     const k = c.members.length, sd = Math.sqrt(Math.max(0, s2 / k - (s / k) ** 2));
-    if (edge || text > k * 0.3 || sd < 0.025 || k < cw * ch * 0.6) continue;
+    if (edge || text > k * 0.3 || sd < 0.025 || k < cw * ch * 0.6 || (border && smoothN > k * 0.6)) continue; // the last: a darkened corner of the paper
     for (const j of c.members) out[j] = 1;
   }
   return out;
+}
+
+/**
+ * Photos of a plate page as a pixel mask, or null when no clear paper is left around them (covers, full-page
+ * pictures). A sky can be as light as the paper, but it is printed: its halftone has a fine texture that
+ * blank paper does not have. Photos are often slightly turned, so four straight sides are fitted to each.
+ */
+function platePhotos(px, w, h, nc, pm) {
+  const lum = [];
+  for (let j = 0; j < pm.W * pm.H; j++) lum.push(54 * pm.map[j * 3] + 183 * pm.map[j * 3 + 1] + 19 * pm.map[j * 3 + 2]);
+  const paperY = lum.sort((p, q) => p - q)[Math.floor(lum.length * 0.9)];
+
+  const g = Math.max(4, Math.round(Math.max(w, h) / 280)), W = Math.floor(w / g), H = Math.floor(h / g);
+  const mean = new Float32Array(W * H), tex = new Float32Array(W * H);
+  const Y = new Int32Array(w * h);
+  for (let k = 0, i = 0; k < w * h; k++, i += nc) Y[k] = 54 * px[i] + 183 * px[i + 1] + 19 * px[i + 2];
+  for (let by = 0; by < H; by++) for (let bx = 0; bx < W; bx++) {
+    let sum = 0, t = 0;
+    for (let y = by * g; y < by * g + g; y++) for (let x = bx * g; x < bx * g + g; x++) {
+      const k = y * w + x;
+      sum += Y[k];
+      if (x > 1 && y > 1 && x < w - 2 && y < h - 2) t += Math.abs(4 * Y[k] - Y[k - 2] - Y[k + 2] - Y[k - 2 * w] - Y[k + 2 * w]);
+    }
+    mean[by * W + bx] = sum / (g * g); tex[by * W + bx] = t / (g * g * 1024);
+  }
+  const calm = Math.max(1.6, 2.5 * tex.slice().sort()[Math.floor(W * H * 0.1)]);
+  const printed = new Uint8Array(W * H);
+  for (let j = 0; j < W * H; j++) printed[j] = mean[j] < paperY * 0.84 || tex[j] > calm ? 1 : 0;
+  const joined = I.morph(I.morph(printed, W, H, 2, "max"), W, H, 2, "min");
+  // captions, stamps, scratches and the dark edge of the scan are thin: without them the photos come apart
+  const tight = I.morph(I.morph(printed, W, H, 1, "max"), W, H, 1, "min");
+  const solid = I.morph(I.morph(tight, W, H, 3, "min"), W, H, 3, "max");
+  const sum = new Int32Array((W + 1) * (H + 1)); // printed cells above and left of a point
+  for (let y = 0; y < H; y++) for (let x = 0, row = 0; x < W; x++) { row += joined[y * W + x]; sum[(y + 1) * (W + 1) + x + 1] = sum[y * (W + 1) + x + 1] + row; }
+  const fill = (q) => (sum[(q.y1 + 1) * (W + 1) + q.x1 + 1] - sum[q.y0 * (W + 1) + q.x1 + 1] - sum[(q.y1 + 1) * (W + 1) + q.x0] + sum[q.y0 * (W + 1) + q.x0]) / ((q.x1 - q.x0 + 1) * (q.y1 - q.y0 + 1));
+  // share of printed cells in four rows (or columns) of a rectangle; the scan often has a dark border
+  const cover = (v, step, from, to, vertical) => {
+    let n = 0, all = 0;
+    const a = Math.max(from, 4), b = Math.min(to, (vertical ? H : W) - 5), last = vertical ? W : H;
+    for (let s = 0; s < 4; s++) for (let k = a, u = v + s * step; k <= b && u >= 0 && u < last; k++, all++) n += printed[vertical ? k * W + u : u * W + k];
+    return all ? n / all : 0;
+  };
+  const lane = (q) => { // where blank paper runs right through it
+    for (const vertical of [false, true]) {
+      const [a, b, from, to] = vertical ? [q.x0, q.x1, q.y0, q.y1] : [q.y0, q.y1, q.x0, q.x1];
+      for (let v = a + 4; v <= b - 7; v++) if (cover(v, 1, from, to, vertical) < 0.02) return { vertical, v };
+    }
+    return null;
+  };
+  const parts = components(solid, W, H);
+  // photos joined by the dark border of the scan
+  for (let i = 0; i < parts.length; i++) {
+    const cut = parts[i].members.length > 60 && lane(parts[i]);
+    if (!cut) continue;
+    const half = [[], []];
+    for (const j of parts[i].members) half[(cut.vertical ? j % W : (j / W) | 0) < cut.v + 2 ? 0 : 1].push(j);
+    const boxed = half.filter((m) => m.length).map((members) => {
+      const q = { members, x0: W, y0: H, x1: 0, y1: 0 };
+      for (const j of members) { const x = j % W, y = (j / W) | 0; q.x0 = Math.min(q.x0, x); q.x1 = Math.max(q.x1, x); q.y0 = Math.min(q.y0, y); q.y1 = Math.max(q.y1, y); }
+      return q;
+    });
+    if (boxed.length < 2) continue;
+    parts.splice(i--, 1, ...boxed);
+  }
+  // white areas can cut a photo into pieces: neighbours that fill a common rectangle belong together
+  for (let again = true; again;) {
+    again = false;
+    for (let i = 0; i < parts.length && !again; i++) for (let k = i + 1; k < parts.length; k++) {
+      const p = parts[i], q = parts[k];
+      if (Math.max(p.x0, q.x0) - Math.min(p.x1, q.x1) > 8 || Math.max(p.y0, q.y0) - Math.min(p.y1, q.y1) > 8) continue;
+      const u = { x0: Math.min(p.x0, q.x0), y0: Math.min(p.y0, q.y0), x1: Math.max(p.x1, q.x1), y1: Math.max(p.y1, q.y1) };
+      if (fill(u) < 0.72 || lane(u)) continue;
+      for (const j of q.members) p.members.push(j);
+      Object.assign(p, u);
+      parts.splice(k, 1);
+      again = true;
+      break;
+    }
+  }
+
+  const out = new Uint8Array(w * h);
+  let area = 0;
+  for (const c of parts) {
+    const cw = c.x1 - c.x0 + 1, ch = c.y1 - c.y0 + 1;
+    if (cw < W * 0.08 || ch < H * 0.06 || c.members.length < W * H * 0.008 || c.members.length < cw * ch * 0.2) continue;
+    // No straight edge there: a pale sky or a white wall. Its few printed dots, or the frame line, lead to
+    // the real edge; the paper outside has none.
+    let weak = 0;
+    const edge = (vertical, far) => {
+      const line = side(c, W, vertical, far);
+      if (line) return line;
+      weak++;
+      const [from, to, last] = vertical ? [c.y0, c.y1, W - 1] : [c.x0, c.x1, H - 1], step = far ? 1 : -1;
+      let v = vertical ? (far ? c.x1 : c.x0) : far ? c.y1 : c.y0;
+      // a stamp on the paper that touches the photo: the edge is where the print suddenly fills the whole width
+      const row = (u) => { let n = 0; for (let k = from; k <= to; k++) n += printed[vertical ? k * W + u : u * W + k]; return n / (to - from + 1); };
+      for (let s = 2, u = v - 2 * step; s < (vertical ? cw : ch) * 0.25; s++, u -= step) if (row(u) >= 0.7 && row(u + step) < 0.4 && row(u + 2 * step) < 0.4) return () => u;
+      while (v + step >= 0 && v + step <= last && cover(v + step, step, from, to, vertical) >= 0.02) v += step;
+      return () => v;
+    };
+    const top = edge(false, false), bottom = edge(false, true), left = edge(true, false), right = edge(true, true);
+    if (weak > 1 && cw * ch < W * H * 0.06 && c.members.length < cw * ch * 0.65) continue; // a library stamp
+    const along = (line, a, b, least) => Math[least ? "min" : "max"](line(a), line(b));
+    const x0 = Math.max(0, Math.floor((along(left, c.y0, c.y1, true) - 1) * g)), x1 = Math.min(w, Math.ceil((along(right, c.y0, c.y1) + 3) * g));
+    const y0 = Math.max(0, Math.floor((along(top, c.x0, c.x1, true) - 1) * g)), y1 = Math.min(h, Math.ceil((along(bottom, c.x0, c.x1) + 3) * g));
+    // the grid leaves out the last pixels of the page
+    const X = (x) => (x + g >= W * g ? W - 0.5 : x / g), V = (y) => (y + g >= H * g ? H - 0.5 : y / g);
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const u = X(x), v = V(y);
+      if (v < top(u) || v > bottom(u) + 1 || u < left(v) || u > right(v) + 1 || out[y * w + x]) continue;
+      out[y * w + x] = 1; area++;
+    }
+  }
+  return area > 0 && area < w * h * 0.97 ? out : null;
+}
+
+/**
+ * One side of a photo as a line (in grid cells): the slope and position on which most of the outermost cells lie.
+ * What sticks out, such as a stamp across the edge, or is missing, such as a white sky, has no influence.
+ * Returns null when there is no such line.
+ */
+function side(c, W, vertical, far) {
+  const edge = new Map();
+  for (const j of c.members) {
+    const x = j % W, y = (j / W) | 0, k = vertical ? y : x, v = vertical ? x : y, e = edge.get(k);
+    if (e === undefined || (far ? v > e : v < e)) edge.set(k, v);
+  }
+  const pts = [...edge];
+  let best = -1, slope = 0, pos = 0;
+  for (let s = -12; s <= 12; s++) {
+    const m = s / 200, count = new Map();
+    for (const [k, v] of pts) { const p = Math.round(v - m * k); count.set(p, (count.get(p) ?? 0) + 1); }
+    for (const [p, n] of count) {
+      const near = n + (count.get(p - 1) ?? 0) * 0.6 + (count.get(p + 1) ?? 0) * 0.6 - Math.abs(s) * 0.002 * pts.length;
+      if (near > best) { best = near; slope = m; pos = p; }
+    }
+  }
+  return best < pts.length * 0.5 ? null : (k) => pos + slope * k;
 }
 
 /** 4-connected components of a mask with their bounding boxes. */

@@ -63,7 +63,7 @@ Run it without arguments to see all options. Theme ids: `word`, `amoled`, `deep-
 |---|---|
 | Digital PDF | Content-stream rewrite with graphics-state tracking. Colours are mapped in OKLab by role; text is contrast-checked against what is actually underneath it (shapes, images, gradients). Already-dark pages are left as they are. |
 | Images in PDFs | Classified as diagram / photo-on-paper / photo. Diagrams are remapped, paper backgrounds inside illustrations become dark, photos are kept. |
-| Scanned PDF | Paper and illumination map → normalisation → soft ink mask → theme colours. Coloured ink keeps its hue; covers and photo pages are kept. |
+| Scanned PDF | Paper and illumination map → normalisation → soft ink mask → theme colours. Coloured ink keeps its hue; covers and photos are kept, the paper around photos turns dark. |
 | PPTX | Theme colours with their tints are resolved, mapped by role and written as explicit colours. Slides and shapes that are dark by design stay. |
 | XLSX | Every cell style gets the dark background, readable text and faint grid lines; conditional formats and charts too. |
 | EPUB | Colours in style sheets and pages are remapped; the text still reflows. |
@@ -76,6 +76,7 @@ Development notes and measurements are in [DEVLOG.md](DEVLOG.md); a complete pro
 - Digital signatures become invalid after conversion (the content changes). A warning is shown next to the converted file.
 - DOCX → dark PDF is not done in the browser. Export a PDF from Word (File → Save as → PDF) and convert that PDF.
 - Very faint photos inside scanned text pages can still be missed; set such a page to *Keep*.
+- Flags and logos drawn as shapes are recoloured like other drawings (white parts turn dark); set such a page to *Keep*.
 - PPTX and XLSX have no preview. Old Office files (.doc, .ppt, .xls) and DRM-protected e-books are not supported.
 - Text recognition makes mistakes, more with poor scans, and does not read handwriting.
 - Results of password-protected PDFs are not kept after a refresh.

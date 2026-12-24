@@ -130,7 +130,8 @@ DEVLOG.md         development log with all measurements and decisions
   remapped; photos are kept. Detection uses border-connected paper, morphological opening and textured components.
 - **Scanned pages** (one image >= 85 % of the page, no visible text, paper not pure white): paper/illumination map ->
   normalisation -> ink alpha -> despeckle (small *and* pale components) -> theme LUT. Coloured ink keeps its hue.
-  Covers / photo pages (large photo area or coloured paper) are kept and dimmed.
+  Coloured covers and full-page pictures are kept and dimmed. On photo plates (`platePhotos`) the photos are
+  kept and the paper with its captions is converted; photos are told from paper by their halftone texture.
 - **DOCX:** colours in the XML are rewritten (runs, shading, borders, highlights, theme colours, DrawingML,
   page background) and embedded images are processed. Layout is untouched. DOCX -> dark PDF is not done in the browser
   (LibreOffice WASM is ~300 MB); users export a PDF from Word and convert that.
@@ -159,6 +160,9 @@ DEVLOG.md         development log with all measurements and decisions
 - Service worker lookups need `ignoreVary: true`: with a `Vary: Origin` server, modules loaded on demand (OCR, Word preview)
   were not found in the cache offline.
 - MuPDF's save options are one comma-separated string: a password with a comma would break it (rejected).
+- Design software flattens pages: text can be outlines, one path per paragraph, or a 1x1 image clipped to letters. A bounding box
+  says nothing about such paths; use `insideTest` / `coverage` in rewrite.js.
+- CMYK must go through MuPDF's profile (`cmykGrid`); the simple formula gives neon colours.
 - Never emit colour operators between path construction and the painting operator (Acrobat may reject it).
 
 ---
@@ -202,6 +206,7 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 - Very faint photos inside scanned *text* pages can be missed (users can set the page to Keep).
 - Very large scanned books may run out of memory on low-RAM phones.
 - PPTX/XLSX output was only checked on generated files, not in PowerPoint or Excel. No preview for them.
+- Vector flags and logos are recoloured like other drawings (white parts turn dark); set the page to Keep if this matters.
 - Unused originals stay in the file when a page shares its resources dictionary with forms, patterns or fonts.
 
 ---
