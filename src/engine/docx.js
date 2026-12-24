@@ -127,6 +127,8 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     // its colour, like a dark header row in Word's own dark mode; light fills turn dark
     xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${hex(mapper.mapSurface(hexToRgb("#" + v)))}"`; });
     xml = xml.replace(/(<w:(?:top|bottom|left|right|start|end|insideH|insideV|between|bar)\b[^>]*?\bw:color=")([0-9A-Fa-f]{6}|auto)"/g, (_, pre, v) => { stats.border++; return `${pre}${v === "auto" ? borderAuto : hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
+    // an underline with a colour of its own
+    xml = xml.replace(/(<w:u\b[^>]*?\bw:color=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => `${pre}${hex(mapper.mapText(hexToRgb("#" + v)))}"`);
     // Word 2010+ text effects (w14:textFill / textOutline) override w:color: they are text colours
     xml = xml.replace(/<w14:text(Fill|Outline)\b[\s\S]*?<\/w14:text\1>/g, (block) =>
       block.replace(/(<w14:srgbClr\s+w14:val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.color++; return `${pre}${hex(mapper.mapText(hexToRgb("#" + v)))}"`; }));
@@ -155,7 +157,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     if (hl && HIGHLIGHT[hl[1]] && !/<w:shd\b/.test(props)) {
       stats.highlight++;
       props = props.replace(hl[0], "");
-      props = insertBefore(props, AFTER_SHD, `<w:shd w:val="clear" w:color="auto" w:fill="${hex(mapper.mapPaint(hexToRgb("#" + HIGHLIGHT[hl[1]])))}"/>`);
+      props = insertBefore(props, AFTER_SHD, `<w:shd w:val="clear" w:color="auto" w:fill="${hex(mapper.mapSurface(hexToRgb("#" + HIGHLIGHT[hl[1]])))}"/>`);
     }
     const fill = /<w:shd\b[^>]*?\bw:fill="([0-9A-Fa-f]{6})"/.exec(props);
     if (!fill) return props;
@@ -203,6 +205,25 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
       if (mapper.link) xml = xml.replace(/<w:style\b[^>]*w:styleId="(?:Hyperlink|InternetLink)"[\s\S]*?<\/w:style>/g, (b) => b.replace(/<w:color\s+w:val="[0-9A-Fa-f]{6}"/, `<w:color w:val="${hex(mapper.link)}"`));
     }
     files[name] = enc.encode(xml);
+  }
+  // A document written by a small tool can lack these two parts. Without the settings Word does not show
+  // the page colour, and without the styles nothing gives plain text its light colour.
+  const NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"', HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  const addPart = (name, kind, xml) => {
+    if (name in files) return;
+    const typesXml = files["[Content_Types].xml"] ? dec.decode(files["[Content_Types].xml"]) : "";
+    if (!typesXml.includes("</Types>")) return;
+    files[name] = enc.encode(HEAD + xml);
+    files["[Content_Types].xml"] = enc.encode(typesXml.replace("</Types>", `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/></Types>`));
+    const relName = MAIN.replace(/([^/]+)$/, "_rels/$1.rels");
+    const relXml = files[relName] ? dec.decode(files[relName]) : HEAD + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+    let id = 1; while (relXml.includes(`Id="rIdDark${id}"`)) id++;
+    const rel = `<Relationship Id="rIdDark${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${kind}" Target="${name.replace(/^word\//, "")}"/>`;
+    files[relName] = enc.encode(/<Relationships\b[^>]*\/>/.test(relXml) ? relXml.replace(/<Relationships\b([^>]*)\/>/, `<Relationships$1>${rel}</Relationships>`) : relXml.replace("</Relationships>", rel + "</Relationships>"));
+  };
+  if (MAIN.startsWith("word/")) {
+    addPart("word/styles.xml", "styles", `<w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:color w:val="${textHex}"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>`);
+    addPart("word/settings.xml", "settings", `<w:settings ${NS}><w:displayBackgroundShape/></w:settings>`);
   }
   if (files["word/settings.xml"]) {
     let s = dec.decode(files["word/settings.xml"]);

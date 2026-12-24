@@ -74,9 +74,10 @@ export function adjustTheme(theme) {
   const shift = (hex, f) => { const [L, C, h] = rgbToOklch(hexToRgb(hex)); return rgbToHex(oklchToRgb(f(L), C, h)); };
   const bgL = rgbToOklab(hexToRgb(theme.bg))[0];
   // text never gets closer than about 4.5:1 to the background: it must stay readable
-  const lift = (L) => { const c = ct >= 0 ? L + (1 - L) * ct : L + (L - bgL) * 0.3 * ct; return clamp01(c + br * 0.12); };
-  const bg = shift(theme.bg, (L) => clamp01((ct >= 0 ? L * (1 - ct * 0.6) : L - ct * 0.06) + br * 0.12));
-  const readable = (hex) => (contrast(hexToRgb(hex), hexToRgb(bg)) >= 4.5 ? hex : shift(hex, () => Math.max(bgL + 0.52, 0.72)));
+  const light = bgL > 0.6; // a light theme: more contrast means darker text on lighter paper
+  const lift = (L) => { const c = ct >= 0 ? L + ((light ? 0 : 1) - L) * ct : L + (L - bgL) * 0.3 * ct; return clamp01(c + br * 0.12); };
+  const bg = shift(theme.bg, (L) => clamp01((light ? (ct >= 0 ? L + (1 - L) * ct * 0.6 : L + ct * 0.06) : ct >= 0 ? L * (1 - ct * 0.6) : L - ct * 0.06) + br * 0.12));
+  const readable = (hex) => (contrast(hexToRgb(hex), hexToRgb(bg)) >= 4.5 ? hex : shift(hex, () => (light ? Math.min(bgL - 0.52, 0.3) : Math.max(bgL + 0.52, 0.72))));
   const out = { ...theme, bg, text: readable(shift(theme.text, lift)), brightness: 0, contrast: 0 };
   if (theme.link) out.link = readable(shift(theme.link, (L) => clamp01(L + br * 0.12)));
   return out;
@@ -144,7 +145,9 @@ export function createMapper(theme, opts = {}) {
     let r = cache.get(key);
     if (!r) {
       const base = mapPaint(rgb);
-      r = ensureContrast(base, backdrop ?? bg);
+const on = backdrop ?? bg;
+      // on a box that keeps a bright colour (a yellow marker) the designed colour reads best: black stays black
+      r = contrast(base, on) < minTextContrast && contrast(rgb, on) >= minTextContrast ? rgb : ensureContrast(base, on);
       cache.set(key, r);
     }
     return r;

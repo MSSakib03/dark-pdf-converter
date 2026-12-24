@@ -137,6 +137,16 @@ export function convertAnnotations(pobj, env) {
         })));
       }
     }
+// colours a viewer draws with when there is no appearance stream (or when it makes a new one):
+    // the box of a FreeText comment, the outline and the inside of a shape
+    const shape = !ap.isDictionary() && ["Square", "Circle", "Line", "Polygon", "PolyLine", "Ink"].includes(sub);
+    for (const [key, map] of [["C", sub === "FreeText" ? mapper.mapSurface : shape ? mapper.mapPaint : null], ["IC", sub === "FreeText" || shape ? mapper.mapSurface : null]]) {
+      const rgb = map && arrayRgb(a.get(key));
+      if (!rgb) continue;
+      const arr = doc.newArray();
+      map(rgb).forEach((v) => arr.push(v));
+      a.put(key, arr);
+    }
     const mk = a.get("MK");
     if (mk.isDictionary()) {
       const nmk = copyDict(doc, mk);

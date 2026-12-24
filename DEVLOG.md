@@ -381,6 +381,70 @@ Found and fixed:
 
 Every page was compared by machine: cells with strong contrast in the original and none in the copy are reported.
 
+## UI audit
+
+Used every flow in the browser at phone, tablet and desktop width with files of every format.
+
+- **Phone:** the preview was below all settings, about three screens away from the theme it shows. Order is now files, preview, settings.
+- **After converting** the main button was a disabled "All converted". It now downloads the file, or all of them as a ZIP.
+- **Failed files** were tried again on every Convert and counted in "Convert 2 files". They are now tried again only when the settings change or with "Try again" on the file.
+- A file that is already in the list is not added twice.
+- Files dragged over the page show where they can be dropped (anywhere).
+- "Reset all settings" (saved themes are kept).
+- The tab title says when a conversion finished in the background.
+- More than six files: the list scrolls by itself, so the Convert button stays near.
+- Smaller things: search bar on phones, 36 px touch targets, "slides" for presentations, the Word preview no longer says a damaged file can still be converted.
+
+## Engine audit with built files
+
+About a hundred small hand-built PDFs, one per feature (text render modes, CMYK, Separation, DeviceN, Indexed, Lab,
+ICC, blend modes, soft masks, all shading types, stencil and indexed images, nested forms, page boxes, rotation,
+UserUnit, split content streams), a file with every kind of document structure, encryption of every strength,
+damaged files, and a Word file with every colour attribute. Structure survives unchanged: outline, named
+destinations, page labels, links, form fields and values, attachments, XMP and Info, layers, tags.
+
+Fixed:
+- Black text on a box that keeps a bright colour (a yellow marker) became mid grey. It stays black now.
+- A FreeText comment without an appearance stream kept its white box under light text. /C and /IC are mapped.
+- DOCX: a black highlight turned light; an underline with its own colour stayed black; a file without
+  settings.xml or styles.xml showed no page colour or kept black text. Both parts are added when missing.
+
+- A PDF cut off inside its closing table (an interrupted download) was refused. The broken tail is cut after
+  the last complete object and MuPDF rebuilds the table; the preview does the same.
+- EPUB: hsl() colours, all CSS colour names, system colours (windowtext, canvas) and the old HTML attributes
+  (body text/link/vlink, bordercolor, hr color) were not recoloured. Shadows are no longer mapped (a dark shadow
+  became a glow).
+- XLSX: a workbook without styles.xml stayed light although it was reported as converted; it gets a plain style
+  sheet. Formatted text inside a cell without a colour of its own stayed black.
+- Word preview: CSS zoom left the page colour unpainted and cut text off; it is scaled with a transform and
+  follows the width now.
+
+## Page choice, merge, more formats, light output (2026-12-25)
+
+- **Pages.** `options.pageEdits` (1-based): `remove`, `rotate` (added to /Rotate), `keep` (areas as fractions of
+  the page as shown before the turn). Removed pages are dropped with `rearrangePages`, which also drops their
+  bookmarks and links; removing every page is refused (`no-pages`). A kept area draws the original content again
+  as a form XObject, clipped to the area over white. The page resources must be an indirect object for that: a
+  dictionary written into both the page and the form is renumbered twice on save and the form comes out empty.
+- **Preview.** Turn, leave out and "keep an area" (drawn on the page) per page; "Leave out" and "Only these" for a
+  list of pages. The converted file has fewer pages than the original, so the preview maps the page numbers.
+- **Light.** `options.direction: "light"`: pages that are mostly dark are drawn through an inverting group with
+  the original luminosity kept for colours; photo-like images are drawn again unchanged. Pages that are light
+  already are kept. The text is in the file twice.
+- **Light themes.** Sepia, Soft Paper, Green Tint. `adjustTheme` handles light papers.
+- **Text files.** TXT, Markdown and HTML become a dark HTML page (`text.js`). MuPDF's HTML engine was tried for a
+  direct PDF and rejected: it has no Bengali or Arabic glyphs. The preview has "Save as PDF" (print dialog).
+- **Pictures.** WebP, AVIF, GIF, BMP and HEIC are decoded by the browser and taken as PNG when they are added.
+- **Merge.** `merge.js` grafts the pages of the converted PDFs, puts pictures on A4-fitted pages and writes one
+  bookmark per file. Other formats are skipped with a notice.
+- **Word → PDF.** "Save as PDF" in the Word preview prints the drawn pages from a hidden frame.
+- **Excel and PowerPoint preview.** `officePreview.ts` turns the sheets and slides into simple HTML, shown in a
+  frame without scripts. Colours, text and positions only.
+- **Share menu.** `share_target` in the manifest; the service worker keeps the files in a cache of the device and
+  the app takes them from there.
+- Checked: smoke checks for all of the above; in the browser at desktop and phone width with generated files.
+  Not checked: a real phone (share menu, HEIC), the print dialog itself, Office files made by Office.
+
 ## Handoff — how to continue
 
 Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page

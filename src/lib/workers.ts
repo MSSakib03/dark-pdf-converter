@@ -1,5 +1,5 @@
 // Main-thread clients for the conversion and preview workers.
-import type { ToConvertWorker, FromConvertWorker, ToRenderWorker, FromRenderWorker, ConvertOptions, ConversionReport, FileKind, Hit, TextLayer } from "./protocol";
+import type { ToConvertWorker, FromConvertWorker, ToRenderWorker, FromRenderWorker, ConvertOptions, ConversionReport, FileKind, Hit, TextLayer, MergePart } from "./protocol";
 
 interface Raw { kind: FileKind; output: ArrayBuffer; report?: ConversionReport }
 export type Progress = { page: number; total: number; stage: string };
@@ -56,6 +56,11 @@ export class ConvertClient {
   async convert(jobId: string, bytes: ArrayBuffer, options: ConvertOptions, onProgress: (p: Progress) => void) {
     const r = await this.run({ type: "convert", jobId, bytes, options }, onProgress);
     return { kind: r.kind, output: r.output, report: r.report! };
+  }
+
+  /** Converted PDFs and pictures as one PDF, in the given order. */
+  async merge(jobId: string, parts: MergePart[], options: Pick<ConvertOptions, "outputPassword" | "compress">, onProgress: (p: Progress) => void) {
+    return (await this.run({ type: "merge", jobId, bytes: new ArrayBuffer(0), parts, options }, onProgress)).output;
   }
 
   /** Lay the text found by OCR over the pages of a converted PDF. */
@@ -157,8 +162,8 @@ export class RenderClient {
       this.post(make(reqId), transfer);
     });
   }
-  render(key: string, page: number, width: number) {
-    return this.request<Rendered>((reqId) => ({ type: "render", reqId, key, page, width }));
+  render(key: string, page: number, width: number, rotate = 0) {
+    return this.request<Rendered>((reqId) => ({ type: "render", reqId, key, page, width, rotate }));
   }
   // Live conversions take up to seconds each: one runs, and only the newest one waits. Otherwise a few
   // theme changes in a row would hold up everything that is asked for after them.

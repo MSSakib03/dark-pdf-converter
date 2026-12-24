@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { defaultPageMode, type ConvertOptions, type CoverMode, type Hit, type PageMode } from "../lib/protocol";
+import { defaultPageMode, type Area, type ConvertOptions, type CoverMode, type Hit, type PageEdit, type PageEdits, type PageMode } from "../lib/protocol";
 import { hasPages, kindOf, type Job } from "../lib/jobs";
 import { formatPages, parsePages } from "../lib/ranges";
 import type { RenderClient } from "../lib/workers";
 import { Compare } from "./Compare";
 import { DocxView } from "./DocxView";
+import { FrameView } from "./FrameView";
+import { pptxToHtml, xlsxToHtml } from "../lib/officePreview";
 import { Icon } from "./Icon";
 import { Segmented } from "./ui";
 
@@ -20,6 +22,7 @@ interface Props {
   options: ConvertOptions | null; look: string; current: boolean; // current: the result was made with these settings
   paused: boolean; // memory saver: nothing is kept open while the file is converted
   onPageModes: (modes: Record<number, PageMode> | undefined) => void; onLocked: (id: string) => void;
+  onPageEdits: (edits: PageEdits | undefined) => void;
 }
 
 export function Preview(p: Props) {
@@ -49,6 +52,17 @@ export function Preview(p: Props) {
   }
   if (p.paused) return <Note title="Preview paused"><p>Large file: the preview is closed during the conversion to save memory.</p></Note>;
   if (kind === "docx" && renderer && p.options) return <DocxView key={job.id} job={job} renderer={renderer} options={p.options} optionsKey={p.look} current={p.current} />;
+  if (!hasPages(kind) && renderer && p.options) {
+    const common = { job, renderer, options: p.options, optionsKey: p.look, current: p.current };
+    if (kind === "html") {
+      const plain = !/\.(html?|xhtml)$/i.test(job.file.name); // text and Markdown: the original is shown as typed
+      const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return <FrameView key={job.id} {...common} title="Text document" print note="The file becomes a dark web page that keeps the text as text. “Save as PDF” opens the print dialog of the browser, where a PDF can be saved."
+        toHtml={(bytes, side) => { const text = new TextDecoder().decode(bytes); return side === "original" && plain ? `<!DOCTYPE html><meta charset="utf-8"><pre style="font:14px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;margin:16px">${escape(text)}</pre>` : text; }} />;
+    }
+    if (kind === "xlsx") return <FrameView key={job.id} {...common} title="Excel workbook" toHtml={xlsxToHtml} note="A simple view of the colours: number formats, column widths, charts and pictures are not shown. The converted file keeps values, formulas and formatting." />;
+    if (kind === "pptx") return <FrameView key={job.id} {...common} title="PowerPoint presentation" toHtml={pptxToHtml} note="A simple view of the slides: fonts, effects, charts and exact text positions differ. The converted file keeps the layout and stays editable." />;
+  }
   if (!hasPages(kind)) {
     const pptx = kind === "pptx";
     return (
@@ -73,7 +87,7 @@ function Note({ title, lock, children }: { title: string; lock?: boolean; childr
 interface Shot { page: number; url: string; ratio: number; type?: string; live?: boolean }
 
 /** Pages of a PDF, e-book or picture: original beside the result, or a live preview of the settings. */
-function Pages({ job, renderer, renderGen, cover, options, look, current, onPageModes, onLocked }: Props & { job: Job }) {
+function Pages({ job, renderer, renderGen, cover, options, look, current, onPageModes, onPageEdits, onLocked }: Props & { job: Job }) {
   const isPdf = kindOf(job.file) === "pdf";
   const [page, setPage] = useState(0);
   const [pageInput, setPageInput] = useState("1");
@@ -99,6 +113,46 @@ function Pages({ job, renderer, renderGen, cover, options, look, current, onPage
   const pageMode: PageMode = job.pageModes?.[page + 1] ?? defaultPageMode(page + 1, count, cover);
   const pageType = keyB ? job.result?.report.pageReports?.find((r) => r.page === page + 1)?.type : after?.page === page ? after.type : undefined;
   const width = Math.min(4096, Math.round((boxW || 800) * Math.min(2, window.devicePixelRatio || 1) * zoom));
+  // changes to single pages: turned, left out, areas kept as in the original
+  const edits = job.pageEdits ?? {}, edit: PageEdit = edits[page + 1] ?? {};
+  const rot = edit.rotate ?? 0, gone = !!edit.remove;
+  const removedPages = Object.keys(edits).map(Number).filter((n) => edits[n].remove).sort((a, b) => a - b);
+  const resultIndex = page - removedPages.filter((n) => n < page + 1).length; // the converted file has no removed pages
+  const [drawing, setDrawing] = useState(false);
+  const [draft, setDraft] = useState<Area | null>(null);
+  const drawStart = useRef<[number, number] | null>(null);
+  const changeEdits = (pages: number[], change: (e: PageEdit) => PageEdit) => {
+    const next: PageEdits = { ...edits };
+    for (const n of pages) {
+      const e = change({ ...(next[n] ?? {}) });
+      if (!e.remove) delete e.remove;
+      if (!e.rotate) delete e.rotate;
+      if (!e.keep?.length) delete e.keep;
+      if (Object.keys(e).length) next[n] = e; else delete next[n];
+    }
+    onPageEdits(Object.keys(next).length ? next : undefined);
+  };
+  /** Leave pages out, or (only) keep just these. */
+  const removePages = (pages: number[], only: boolean) => {
+    const next: PageEdits = {};
+    for (let n = 1; n <= count; n++) {
+      const e: PageEdit = { ...(edits[n] ?? {}) }, out = only ? !pages.includes(n) : !!e.remove || pages.includes(n);
+      if (out) e.remove = true; else delete e.remove;
+      if (Object.keys(e).length) next[n] = e;
+    }
+    onPageEdits(Object.keys(next).length ? next : undefined);
+  };
+  /** The edits without the removals (turned pages and kept areas stay). */
+  const restored = () => {
+    const next: PageEdits = {};
+    for (const [n, e] of Object.entries(edits)) { const { remove: _gone, ...rest } = e; if (Object.keys(rest).length) next[Number(n)] = rest; }
+    return Object.keys(next).length ? next : undefined;
+  };
+  // an area is stored for the page as it is in the file; the preview shows the page turned
+  const corners = (a: Area, f: (x: number, y: number) => number[]): Area => { const [p, q] = f(a[0], a[1]), [r, s] = f(a[2], a[3]); return [Math.min(p, r), Math.min(q, s), Math.max(p, r), Math.max(q, s)]; };
+  const toStored = (a: Area) => corners(a, (u, v) => (rot === 90 ? [v, 1 - u] : rot === 180 ? [1 - u, 1 - v] : rot === 270 ? [1 - v, u] : [u, v]));
+  const toShown = (a: Area) => corners(a, (x, y) => (rot === 90 ? [1 - y, x] : rot === 180 ? [1 - x, 1 - y] : rot === 270 ? [y, 1 - x] : [x, y]));
+  useEffect(() => { setDrawing(false); setDraft(null); }, [page]);
 
   useEffect(() => { setPageInput(String(page + 1)); }, [page]);
   const goTo = (n: number) => { if (count) setPage(Math.min(count - 1, Math.max(0, n))); };
@@ -163,12 +217,12 @@ function Pages({ job, renderer, renderGen, cover, options, look, current, onPage
       await new Promise((r) => setTimeout(r, 120));
       if (!alive) return;
       try {
-        const a = await renderer.render(keyA, page, width);
+        const a = await renderer.render(keyA, page, width, rot);
         if (alive) { setErr(null); setBefore({ page, url: toUrl(a.png), ratio: a.height / a.width }); }
       } catch { if (alive) setErr("This page could not be rendered."); }
     })();
     return () => { alive = false; };
-  }, [openedKey, page, count, renderer, width]);
+  }, [openedKey, page, count, renderer, width, rot]);
 
   // the converted page: from the result, or made on the spot with the settings of this moment
   useEffect(() => {
@@ -176,12 +230,13 @@ function Pages({ job, renderer, renderGen, cover, options, look, current, onPage
     if (!renderer || !count || !ready) return;
     const id = `${look}|${page}`;
     setLiveErr(false);
+    if (gone) { setAfter(null); return; } // a removed page has no converted side
     if (!keyB && (!opts.current || failedLive.current.has(id))) { setLiveErr(true); return; }
     (async () => {
       await new Promise((r) => setTimeout(r, keyB ? 130 : 300)); // sliders being moved
       if (!alive) return;
       try {
-        const b = keyB ? await renderer.render(keyB, page, width) : await renderer.live(keyA, page, width, opts.current!, look);
+        const b = keyB ? await renderer.render(keyB, resultIndex, width) : await renderer.live(keyA, page, width, opts.current!, look);
         if (alive) setAfter({ page, url: toUrl(b.png), ratio: b.height / b.width, type: b.pageType, live: !keyB });
       } catch (e) {
         if ((e as { fatal?: boolean }).fatal) failedLive.current.add(id);
@@ -189,7 +244,7 @@ function Pages({ job, renderer, renderGen, cover, options, look, current, onPage
       }
     })();
     return () => { alive = false; };
-  }, [openedKey, page, count, renderer, width, keyB ? "" : look]);
+  }, [openedKey, page, count, renderer, width, keyB ? "" : look, gone, resultIndex]);
 
   /** Give pages a mode; what a page would get anyway is not stored (no "settings changed" for nothing). */
   const setModes = (pages: number[], mode: PageMode) => {
@@ -210,7 +265,7 @@ function Pages({ job, renderer, renderGen, cover, options, look, current, onPage
     if (!renderer || !ready || !text.trim()) { setFound(null); return; }
     try {
       // the converted file also has the text found by OCR
-      const r = await renderer.search(keyB || keyA, text.trim());
+      const r = await renderer.search(removedPages.length ? keyA : keyB || keyA, text.trim()); // page numbers differ once pages are removed
       const at = r.hits.findIndex((h) => h.page >= page);
       setFound({ text, ...r, at: Math.max(0, at) });
       if (r.hits.length) setPage(r.hits[Math.max(0, at)].page);
@@ -231,6 +286,33 @@ function Pages({ job, renderer, renderGen, cover, options, look, current, onPage
   const marks = found && before ? found.hits.flatMap((h, i) => (h.page !== before.page ? [] : h.rects.map(([x, y, w, hh], k) => (
     <span key={`${i}-${k}`} data-hit={i === found.at && k === 0 ? "" : undefined} className={`absolute rounded-sm ${i === found.at ? "bg-orange-400/50 ring-2 ring-orange-400" : "bg-yellow-300/40"}`}
       style={{ left: `${x * 100}%`, top: `${y * 100}%`, width: `${w * 100}%`, height: `${hh * 100}%` }} />)))) : null;
+
+  const box4 = ([x0, y0, x1, y1]: Area) => ({ left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%` });
+  const point = (e: React.PointerEvent<HTMLDivElement>): [number, number] => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))];
+  };
+  const overlay = (
+    <>
+      {(edit.keep ?? []).map((a, k) => <span key={`keep-${k}`} className="absolute border-2 border-dashed border-emerald-300 bg-emerald-300/10 pointer-events-none" style={box4(toShown(a))} />)}
+      {draft && <span className="absolute border-2 border-emerald-300 bg-emerald-300/20 pointer-events-none" style={box4(draft)} />}
+      {drawing && (
+        <div className="absolute inset-0 z-10 cursor-crosshair touch-none" aria-label="Draw the area to keep"
+          onPointerDown={(e) => { e.stopPropagation(); const p = point(e); drawStart.current = p; setDraft([p[0], p[1], p[0], p[1]]); try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* the drag still works inside the page */ } }}
+          onPointerMove={(e) => { const s = drawStart.current; if (!s) return; const p = point(e); setDraft([Math.min(s[0], p[0]), Math.min(s[1], p[1]), Math.max(s[0], p[0]), Math.max(s[1], p[1])]); }}
+          onPointerUp={(e) => {
+            e.stopPropagation();
+            const s = drawStart.current, p = point(e);
+            drawStart.current = null; setDraft(null);
+            if (!s || Math.abs(p[0] - s[0]) < 0.02 || Math.abs(p[1] - s[1]) < 0.02) return; // a tap, not a box
+            const area = toStored([Math.min(s[0], p[0]), Math.min(s[1], p[1]), Math.max(s[0], p[0]), Math.max(s[1], p[1])]);
+            changeEdits([page + 1], (x) => ({ ...x, keep: [...(x.keep ?? []), area].slice(-20) }));
+            setDrawing(false);
+          }}
+          onPointerCancel={() => { drawStart.current = null; setDraft(null); }} />
+      )}
+    </>
+  );
 
   return (
     <div className="card p-0 overflow-hidden">
@@ -264,15 +346,27 @@ function Pages({ job, renderer, renderGen, cover, options, look, current, onPage
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 border-b border-white/5">
           <span className="text-xs text-zinc-400">{isPdf ? "This page" : "This picture"}</span>
           <Segmented label={`Conversion for page ${page + 1}`} value={pageMode} onChange={(m) => setModes([page + 1], m)} options={MODES} className="min-w-[13rem]" />
-          {isPdf && count > 1 && <BulkModes count={count} modes={job.pageModes} onApply={setModes} onReset={() => onPageModes(undefined)} />}
+          {isPdf && (
+            <span className="flex items-center gap-0.5">
+              <button className="btn-icon" onClick={() => changeEdits([page + 1], (x) => ({ ...x, rotate: ((x.rotate ?? 0) + 90) % 360 }))} aria-label={`Turn page ${page + 1} a quarter to the right`} title="Turn this page"><Icon name="rotate" className="size-4" /></button>
+              <button className="btn-icon" disabled={gone} aria-pressed={drawing} onClick={() => setDrawing(!drawing)} aria-label="Keep an area of this page as it is" title="Keep an area as it is: draw a box on the page"><Icon name="area" className="size-4" /></button>
+              {count > 1 && <button className="btn-icon" aria-pressed={gone} disabled={!gone && removedPages.length >= count - 1} onClick={() => changeEdits([page + 1], (x) => ({ ...x, remove: !x.remove }))}
+                aria-label={gone ? `Put page ${page + 1} back` : `Leave page ${page + 1} out`} title={gone ? "Put this page back" : "Leave this page out of the converted file"}><Icon name="trash" className="size-4" /></button>}
+            </span>
+          )}
+          {!!edit.keep?.length && <button type="button" className="btn-ghost text-xs" onClick={() => changeEdits([page + 1], (x) => ({ ...x, keep: [] }))}>Clear {edit.keep.length === 1 ? "kept area" : `${edit.keep.length} kept areas`}</button>}
+          {isPdf && count > 1 && <BulkModes count={count} modes={job.pageModes} removed={removedPages} onApply={setModes}
+            onRemove={removePages} onReset={() => { onPageModes(undefined); onPageEdits(restored()); }} />}
           {pageType && <span className="text-xs text-zinc-400">Detected: {pageType}</span>}
         </div>
       )}
-      {thumbs && renderer && ready && <Thumbnails key={keyB || keyA} count={count} page={page} docKey={keyB || keyA} renderer={renderer} modes={job.pageModes} onPick={goTo} />}
+      {drawing && <p className="px-4 py-2 text-xs text-emerald-300 border-b border-white/5" role="status">Draw a box around the part that should stay as in the original (a photo, a chart, a stamp).</p>}
+      {thumbs && renderer && ready && <Thumbnails key={removedPages.length ? keyA : keyB || keyA} count={count} page={page} docKey={removedPages.length ? keyA : keyB || keyA} renderer={renderer} modes={job.pageModes} onPick={goTo} />}
       <div ref={box} className="bg-[#0b0c0e] p-3 sm:p-5 overflow-auto" style={zoom > 1 ? { maxHeight: "max(20rem, calc(100dvh - 15rem))" } : undefined}>
         {err && <p className="text-sm text-rose-300">{err}</p>}
-        {!err && before && (both ? <Compare before={before.url} after={after.url} style={style} pan={zoom > 1} live={after.live}>{marks}</Compare>
-          : <div className="relative mx-auto rounded shadow-2xl overflow-hidden" style={style}><img src={before.url} alt={`Page ${before.page + 1}`} className="size-full" />{marks}</div>)}
+        {!err && before && (both && !gone ? <Compare before={before.url} after={after.url} style={style} pan={zoom > 1 && !drawing} live={after.live}>{marks}{overlay}</Compare>
+          : <div className="relative mx-auto rounded shadow-2xl overflow-hidden" style={style}><img src={before.url} alt={`Page ${before.page + 1}`} className="size-full" />{marks}{!gone && overlay}
+            {gone && <div className="absolute inset-0 grid place-items-center bg-black/75 p-4 text-center text-sm text-zinc-200">This page is left out of the converted file.</div>}</div>)}
         {!err && !before && <div className="aspect-[3/4] max-h-[70vh] mx-auto rounded bg-white/[0.03] motion-safe:animate-pulse" />}
         {!keyB && before && zoom === 1 && <p className="mt-3 text-center text-xs text-zinc-400">{liveErr ? "This page cannot be previewed in dark." : job.result ? <>These settings are not in the converted file yet. Press <b>Convert</b> to update it.</> : <>Shows the chosen settings. Press <b>Convert</b> to make the file.</>}</p>}
       </div>
@@ -289,7 +383,7 @@ function SearchBar({ found, onSearch, onMove, onClose, scanned }: { found: { tex
   return (
     <form className="flex flex-wrap items-center gap-2 px-4 py-2 border-b border-white/5" onKeyDown={(e) => { if (e.key === "Escape") onClose(); }}
       onSubmit={async (e) => { e.preventDefault(); if (found && found.text === text) { onMove(1); return; } setBusy(true); try { await onSearch(text); } finally { setBusy(false); } }}>
-      <input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Find in document" aria-label="Find in document" className="input h-9 flex-1 min-w-40" />
+      <input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Find in document" aria-label="Find in document" className="input h-9 w-full sm:w-auto sm:flex-1 sm:min-w-40" />
       <button className="btn-secondary !h-9 text-xs" disabled={!text.trim() || busy}>{busy ? "Searching…" : found && found.text === text && found.hits.length ? "Next" : "Find"}</button>
       <button type="button" className="btn-icon !size-9" disabled={!found?.hits.length} onClick={() => onMove(-1)} aria-label="Previous match"><Icon name="chevron-left" className="size-4" /></button>
       <button type="button" className="btn-icon !size-9" disabled={!found?.hits.length} onClick={() => onMove(1)} aria-label="Next match"><Icon name="chevron-right" className="size-4" /></button>
@@ -300,17 +394,22 @@ function SearchBar({ found, onSearch, onMove, onClose, scanned }: { found: { tex
 }
 
 /** One mode for many pages: "1-5, 10". */
-function BulkModes({ count, modes, onApply, onReset }: { count: number; modes?: Record<number, PageMode>; onApply: (pages: number[], m: PageMode) => void; onReset: () => void }) {
+function BulkModes({ count, modes, removed, onApply, onRemove, onReset }: { count: number; modes?: Record<number, PageMode>; removed: number[]; onApply: (pages: number[], m: PageMode) => void; onRemove: (pages: number[], only: boolean) => void; onReset: () => void }) {
   const [text, setText] = useState("");
   const pages = parsePages(text, count);
   const chosen = (m: PageMode) => Object.keys(modes ?? {}).map(Number).filter((n) => modes![n] === m).sort((a, b) => a - b);
-  const summary = MODES.map((m) => [m.label, chosen(m.id)] as const).filter(([, l]) => l.length).map(([label, l]) => `${label}: ${formatPages(l)}`).join(" · ");
+  const summary = [...MODES.map((m) => [m.label, chosen(m.id)] as const), ["Left out", removed] as const].filter(([, l]) => l.length).map(([label, l]) => `${label}: ${formatPages(l)}`).join(" · ");
+  const leavesSome = !!pages && [...Array(count).keys()].some((k) => !pages.includes(k + 1) && !removed.includes(k + 1)); // never every page
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-xs text-zinc-400">Pages</span>
       <input value={text} onChange={(e) => setText(e.target.value)} placeholder="1-5, 10" aria-label={`Pages to change, 1 to ${count}, for example 1-5, 10`} aria-invalid={!!text.trim() && !pages} className={`input h-9 w-28 ${text.trim() && !pages ? "ring-rose-400" : ""}`} />
       <div className="flex rounded-xl bg-white/[0.04] p-1">
-        {MODES.map((m) => <button key={m.id} type="button" disabled={!pages} title={m.title} onClick={() => onApply(pages!, m.id)} className="h-8 px-2.5 rounded-lg text-xs text-zinc-300 hover:bg-white/10 disabled:opacity-40">{m.label}</button>)}
+        {MODES.map((m) => <button key={m.id} type="button" disabled={!pages} title={m.title} onClick={() => onApply(pages!, m.id)} className="h-9 px-2.5 rounded-lg text-xs text-zinc-300 hover:bg-white/10 disabled:opacity-40">{m.label}</button>)}
+      </div>
+      <div className="flex rounded-xl bg-white/[0.04] p-1">
+        <button type="button" disabled={!pages || !leavesSome} title="Leave these pages out of the converted file" onClick={() => onRemove(pages!, false)} className="h-9 px-2.5 rounded-lg text-xs text-zinc-300 hover:bg-white/10 disabled:opacity-40">Leave out</button>
+        <button type="button" disabled={!pages} title="Convert only these pages: all others are left out" onClick={() => onRemove(pages!, true)} className="h-9 px-2.5 rounded-lg text-xs text-zinc-300 hover:bg-white/10 disabled:opacity-40">Only these</button>
       </div>
       {summary && <span className="text-xs text-zinc-400">{summary} <button type="button" className="underline hover:text-zinc-200" onClick={onReset}>Reset</button></span>}
     </div>

@@ -6,6 +6,8 @@
 // - activate: caches of older versions are deleted (no growth across deploys).
 // - fetch: the page is network-first (3 s timeout, then the cached copy); hashed files are
 //   cache-first; other files (manifest, icons) are served from cache and refreshed in the background.
+// - share: files sent from the share menu of a phone arrive here as a POST. They are put in a cache
+//   of this device, and the page that opens next takes them from there.
 // Documents are never sent anywhere: conversion happens in the page, this only caches app files.
 const VERSION = "__VERSION__";
 const ASSETS = __ASSETS__;
@@ -44,9 +46,25 @@ const store = (event, req, res) => {
   event.waitUntil(caches.open(OCR.test(new URL(req.url).pathname) ? OCR_CACHE : CACHE).then((c) => c.put(req, copy)).catch(() => {}));
 };
 
+const SHARED = "darkpdf-shared";
+const SHARE = new URL("./share", self.location).pathname;
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   const url = new URL(req.url);
+  if (req.method === "POST" && url.origin === self.location.origin && url.pathname === SHARE) {
+    event.respondWith((async () => {
+      try {
+        const files = (await req.formData()).getAll("files").filter((f) => f instanceof File);
+        await caches.delete(SHARED);
+        const cache = await caches.open(SHARED);
+        await Promise.all(files.map((f, i) => cache.put(new URL(`./shared/${i}`, self.location).href,
+          new Response(f, { headers: { "Content-Type": f.type || "application/octet-stream", "X-Name": encodeURIComponent(f.name) } }))));
+      } catch { /* the page opens without files */ }
+      return Response.redirect(new URL("./?shared=1", self.location).href, 303);
+    })());
+    return;
+  }
   if (req.method !== "GET" || url.origin !== self.location.origin) return;
 
   if (req.mode === "navigate") {

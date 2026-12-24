@@ -3,6 +3,11 @@ import type { CSSProperties } from "react";
 const PATHS: Record<string, string> = {
   upload: "M12 16V4m0 0l-4 4m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2",
   download: "M12 4v12m0 0l-4-4m4 4l4-4M4 18v0a2 2 0 002 2h12a2 2 0 002-2",
+  rotate: "M20 11a8 8 0 10-2.34 5.66M20 4v7h-7",
+  trash: "M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3",
+  area: "M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M9 9h6v6H9z",
+  merge: "M7 4v4a5 5 0 005 5 5 5 0 015 5v2M17 4v4a5 5 0 01-5 5",
+  print: "M7 8V4h10v4M7 17H5a2 2 0 01-2-2v-5a2 2 0 012-2h14a2 2 0 012 2v5a2 2 0 01-2 2h-2M7 14h10v6H7z",
   x: "M6 6l12 12M18 6L6 18",
   moon: "M20 14.5A8.5 8.5 0 119.5 4a6.5 6.5 0 0010.5 10.5z",
   lock: "M7 11V8a5 5 0 0110 0v3M6 11h12v9H6z",

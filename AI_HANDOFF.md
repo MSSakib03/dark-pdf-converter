@@ -101,11 +101,15 @@ src/
     images.js     image classifier (diagram / photo-on-paper / photo), 3D LUT, transforms, samplers
     scan.js       scanned-page pipeline: paper map, normalisation, photo blocks, ink alpha, despeckle, tint
     docx.js       convertDocx(): DOCX -> dark DOCX by recolouring WordprocessingML/DrawingML + images
-    themes.js     15 built-in themes (bg, text, link). "word" = calibrated to Microsoft Word dark mode
+    themes.js     18 built-in themes (bg, text, link); 3 are light. "word" = calibrated to Microsoft Word dark mode
+    text.js       convertText(): TXT / Markdown / HTML -> a dark HTML page (kind "html")
+    merge.js      mergeToPdf(): converted PDFs and pictures as one PDF with a bookmark per file
   worker/         convert.worker.ts, render.worker.ts
   lib/            protocol.ts (worker messages, types), workers.ts (ConvertClient, RenderClient), jobs.ts, settings.ts
                   (settings, result fingerprints), store.ts (IndexedDB), ocr.ts (Tesseract), device.ts, ranges.ts
-  components/     SettingsPanel, FileRow, Preview (pages, zoom, search, thumbnails), DocxView, Compare, DropZone, ui, Icon
+                  print.ts (print dialog from a hidden frame), officePreview.ts (XLSX / PPTX -> simple HTML)
+  components/     SettingsPanel, FileRow, Preview (pages, zoom, search, thumbnails, page edits), DocxView,
+                  FrameView (text, Excel, PowerPoint in a frame without scripts), Compare, DropZone, ui, Icon
   App.tsx         file list, conversion queue, OCR step, storage
   main.tsx, index.css
 public/           favicon.svg, icons, manifest.webmanifest
@@ -202,10 +206,16 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 ## 8. Known limitations
 
 - Digital signatures become invalid after conversion (a warning is shown).
-- DOCX -> dark PDF is not supported in the browser (dark DOCX is produced instead).
+- DOCX -> dark PDF only through the print dialog of the browser (the approximate preview is printed).
+- `options.pageEdits` (1-based: remove, rotate, keep areas) and `options.direction: "light"` are PDF only. A kept
+  area draws the original page again as a form XObject, clipped; the light direction draws the page through an
+  inverting group, so the text is in the file twice.
+- Share target: `sw/sw.js` stores the POSTed files in the cache `darkpdf-shared`, the app reads them when it opens
+  with `?shared=1`. Checked in a simulation and in the built app, never on a phone.
 - Very faint photos inside scanned *text* pages can be missed (users can set the page to Keep).
 - Very large scanned books may run out of memory on low-RAM phones.
-- PPTX/XLSX output was only checked on generated files, not in PowerPoint or Excel. No preview for them.
+- PPTX/XLSX output was only checked on generated files, not in PowerPoint or Excel. Their preview is a simple
+  HTML view (`officePreview.ts`), far from what the Office programs show.
 - Vector flags and logos are recoloured like other drawings (white parts turn dark); set the page to Keep if this matters.
 - Unused originals stay in the file when a page shares its resources dictionary with forms, patterns or fonts.
 
@@ -217,7 +227,7 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
    stream (drawn by the viewer itself) are still left as they are.
 2. ~~Blend modes in content streams~~ (Multiply/Darken done 2026-12-24).
 3. ~~Memory saver and warning, OCR, faded photos, live preview~~ (done 2026-12-24). Check them with real files and phones.
-4. Preview for PPTX and XLSX.
+4. ~~Preview for PPTX and XLSX~~ (simple view, done 2026-12-25). Charts, number formats and real text layout are missing.
 7. ~~Exact spot colours~~, ~~tiling patterns~~ (done 2026-12-24, `functions.js`).
 8. ~~Shadings of every type, Type3 glyph colours~~ (done 2026-12-24).
 9. Unit tests for `color.js` / `tokenizer.js` (CI already runs `tools/smoke.mjs`).

@@ -47,6 +47,17 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
   };
   const recolorBorder = (b) => b.replace(/<color\b[^>]*\/>/g, (el) => { const c = resolve(el); return `<color rgb="FF${c ? hex6(mapper.mapPaint(rgbOf(c))) : hex6(mapper.bg.map((v, i) => v + (mapper.text[i] - v) * 0.55))}"/>`; });
 
+  // A workbook written by a small tool can have no style sheet: nothing would give its cells the dark
+  // fill and the light text. It gets a plain one, which is then recoloured like any other.
+  if (!files["xl/styles.xml"] && files["xl/workbook.xml"] && read("[Content_Types].xml").includes("</Types>")) {
+    files["xl/styles.xml"] = enc.encode('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+      + '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+      + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>');
+    files["[Content_Types].xml"] = enc.encode(read("[Content_Types].xml").replace("</Types>", '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'));
+    const rel = '<Relationship Id="rIdDarkStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>';
+    const rels = read("xl/_rels/workbook.xml.rels") || '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+    files["xl/_rels/workbook.xml.rels"] = enc.encode(rels.replace("</Relationships>", rel + "</Relationships>"));
+  }
   if (files["xl/styles.xml"]) {
     let s = read("xl/styles.xml");
     const list = (tag, item) => {
@@ -101,7 +112,8 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     if (n === "xl/sharedStrings.xml" || /^xl\/worksheets\/[^/]+\.xml$/.test(n)) {
       let s = read(n);
       // text with several formats inside one cell, and colour scales / data bars
-      s = s.replace(/<rPr>[\s\S]*?<\/rPr>/g, (r) => r.replace(/<color\b[^>]*\/>/g, (el) => `<color rgb="FF${textColor(resolve(el))}"/>`));
+      // a formatted part without a colour is drawn in the automatic colour (black), not in the cell's
+      s = s.replace(/<rPr>[\s\S]*?<\/rPr>/g, (r) => (/<color\b/.test(r) ? r.replace(/<color\b[^>]*\/>/g, (el) => `<color rgb="FF${textColor(resolve(el))}"/>`) : r.replace("</rPr>", `<color rgb="FF${text}"/></rPr>`)));
       s = s.replace(/<(colorScale|dataBar)\b[\s\S]*?<\/\1>/g, (r) => r.replace(/<color\b[^>]*\/>/g, (el) => { const c = resolve(el); return c ? `<color rgb="FF${surface(c)}"/>` : el; }));
       files[n] = enc.encode(s);
     } else if (/^xl\/(charts\/chart[^/]*|drawings\/drawing[^/]*|diagrams\/[^/]+)\.xml$/.test(n)) files[n] = enc.encode(draw.recolor(read(n)));
