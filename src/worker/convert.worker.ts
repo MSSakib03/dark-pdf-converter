@@ -43,7 +43,13 @@ async function convertWithHelpers(bytes: ArrayBuffer, options: ConvertOptions, o
       if (step.done) return { kind: "pdf" as FileKind, ...step.value };
       const page = step.value, owner = page % count;
       for (const w of helpers) w.postMessage({ type: "at", page } satisfies ToHelper);
-      while (done[owner] < page && !ended[owner]) await new Promise<void>((r) => (wake = r));
+      // a helper that sends nothing for half a minute is given up: its pages are prepared here
+      while (done[owner] < page && !ended[owner]) {
+        let timer = 0;
+        const silent = await new Promise<boolean>((r) => { wake = () => r(false); timer = self.setTimeout(() => r(true), 30_000); });
+        clearTimeout(timer);
+        if (silent) ended[owner] = true;
+      }
     }
   } finally { for (const w of helpers) w.terminate(); }
 }
@@ -55,9 +61,13 @@ self.onmessage = async (ev: MessageEvent<ToConvertWorker>) => {
   try {
     if (msg.type === "convert") {
       const onProgress = (p: { page: number; total: number; stage: string }) => post({ type: "progress", jobId, ...p });
-      const result = msg.options.helpers && isPdf(msg.bytes)
-        ? await convertWithHelpers(msg.bytes, msg.options, onProgress)
-        : convertFile(mupdf, fflate, new Uint8Array(msg.bytes), { ...msg.options, onProgress }) as { kind: FileKind; bytes: Uint8Array; report: ConversionReport };
+      let helped: { kind: FileKind; bytes: Uint8Array; report: ConversionReport } | undefined;
+      if (msg.options.helpers && isPdf(msg.bytes)) {
+        // anything unexpected with helpers (no nested workers, no memory left): convert on one core instead
+        try { helped = await convertWithHelpers(msg.bytes, msg.options, onProgress); }
+        catch (e) { if ((e as { code?: string }).code) throw e; }
+      }
+      const result = helped ?? convertFile(mupdf, fflate, new Uint8Array(msg.bytes), { ...msg.options, onProgress }) as { kind: FileKind; bytes: Uint8Array; report: ConversionReport };
       const out = own(result.bytes);
       post({ type: "done", jobId, kind: result.kind, output: out, report: result.report }, [out]);
     } else if (msg.type === "merge") {
