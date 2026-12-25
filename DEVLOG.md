@@ -522,9 +522,14 @@ memory reduction for very large scanned books on phones.
 - Same file: all checks of `tools/parallel-check.mjs` that were run (three textbooks and one scanned book,
   3 helpers) gave the same bytes except the random file ID; in the browser the file with 3 helpers and the
   file on one core had the same bytes too. The other sample books and compression were not checked.
-- Speed, measured on a laptop with 4 cores / 8 threads (English Class 5, dev server): one core 31.7 s,
-  3 helpers 35.3 s, 2 helpers 37.5 s. No gain: threads that run next to each other each ran about half as
-  fast (Node: one third of the pages alone 13.5 s, three thirds at once 30 s).
+- Speed, measured on a laptop with 4 cores / 8 threads (English Class 5, built site, quiet computer):
+  one core 16.1 s and 16.1 s; 3 helpers 16.5 s; 4 helpers 12.4 s and 15.3 s. So about the same there, at
+  times a little faster. Earlier runs on the dev server while other jobs were running gave 31.7 s on one
+  core and 35 to 37 s with helpers: threads that run next to each other on four busy cores slow each other.
+- If anything unexpected happens with helpers (workers cannot start, an error, no memory), the file is
+  converted on one core instead; a helper that sends nothing for 30 seconds is given up and its pages are
+  prepared by the conversion worker. Checked in the built site by making the helper path fail on purpose:
+  the conversion finished with the same bytes.
 - So helpers are used only from 12 threads and 8 GB up, never on touch devices, with the memory saver, when
   making a PDF light, or for files under 1 MB or over 300 MB. **Not measured on such a computer**: whether it
   is faster there is unknown. Everything else converts on one core exactly as before.

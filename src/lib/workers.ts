@@ -8,8 +8,8 @@ export type Progress = { page: number; total: number; stage: string };
  * How many helper workers a PDF conversion gets. Each helper holds its own copy of the file and its own
  * engine, so only computers with cores and memory to spare get any: phones, tablets, small computers, the
  * memory saver and very large files convert on one core, as before. The converted file is the same.
- * Measured on a laptop with 4 cores (8 threads): helpers brought nothing there, each one ran half as fast
- * next to the others. So helpers start at 12 threads; on such computers the gain is not measured yet.
+ * Measured on a laptop with 4 cores (8 threads): about the same time with and without helpers. So helpers
+ * start at 12 threads; on such computers the gain is not measured yet.
  */
 export function helperCount(o: ConvertOptions, size: number): number {
   const nav = navigator as Navigator & { deviceMemory?: number; userAgentData?: { mobile?: boolean } };
