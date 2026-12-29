@@ -84,9 +84,14 @@ export function htmlRecolorer(theme) {
   /** Text on a box whose new colour is known. */
   const inkOn = (rgb, back) => { const m = rgbToOklab(rgb)[0] > 0.8 ? rgb : mapper.mapText(rgb, back); return contrast(m, back) >= 4.5 ? m : contrast(rgb, back) >= 4.5 ? rgb : mapper.ensureContrast(m, back); };
 
+  /** Text without a colour on a box: { rgb: old, now }. */
+  const boxInk = (back) => ({ rgb: [0, 0, 0], now: contrast(mapper.text, back) < 4.5 ? inkOn([0, 0, 0], back) : mapper.text });
+
   /** Values of the variables of a page, as far as they are plain: to know what stands on what. */
-  let vars = new Map();
-  const collect = (src) => { for (const m of src.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+)/g)) if (!vars.has(m[1])) { vars.set(m[1], m[2].trim()); values.clear(); } };
+  const vars = new Map(), many = new Set(); // many: those with more than one value
+  const collect = (src) => { for (const m of src.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+)/g)) if (!vars.has(m[1])) { vars.set(m[1], m[2].trim()); values.clear(); } else if (vars.get(m[1]) !== m[2].trim()) many.add(m[1]); };
+  /** Whether a value is the same everywhere on the page. */
+  const sure = (value, depth = 0) => depth < 8 && [...value.matchAll(/var\(\s*(--[\w-]+)/g)].every((m) => vars.has(m[1]) && !many.has(m[1]) && sure(vars.get(m[1]), depth + 1));
   const values = new Map(); // of the variables, worked out once; undefined while one is being worked out
   const known = (value, depth = 0) => (depth > 8 ? value : value.replace(/var\(\s*(--[\w-]+)\s*(?:,([^()]*))?\)/g, (m, name, other) => { 
     if (!values.has(name) && vars.has(name)) { values.set(name, undefined); values.set(name, known(vars.get(name).trim(), depth + 1)); }
@@ -103,6 +108,72 @@ export function htmlRecolorer(theme) {
 
   // When some bright box got dark text, a dark box inside it needs light text of its own (see page()).
   let darkText = false, lightToo = false;
+
+  // Rules of the style sheets, for the text of an element on a bright box that another rule gives: that needs a colour
+  // of its own (see tags()). shared: rules of the sheets of an e-book, by file name.
+  const shared = [];
+  let rules = [], byKey = new Map(), found = new Map();
+  const SIMPLE = /^([a-z][\w-]*|\*)?((?:[.#][\w-]+)*)$/i;
+  /** "td.a > p" -> { parts: [{tag, id, classes, child}], maybe, weight }, null when it does not count (":hover"). maybe: only some of the elements. */
+  const selector = (q) => {
+    q = q.trim().replace(/:(?:link|any-link)\b/gi, "");
+    if (!q || q.length > 200 || /::|:(?!nth-|first-|last-|only-|not\(|is\(|where\(|root|empty|has\()/i.test(q)) return null;
+    let maybe = false, child = false, weight = 0;
+    const parts = [], plain = q.replace(/:[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?|\[[^\]]*\]/g, () => { maybe = true; return ""; });
+    for (const token of plain.replace(/\s*([>+~])\s*/g, " $1 ").trim().split(/\s+/)) {
+      if (token === ">") { child = true; continue; }
+      if (token === "+" || token === "~") { maybe = true; parts.pop(); continue; } // the element before counts for nothing here
+      const m = SIMPLE.exec(token || "*");
+      if (!m) return null;
+      const names = m[2].match(/[.#][\w-]+/g) ?? [], id = names.find((n) => n[0] === "#")?.slice(1) ?? null, classes = names.filter((n) => n[0] === ".").map((n) => n.slice(1)), tag = m[1] && m[1] !== "*" ? m[1].toLowerCase() : null;
+      weight += (id ? 10000 : 0) + classes.length * 100 + (tag ? 1 : 0);
+      parts.push({ tag, id, classes, child }); child = false;
+    }
+    return parts.length ? { parts, maybe, weight } : null;
+  };
+  function readRules(src, out, maybe = false) {
+    src = src.replace(/<!--|-->/g, "");
+    let i = 0;
+    while (i < src.length) {
+      const open = src.indexOf("{", i);
+      if (open < 0) return;
+      let depth = 1, k = open + 1;
+      for (; k < src.length && depth; k++) { const c = src[k]; if (c === "{") depth++; else if (c === "}") depth--; else if (c === '"' || c === "'") { const e = src.indexOf(c, k + 1); if (e > 0 && !src.slice(k, e).includes("\n")) k = e; } }
+      const prelude = src.slice(i, open).replace(/^[\s\S]*;/, "").trim(), body = src.slice(open + 1, k - 1);
+      i = k;
+      if (prelude[0] === "@") { if (/^@(?:media|supports|layer|container)\b/i.test(prelude) && !/\bprint\b|prefers-color-scheme:\s*dark/i.test(prelude)) readRules(body, out, maybe || !/^@layer|^@media\s+(?:all|screen)$/i.test(prelude)); continue; }
+      const last = (name) => [...body.matchAll(new RegExp(`(?:^|[;{\\s])${name}\\s*:\\s*([^;{}]+)`, "gi"))].at(-1)?.[1].trim();
+      const color = last("color"), box = last("background(?:-color)?");
+      if (color === undefined && box === undefined) continue;
+      const strong = /!\s*important/i, value = (v) => v?.replace(strong, "").trim();
+      const rule = { color: value(color), box: value(box), strongText: strong.test(color ?? ""), strongBox: strong.test(box ?? "") };
+      for (const q of prelude.split(",")) { const sel = selector(q); if (sel) out.push({ ...sel, maybe: sel.maybe || maybe, rule }); }
+    }
+  }
+  const useRules = (list) => {
+    rules = list; byKey = new Map(); found = new Map();
+    rules.forEach((r, order) => { const l = r.parts.at(-1), key = l.id ? "#" + l.id : l.classes.length ? "." + l.classes[0] : l.tag ?? "*"; r.order = order; if (!byKey.has(key)) byKey.set(key, []); byKey.get(key).push(r); });
+  };
+  const fits = (part, el) => (!part.tag || part.tag === el.tag) && (!part.id || part.id === el.id) && part.classes.every((c) => el.classes.includes(c));
+  const under = (parts, k, open, n) => { // parts[k] is fitted; the ones before it have to be around, from open[n - 1] up
+    if (!k) return true;
+    for (let i = n - 1; i >= 0; i--) { if (fits(parts[k - 1], open[i]) && under(parts, k - 1, open, i)) return true; if (parts[k].child) return false; }
+    return false;
+  };
+  /** The rules that give an element its text colour and its box: { text, box, unsure (the box depends on more) }. */
+  function look(el, open) {
+    const key = `${el.tag}#${el.id}.${el.classes.join(".")}`;
+    if (!found.has(key)) found.set(key, ["#" + el.id, ...el.classes.map((c) => "." + c), el.tag, "*"].flatMap((k) => byKey.get(k) ?? []).filter((r) => fits(r.parts.at(-1), el)));
+    let text = null, box = null, unsure = false;
+    const over = (a, b, strong) => !b || (a.rule[strong] !== b.rule[strong] ? a.rule[strong] : a.weight !== b.weight ? a.weight > b.weight : a.order >= b.order);
+    for (const r of found.get(key)) {
+      if (!under(r.parts, r.parts.length - 1, open, open.length)) continue;
+      if (r.maybe) { if (r.rule.box !== undefined) unsure = true; continue; }
+      if (r.rule.color !== undefined && over(r, text, "strongText")) text = r;
+      if (r.rule.box !== undefined && over(r, box, "strongBox")) box = r;
+    }
+    return { text, box, unsure };
+  }
   // A variable may be used for text and for boxes, which need different colours: each one with a colour gets two
   // more versions, and a property takes the one for its role. "255, 0, 0" is for rgb(var(--x)).
   const ROLE = { text: "-dkt", box: "-dks", paint: "" };
@@ -165,7 +236,7 @@ export function htmlRecolorer(theme) {
       darkText ||= bright;
       let at = out.length - 1;
       while (at > 0 && !parsed[at]) at--;
-      out[at] = `${out[at].trimEnd()};color:${rgbToHex(bright ? inkOn([0, 0, 0], back) : mapper.text)}`;
+      out[at] = `${out[at].trimEnd()};color:${rgbToHex(boxInk(back).now)}`;
     }
     return { out, back };
   }
@@ -221,34 +292,64 @@ export function htmlRecolorer(theme) {
         for (let k = open.length - 1; k >= 0 && !stop.includes(open[k].tag); k--) if (CLOSES[tag].includes(open[k].tag)) first = k;
         if (first >= 0) open.length = first;
       }
-      const over = open.at(-1)?.back ?? null;
-      let back = null, ink = false;
+      const get = (name) => { const v = new RegExp(`\\s${name}${VALUE}`, "i").exec(attrs)?.[1]; return v === undefined ? "" : v.replace(/^["']|["']$/g, "").trim(); };
+      const up = open.at(-1), el = { tag, id: get("id"), classes: get("class").split(/\s+/).filter(Boolean) }, styles = rules.length ? look(el, open) : { text: null, box: null, unsure: false };
+      // the box that a rule gives it, or the one around. When that is not known, neither is what its text needs
+      const ruled = styles.box && sure(styles.box.rule.box) ? boxColor(styles.box.rule.box) : null, unknown = styles.unsure || (styles.box && !ruled && !/^(?:none|transparent|inherit|initial|unset|0)\b/i.test(styles.box.rule.box));
+      const over = unknown ? null : ruled ?? up?.back ?? null;
+      let back = null, ink = false, fresh = null; // fresh: the text colour it gets here, { rgb: old, now }
       const edit = (attribute, map) => { attrs = attrs.replace(new RegExp(`(\\s${attribute})${VALUE}`, "gi"), (_, a, v) => { const q = /^["']/.test(v) ? v[0] : '"'; return `${a}=${q}${map(/^["']/.test(v) ? v.slice(1, -1) : v)}${q}`; }); };
-      const text = over ? (rgb) => inkOn(rgb, over) : asText;
+      const flat = tag === "body" || styles.box ? null : boxColor(legacy(get("bgcolor"))), below = flat ?? over, text = below ? (rgb) => inkOn(rgb, below) : asText;
       if (/\sstyle\s*=/i.test(attrs)) edit("style", (v) => {
         const code = v.replace(/&quot;/g, '"'), list = /(?:^|;)\s*background(?:-color)?\s*:\s*([^;]+)/i.exec(code);
-        back = list && boxColor(list[1]); ink = /(?:^|;)\s*color\s*:/i.test(code);
-        return css(code, back ? null : over).replace(/"/g, "&quot;");
+        const own = /(?:^|;)\s*color\s*:\s*([^;]+)/i.exec(code), c = own && cssColor(known(own[1].replace(/!\s*important/i, "").trim()));
+        back = list && boxColor(list[1]); ink = !!own;
+        if (own) fresh = c ? { rgb: c.rgb, now: back ?? below ? inkOn(c.rgb, back ?? below) : asText(c.rgb) } : { rgb: null, now: null };
+        if (back && !own && (lightToo || contrast(mapper.text, back) < 4.5)) fresh = boxInk(back);
+        return css(code, back ? null : below).replace(/"/g, "&quot;");
       });
       if (/\s(?:bg|border)?color\s*=/i.test(attrs)) {
-        edit("bgcolor", (v) => { const c = legacy(v); back ??= boxColor(c); return recolor(c, mapper.mapSurface); });
+        edit("bgcolor", (v) => { const c = legacy(v); back ??= flat; return recolor(c, mapper.mapSurface); });
         edit("bordercolor", (v) => recolor(legacy(v), mapper.mapPaint));
-        if (tag === "font" || tag === "basefont") edit("color", (v) => recolor(legacy(v), text)); else if (tag === "hr") edit("color", (v) => recolor(legacy(v), mapper.mapPaint));
+        if (tag === "font" || tag === "basefont") edit("color", (v) => { const c = cssColor(legacy(v).trim()); if (c) fresh ??= { rgb: c.rgb, now: text(c.rgb) }; return recolor(legacy(v), text); }); else if (tag === "hr") edit("color", (v) => recolor(legacy(v), mapper.mapPaint));
         // <td bgcolor="yellow">: the text on it, too
         const bright = back && contrast(mapper.text, back) < 4.5, own = new RegExp(`\\sstyle${VALUE}`, "i").exec(attrs)?.[1].replace(/^["']|["']$/g, "");
         if (back && !ink && tag !== "body" && (bright || lightToo) && !/(?:^|;)\s*color\s*:/i.test(own ?? "")) {
           darkText ||= bright;
-          const color = `color:${rgbToHex(bright ? inkOn([0, 0, 0], back) : mapper.text)}`;
+          fresh ??= boxInk(back);
+          const color = `color:${rgbToHex(boxInk(back).now)}`;
           if (own === undefined) attrs = ` style="${color}"${attrs}`; else edit("style", (v) => `${color};${v}`);
         }
       }
       if (tag === "body") { edit("(?:text|a?link|vlink)", (v) => recolor(legacy(v), asText)); back = null; }
       if (/\s(?:fill|stroke|stop-color)\s*=/i.test(attrs)) edit("(?:fill|stroke|stop-color)", (v) => (/^url/i.test(v.trim()) ? v : recolor(v, mapper.mapPaint)));
-      if (!VOID.has(tag) && !/\/\s*$/.test(attrs)) open.push({ tag, back: back ?? over });
+      if (VOID.has(tag) || /\/\s*$/.test(attrs)) return `<${name}${attrs}>`;
+      const on = tag === "html" || tag === "body" ? null : back ?? over;
+      let words = fresh ?? { rgb: up?.rgb ?? [0, 0, 0], now: up ? up.now : mapper.text };
+      if (!fresh) {
+        const c = styles.text && sure(styles.text.rule.color) ? cssColor(known(styles.text.rule.color)) : null, alone = styles.text?.rule.box !== undefined ? boxColor(styles.text.rule.box) : null;
+        if (c) words = { rgb: c.rgb, now: alone ? inkOn(c.rgb, alone) : asText(c.rgb) };
+        else if (styles.text && !/^inherit$/i.test(styles.text.rule.color)) words = { rgb: null, now: null };
+        else if (tag === "a" && !styles.text) words = { rgb: [0, 0, 0.93], now: hexToRgb(link) };
+        // text that is not readable on the box: a colour of its own
+        if (on && words.now && contrast(words.now, on) < 4.5) {
+          words.now = inkOn(words.rgb ?? [0, 0, 0], on);
+          darkText ||= contrast(mapper.text, on) < 4.5;
+          const color = `color:${rgbToHex(words.now)}${styles.text?.rule.strongText ? " !important" : ""}`;
+          if (/\sstyle\s*=/i.test(attrs)) edit("style", (v) => (v.trim() ? `${v.replace(/;?\s*$/, "")};${color}` : color)); else attrs = ` style="${color}"${attrs}`;
+        }
+      }
+      open.push({ ...el, back: on, ...words });
       return `<${name}${attrs}>`;
     });
   }
-  const collectFrom = (s) => { for (const m of s.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style/gi)) collect(m[1].replace(/\/\*[\s\S]*?\*\//g, "")); };
+  const collectFrom = (s) => {
+    const own = shared.filter((x) => x.always || s.includes(x.name)).flatMap((x) => x.rules);
+    for (const m of s.matchAll(/<style\b([^>]*)>([\s\S]*?)<\/style/gi)) { const code = m[2].replace(/\/\*[\s\S]*?\*\//g, ""); collect(code); if (!/\bmedia\s*=\s*["']?print/i.test(m[1])) readRules(code, own); }
+    useRules(own);
+  };
+  /** A style sheet of its own: name: its file name, always: used by another sheet. */
+  const collectSheet = (s, name, always = false) => { const code = s.replace(/\/\*[\s\S]*?\*\//g, ""), list = []; collect(code); readRules(code, list); shared.push({ name, always, rules: list }); };
   /** Once more, when it turns out that a box got dark text: the dark boxes in it then need light text. */
   const twice = (s, run) => { const out = run(s); if (!darkText || lightToo) return out; lightToo = true; return run(s); };
   const page = (s) => {
@@ -261,5 +362,5 @@ export function htmlRecolorer(theme) {
   };
   /** A picture made of shapes. Shapes without a colour are black. */
   const svg = (s) => { collectFrom(s); return tags(sayUtf8(s)).replace(/<svg\b(?![^>]*\sfill\s*=)/i, `$& fill="${text}"`); };
-  return { mapper, css: (s) => twice(sayUtf8(s), css), page, svg, base, collect: (s) => collect(s.replace(/\/\*[\s\S]*?\*\//g, "")) };
+  return { mapper, css: (s) => twice(sayUtf8(s), css), page, svg, base, collect: collectSheet };
 }

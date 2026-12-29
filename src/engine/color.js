@@ -120,6 +120,7 @@ export function createMapper(theme, opts = {}) {
   }
 
   /** Ensure foreground has at least `target` contrast against backdrop, moving only lightness. */
+  // a little more than the target: colours are written with 8 bits
   function ensureContrast(fg, backdrop, target = minTextContrast) {
     if (contrast(fg, backdrop) >= target) return fg;
     const [L, C, h] = rgbToOklch(fg);
@@ -129,7 +130,7 @@ export function createMapper(theme, opts = {}) {
       for (let i = 0; i < 20; i++) {
         const mid = (lo + hi) / 2;
         const c = oklchToRgb(mid, C, h);
-        if (contrast(c, backdrop) >= target) { best = c; hi = mid; } else lo = mid;
+        if (contrast(c, backdrop) >= target + 0.04) { best = c; hi = mid; } else lo = mid;
       }
       return best;
     };

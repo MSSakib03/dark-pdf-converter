@@ -100,6 +100,9 @@ export function pptxToHtml(bytes: Uint8Array): string {
     const solid = (xml: string) => (/<a:noFill\s*\/>/.test(xml.split("<a:ln")[0]) ? null : fill(/<a:solidFill>[\s\S]*?<\/a:solidFill>|<a:gradFill\b[\s\S]*?<\/a:gradFill>/.exec(xml.split("<a:ln")[0])?.[0]));
     const parts = [name, layout, master].map(read);
     const bg = parts.map((x) => fill(/<p:bg>[\s\S]*?<\/p:bg>/.exec(x)?.[0])).find(Boolean) ?? theme[MAP.bg1] ?? "FFFFFF", ink = theme[MAP.tx1] ?? "000000";
+    // a picture as the background
+    const from = [name, layout, master].find((n) => /<p:bg>/.test(read(n))), blipId = from && /<a:blip\b[^>]*r:embed="([^"]+)"/.exec(/<p:bg>[\s\S]*?<\/p:bg>/.exec(read(from))?.[0] ?? "")?.[1];
+    const bgTarget = from && blipId ? (new RegExp(`<Relationship\\b[^>]*Id="${blipId}"[^>]*>`).exec(relsOf(from))?.[0].match(/\bTarget="([^"]+)"/) ?? [])[1] : null, bgUrl = from && bgTarget ? dataUrl(resolve(from, bgTarget)) : null;
     /** Position of a placeholder that has none of its own: from the layout, then the master. */
     const inherited = (ph: string) => {
       const type = attr(ph, "type") ?? "body", idx = attr(ph, "idx");
@@ -137,9 +140,9 @@ export function pptxToHtml(bytes: Uint8Array): string {
       }
       html += `<div class="sp" style="${ph && !title ? "justify-content:flex-start;" : ""}left:${pct(attr(off, "x"), W)};top:${pct(attr(off, "y"), H)};width:${pct(attr(ext, "cx"), W)};height:${pct(attr(ext, "cy"), H)};${back ? `background:#${back};` : ""}${line && !blip ? `outline:1px solid #${line};` : ""}">${inner}</div>`;
     }
-    body += `<div class="no">${k + 1}</div><div class="slide" style="aspect-ratio:${W}/${H};background:#${bg};color:#${ink}">${html}</div>`;
+    body += `<div class="no">${k + 1}</div><div class="slide" style="aspect-ratio:${W}/${H};background:#${bg};color:#${ink}">${bgUrl ? `<img class="bg" src="${bgUrl}" alt=""/>` : ""}${html}</div>`;
   });
   return page(body || "<p>This presentation has no slides.</p>", `body{padding:12px}.no{color:#a1a1aa;font-size:12px;margin:10px 0 4px}.slide{position:relative;container-type:inline-size;overflow:hidden;border-radius:4px;box-shadow:0 2px 12px #0008}
 .sp{position:absolute;box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;justify-content:center;padding:.6cqw 1cqw}.sp p{margin:0;line-height:1.2}.sp img{position:absolute;inset:0;width:100%;height:100%;object-fit:fill}
-.nopic{position:absolute;inset:0;display:grid;place-items:center;background:#8883;color:#888;font-size:1.6cqw}`);
+.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.nopic{position:absolute;inset:0;display:grid;place-items:center;background:#8883;color:#888;font-size:1.6cqw}`);
 }

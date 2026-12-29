@@ -47,7 +47,8 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
     if (!bg) continue;
     let b = backdrops.get(part);
     const photo = pictureOf(part)(/<a:blip\b[^>]*\br:embed="([^"]+)"/.exec(bg[1])?.[1]);
-    if (!b) backdrops.set(part, (b = photo ? { fill: photo, light: false, photo: true } : { fill: drawOf(n).background(bg[1]), light: false }));
+    const faint = Number(/<a:alphaModFix\b[^>]*\bamt="(\d+)"/.exec(bg[1])?.[1] ?? 100000) / 100000; // over white
+    if (!b) backdrops.set(part, (b = photo ? { fill: photo.replace(/../g, (h) => Math.round(255 + (parseInt(h, 16) - 255) * faint).toString(16).padStart(2, "0").toUpperCase()), light: false, photo: true } : { fill: drawOf(n).background(bg[1]), light: false }));
     if (b.fill && drawOf(n).lightOnPage(read(n))) b.light = true;
     shown.set(n, b);
     break;
@@ -70,13 +71,33 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
       return (title ? style("titleStyle") : /^(dt|ftr|sldNum)$/.test(type) ? style("otherStyle") : style("bodyStyle")) ?? draw.usual();
     };
   };
+  /** Position of a placeholder that has none of its own: the one in the layout, or in the master. */
+  const placeOf = (n) => {
+    const from = [related(n, "slideLayout"), masterOf(n)].filter((p) => p && p !== n).map((p) => [...read(p).matchAll(/<p:sp>[\s\S]*?<\/p:sp>/g)].map((m) => m[0]).filter((sp) => /<p:ph\b/.test(sp)));
+    const info = (sp) => { const ph = /<p:ph\b[^>]*>/.exec(sp)[0], type = /\btype="(\w+)"/.exec(ph)?.[1] ?? "body"; return { type: type === "ctrTitle" ? "title" : type === "subTitle" ? "body" : type, idx: /\bidx="(\d+)"/.exec(ph)?.[1] }; };
+    return (sp) => {
+      const me = info(sp);
+      for (const list of from) {
+        const same = list.find((q) => me.idx !== undefined && info(q).idx === me.idx) ?? list.find((q) => info(q).type === me.type), o = same && /<a:off\s+x="(-?\d+)"\s+y="(-?\d+)"\s*\/>\s*<a:ext\s+cx="(\d+)"\s+cy="(\d+)"/.exec(same);
+        if (o) return o.slice(1).map(Number);
+      }
+      return null;
+    };
+  };
+  /** What the layout and the master draw below a slide. */
+  const grounds = new Map(), groundsOf = (n, page) => {
+    if (!/^ppt\/slides\//.test(n)) return [];
+    const layout = related(n, "slideLayout"), list = /\bshowMasterSp="(?:0|false)"/.test(/<p:sld\b[^>]*>/.exec(read(n))?.[0] ?? "") ? [] : [/\bshowMasterSp="(?:0|false)"/.test(/<p:sldLayout\b[^>]*>/.exec(read(layout))?.[0] ?? "") ? null : masterOf(n), layout];
+    return list.filter(Boolean).flatMap((p) => { const key = [p, page.fill, page.now].join("|"); if (!grounds.has(key)) grounds.set(key, drawOf(n).ground(read(p), { fill: page.fill, now: page.now, picture: pictureOf(p) })); return grounds.get(key); });
+  };
   parts.forEach((n, i) => {
     onProgress({ page: Math.min(i + 1, slides.length), total: slides.length, stage: "Recolouring slides" });
     const draw = drawOf(n), b = shown.get(n), dark = !!b?.fill && !b.photo && lightness(b.fill) < 0.45, usual = usualColor(n, draw);
     if (dark) darkParts.add(n);
     // a background of medium lightness with light text on it was designed that way, too
-    const page = { fill: b?.fill ?? null, now: b?.fill ? (b.photo || (b.light && lightness(b.fill) < 0.75) ? b.fill : surface(b.fill)) : null, usual, picture: pictureOf(n) };
-    out[n] = dark ? draw.freeze(read(n), tableStyles, { fill: b.fill, now: b.fill }, usual) : draw.recolor(read(n), page, tableStyles);
+    const page = { fill: b?.fill ?? null, now: b?.fill ? (b.photo || (b.light && lightness(b.fill) < 0.75) ? b.fill : surface(b.fill)) : null, usual, picture: pictureOf(n), placeOf: placeOf(n) };
+    page.under = groundsOf(n, page);
+    out[n] = dark ? draw.freeze(read(n), tableStyles, { fill: b.fill, now: b.fill, placeOf: page.placeOf }, usual) : draw.recolor(read(n), page, tableStyles);
     // charts and diagrams go with the slide that shows them
     for (const m of inside(n)) for (const part of [m, ...inside(m)]) out[part] ??= dark ? draw.freeze(read(part), "", { fill: b.fill, now: b.fill }) : draw.recolor(read(part), { fill: page.fill, now: page.now });
   });

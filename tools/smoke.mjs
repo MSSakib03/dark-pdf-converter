@@ -723,7 +723,11 @@ for (const [name, want, input] of [
   const web = (text, name = "a.html") => dec8(convertFile(mupdf, fflate, enc8(text), { theme, fileName: name }).bytes);
   check("html: a white card in a yellow box", /<div style="background:#262626;color:#F6F6F6">/.test(web('<div style="background:#ffeb3b">a<div style="background:#fff">b</div></div>')));
   check("html: opacity from a variable", /background:rgba\(38,38,38,var\(--o\)\)/.test(web("<style>p{background:rgb(255 255 255/var(--o))}</style>").replace(/var\(--o-dks,var\(--o\)\)/, "var(--o)")));
-  check("html: cells without end tags", /<font color="#5287FF">/i.test(web("<table><tr><td bgcolor=yellow>a<tr><td><font color=navy>b</font></table>")));
+  check("html: cells without end tags", /<font color="#5387FF">/i.test(web("<table><tr><td bgcolor=yellow>a<tr><td><font color=navy>b</font></table>")));
+  const wsp = (y, h, fill, text = "") => `<w:p><w:r><w:drawing><wp:anchor behindDoc="0" relativeHeight="${y}"><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>${y}</wp:posOffset></wp:positionV><wp:extent cx="900000" cy="${h}"/><wps:wsp><wps:spPr>${fill}</wps:spPr>${text ? `<wps:txbx><w:txbxContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx>` : ""}</wps:wsp></wp:anchor></w:drawing></w:r></w:p>`;
+  check("docx: a text box over a bright shape, and one beside it", /w:val="000000"\/><\/w:rPr><w:t>on it/.test(word3(wsp(1000, 900000, fill("FFC000")) + wsp(200000, 300000, "<a:noFill/>", "on it"))) && !/w:val="000000"\/><\/w:rPr><w:t>beside/.test(word3(wsp(1000, 900000, fill("FFC000")) + wsp(2000000, 300000, "<a:noFill/>", "beside"))));
+  check("html: the text of a rule on a box of another rule", /color:#000000[^>]*><b>x/.test(web('<style>td.y{background:#ffc000}p.t{color:#000000}</style><table><tr><td class="y"><p class="t"><b>x</b></p></td></tr></table>')) && !/<p[^>]*style/.test(web('<style>td.y:hover{background:#ffc000}p.t{color:#000000}</style><table><tr><td class="y"><p class="t">x</p></td></tr></table>')));
+  check("pptx: a dark panel under light text stays dark", (() => { const x = slide(sp(0, fill("1F2A44"), "") + sp(0, "<a:noFill/>", "light").replace('val="000000"', 'val="FFFFFF"')); return x.includes('val="1F2A44"') && inkOf(x, "light") === "FFFFFF"; })());
   check("markdown: a badge with its addresses at the end", web("[![B][i]][l]\n\n[i]: https://a.b/x.svg\n[l]: https://l.l\n", "a.md").includes('<a href="https://l.l"><img alt="B" src="https://a.b/x.svg"/></a>'));
 }
 

@@ -7,6 +7,7 @@ import { createMapper, hexToRgb, rgbToHex } from "./color.js";
 import { drawingRecolorer, officeColors, parseTheme } from "./drawing.js";
 import { cssColor, htmlRecolorer } from "./css.js";
 import { recolorMedia } from "./media.js";
+import { partName } from "./xml.js";
 import { ConversionError } from "./errors.js";
 
 const HIGHLIGHT = { yellow: "FFFF00", green: "00FF00", cyan: "00FFFF", magenta: "FF00FF", blue: "0000FF", red: "FF0000", darkBlue: "000080", darkCyan: "008080", darkGreen: "008000", darkMagenta: "800080", darkRed: "800000", darkYellow: "808000", darkGray: "808080", lightGray: "C0C0C0", black: "000000", white: "FFFFFF" };
@@ -81,6 +82,14 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   const draw = drawingRecolorer({ mapper, theme: parseTheme(themeXml) });
   const drawn = (xml, map) => draw.paint(xml, (c) => KEEP + map(c));
 
+  // pictures first: text on a photo, which keeps its colours, goes by its mean colour. Written at the end
+  const media = { ...files }, photos = new Map(), stay = new Set();
+  stats.images = recolorMedia(mupdf, media, /^word\/media\//, { mapper, imageMode, photoDim, svg: htmlRecolorer(theme).svg, photos });
+  /** Mean colour of the photo behind an id of a part, null for other pictures. */
+  const pictureOf = (part) => { const rels = files[part.replace(/([^/]+)$/, "_rels/$1.rels")], xml = rels ? dec.decode(rels) : ""; return (id) => { const t = id && new RegExp(`<Relationship\\b[^>]*\\bId="${id}"[^>]*>`).exec(xml)?.[0].match(/\bTarget="([^"]+)"/)?.[1]; return t ? photos.get(partName(t, part)) ?? null : null; }; };
+  /** The new colour of what is under a text: a photo stays. */
+  const groundNow = (fill) => (stay.has(fill) ? fill : surface(fill));
+
   // ---- styles: what a paragraph, a run or a part of a table looks like without properties of its own ----
   const stylesName = Object.keys(files).find((f) => /^word\/styles\d*\.xml$/.test(f)) ?? "word/styles.xml";
   const plain = (xml) => flattenShading(openRoot(xml).replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, ""));
@@ -101,7 +110,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   /** A property of a style, or of the styles it is based on. */
   const styled = (type, id, get) => { for (let s = styles.get(type + ":" + id), k = 0; s && k < 20; s = styles.get(type + ":" + s.base), k++) { const v = get(s); if (v !== undefined && v !== null) return v; } return null; };
   /** The new colour of a style's text, for text that takes it over. */
-  const newColor = (color, fill) => (color ? ink(color, fill) : fill && !readable(textHex, surface(fill)) ? ink(null, fill) : textHex);
+  const newColor = (color, fill) => (color ? ink(color, fill) : fill && !readable(textHex, groundNow(fill)) ? ink(null, fill, groundNow(fill)) : textHex);
 
   const COLOR_EL = /<w:color\b[^>]*?\/>/;
   /**
@@ -111,7 +120,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   const fitRun = (inner, where) => {
     const cut = inner.indexOf("<w:rPrChange"), tail = cut < 0 ? "" : inner.slice(cut), look = runLook(inner), own = look.fill, fill = own ?? where.fill;
     let head = cut < 0 ? inner : inner.slice(0, cut);
-    const now = fill && surface(fill), named = look.color !== undefined, seen = (named ? look.color : where.color) ?? where.auto ?? null;
+    const now = fill && groundNow(fill), named = look.color !== undefined, seen = (named ? look.color : where.color) ?? where.auto ?? null;
     if (own) { // the fixed palette of highlights has no dark colours: they become shading
       if (/<w:highlight\b/.test(head)) stats.highlight++;
       head = head.replace(/<w:highlight\b[^>]*\/>/, "").replace(/<w:shd\b[^>]*?(?:\/>|>\s*<\/w:shd>)/, "");
@@ -160,10 +169,66 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   /** A VML colour ("#fc0", "yellow", "white [3201]") -> six digits, or null. */
   const vmlColor = (v) => { const c = cssColor((v ?? "").replace(/\s*\[[^\]]*\]\s*$/, "").trim()); return c && hex(c.rgb); };
   /**
+   * Text boxes without a fill that lie on a filled shape or a photo (cover pages): { over: start of a text box -> what
+   * it lies on, under: starts of the shapes that have such text }. Only for places that can be compared: on the same
+   * page, at the same paragraph, or in the same group.
+   */
+  function layers(xml, pictureOf) {
+    const over = new Map(), under = new Set(), items = [];
+    if (!/<wps:wsp[\s>]/.test(xml)) return { over, under };
+    const twips = (tag, name, other) => (Number(attr(new RegExp(`<w:${tag}\\b[^>]*>`).exec(xml)?.[0], "w:" + name)) || other) * 635;
+    const width = twips("pgSz", "w", 12240), height = twips("pgSz", "h", 15840), left = twips("pgMar", "left", 1440), top = twips("pgMar", "top", 1440), right = twips("pgMar", "right", 1440), bottom = twips("pgMar", "bottom", 1440);
+    const four = (b, off, ext) => { const o = new RegExp(`<a:${off}\\s+x="(-?\\d+)"\\s+y="(-?\\d+)"`).exec(b), e = new RegExp(`<a:${ext}\\s+cx="(\\d+)"\\s+cy="(\\d+)"`).exec(b); return o && e ? [o[1], o[2], e[1], e[2]].map(Number) : null; };
+    /** One direction of an anchor: [distance, whether it is from the page]. */
+    const place = (b, dir, size, total, before, after) => {
+      const el = new RegExp(`<wp:position${dir}\\b[^>]*>([\\s\\S]*?)</wp:position${dir}>`).exec(b), from = attr(el?.[0], "relativeFrom"), at = /<wp:posOffset>\s*(-?\d+)/.exec(el?.[1] ?? "")?.[1], align = /<wp:align>\s*(\w+)/.exec(el?.[1] ?? "")?.[1];
+      const [start, room] = from === "page" ? [0, total] : from === "margin" || from === "column" ? [before, total - before - after] : from === "paragraph" ? [0, null] : [null, null];
+      if (start === null) return null;
+      const d = at !== undefined ? Number(at) : room === null ? null : /^(left|top|inside)$/.test(align) ? 0 : align === "center" ? (room - size) / 2 : /^(right|bottom|outside)$/.test(align) ? room - size : null;
+      return d === null ? null : [start + d, from !== "paragraph"];
+    };
+    let page = 0, para = 0, no = 0, now = null, maps = [];
+    for (const m of xml.matchAll(/<mc:Fallback>[\s\S]*?<\/mc:Fallback>|<wps:txbx\b[\s\S]*?<\/wps:txbx>|<wp:(?:anchor|inline)\b[^>]*>|<\/wp:(?:anchor|inline)>|<wpg:(?:grpSp|wgp)>|<\/wpg:(?:grpSp|wgp)>|<wps:wsp[\s>]|<pic:pic[\s>]|<w:p[\s>]|<w:br\b[^>]*w:type="page"|<w:lastRenderedPageBreak\b|<w:sectPr\b/g)) {
+      const t = m[0], at = m.index;
+      if (/^<w:p[\s>]/.test(t)) para++;
+      else if (/^<w:(br|last|sect)/.test(t)) page++;
+      else if (/^<wp:/.test(t)) {
+        const head = xml.slice(at, at + 3000), e = /<wp:extent\s+cx="(\d+)"\s+cy="(\d+)"/.exec(head), w = Number(e?.[1]), h = Number(e?.[2]);
+        const inline = t.startsWith("<wp:inline"), x = inline ? [0] : place(head, "H", w, width, left, right), y = inline ? [0] : place(head, "V", h, height, top, bottom);
+        now = e ? { rect: x && y ? [x[0], y[0], w, h] : [0, 0, w, h], key: inline || !x || !y ? "own" + no++ : y[1] ? "page" + page : "para" + para, z: (/\bbehindDoc="(?:1|true)"/.test(t) ? -1e12 : 0) + (Number(attr(t, "relativeHeight")) || 0) } : null;
+        maps = [];
+      } else if (/^<\/wp:/.test(t)) now = null;
+      else if (/^<\/wpg:/.test(t)) maps.pop();
+      else if (!now) continue;
+      else if (/^<wpg:/.test(t)) {
+        const pr = /<wpg:grpSpPr\b[^>]*>([\s\S]*?)<\/wpg:grpSpPr>/.exec(xml.slice(at, at + 3000))?.[1] ?? "", up = maps.at(-1), to = up ? four(pr, "off", "ext") : now.rect, from = four(pr, "chOff", "chExt") ?? (up ? null : [0, 0, now.rect[2], now.rect[3]]), up1 = up ?? ((r) => r);
+        const kx = to && from?.[2] ? to[2] / from[2] : 1, ky = to && from?.[3] ? to[3] / from[3] : 1;
+        maps.push(to && from ? ([x, y, w, h]) => up1([to[0] + (x - from[0]) * kx, to[1] + (y - from[1]) * ky, w * kx, h * ky]) : up1);
+      } else if (/^<(wps|pic):/.test(t)) {
+        const pic = t.startsWith("<pic"), rest = xml.slice(at, xml.indexOf(pic ? "</pic:pic>" : "</wps:wsp>", at)), cut = rest.indexOf("<wps:txbx"), own = cut < 0 ? rest : rest.slice(0, cut), box = maps.length ? four(own, "off", "ext") : now.rect, rect = box && (maps.at(-1)?.(box) ?? box);
+        if (!rect || /<a:xfrm\b[^>]*\brot="(?!0")/.test(own)) continue;
+        let fill = null;
+        if (pic) { fill = pictureOf(/\br:embed="([^"]+)"/.exec(own)?.[1]); if (fill) stay.add(fill); }
+        else { const f = draw.fillOf(/<wps:spPr\b[\s\S]*?<\/wps:spPr>/.exec(own)?.[0] ?? "", /<wps:style>[\s\S]*?<\/wps:style>/.exec(own)?.[0] ?? ""); fill = f && f.alpha >= 0.5 ? f.fill : null; }
+        const text = !fill && /<w:t(?:\s[^>]*)?>[^<]*[^\s<]/.test(rest);
+        if (text || (fill && Math.min(rect[2], rect[3]) > 150000)) items.push({ at, key: now.key, z: now.z, rect, text, fill, pic });
+      }
+    }
+    items.forEach((t, i) => {
+      if (!t.text) return;
+      const x = t.rect[0] + t.rect[2] / 2, y = t.rect[1] + t.rect[3] / 2;
+      let best = null;
+      items.forEach((q, k) => { if (q.fill && q.key === t.key && (q.z < t.z || (q.z === t.z && k < i)) && x >= q.rect[0] && x <= q.rect[0] + q.rect[2] && y >= q.rect[1] && y <= q.rect[1] + q.rect[3] && (!best || q.z >= best.z)) best = q; });
+      if (best) { over.set(t.at, best.fill); if (!best.pic) under.add(best.at); }
+    });
+    return { over, under };
+  }
+  /**
    * Document parts: every run is looked at together with what lies under it (its shading, its paragraph, table cell,
    * text box) and with the styles it takes its colour from.
    */
-  function fitText(xml) {
+  function fitText(xml, name) {
+    const { over, under } = layers(xml, pictureOf(name));
     const sizes = tableSizes(xml), tables = [], paras = [], boxes = [];
     const around = []; // the open tables and text boxes together, outermost first
     const enter = (list, x) => { list.push(x); around.push(x); }, leave = (list) => { const k = around.lastIndexOf(list.pop()); if (k >= 0) around.splice(k, 1); };
@@ -215,11 +280,12 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
           // a text box with its fill: the text goes by it. Without text it is a drawing like any other
           const next = xml.startsWith("<wps:txbx", at + m.length), sp = /<wps:spPr\b[\s\S]*?<\/wps:spPr>/.exec(m)?.[0] ?? "", style = /<wps:style>[\s\S]*?<\/wps:style>/.exec(m)?.[0] ?? "";
           const own = draw.fillOf(sp, style), f = own && own.alpha < 0.5 ? null : own, color = draw.fontColor(style); // a faint one is as good as none
-          enter(boxes, { fill: next ? f?.fill ?? null : null, auto: f ? color : null });
+          const below = f ? null : over.get(at) ?? null; // what a box without a fill lies on
+          enter(boxes, { fill: next ? f?.fill ?? below : null, auto: f || below ? color : null });
           stats.drawing++;
-          const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = next && own ? surface : paint;
+          const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = (next && own) || under.has(at) ? surface : paint;
           let out = sp ? m.replace(sp, () => (line ? sp.split(line).map((x) => drawn(x, map)).join(drawn(line, paint)) : drawn(sp, map))) : m;
-          if (style) out = out.replace(style, () => style.replace(/<a:fillRef\b[\s\S]*?<\/a:fillRef>/, (b) => drawn(b, map)).replace(/<a:(lnRef|effectRef)\b[\s\S]*?<\/a:\1>/g, (b) => drawn(b, paint)).replace(/<a:fontRef\b[\s\S]*?<\/a:fontRef>/, (b) => drawn(b, (c) => ink(c, f?.fill ?? null))));
+          if (style) out = out.replace(style, () => style.replace(/<a:fillRef\b[\s\S]*?<\/a:fillRef>/, (b) => drawn(b, map)).replace(/<a:(lnRef|effectRef)\b[\s\S]*?<\/a:\1>/g, (b) => drawn(b, paint)).replace(/<a:fontRef\b[\s\S]*?<\/a:fontRef>/, (b) => drawn(b, (c) => { const g = f?.fill ?? below; return ink(c, g, g && groundNow(g)); })));
           return out;
         }
         case "v:fill": return m.replace(/\b(color2?)="([^"]*)"/g, (x, name, v) => { const c = vmlColor(v); return c ? `${name}="#${KEEP}${boxes.at(-1)?.fill ? surface(c) : paint(c)}"` : x; });
@@ -296,7 +362,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     if (name !== MAIN && !PARTS.test(name)) continue;
     let xml = plain(dec.decode(files[name])); // without theme attributes: they would override the new colours
     // drawings: colours in a:srgbClr that fitText() has worked out are protected by the marker
-    xml = recolor(STYLES.test(name) ? fitStyles(xml) : fitText(xml)).replaceAll(KEEP, "");
+    xml = recolor(STYLES.test(name) ? fitStyles(xml) : fitText(xml, name)).replaceAll(KEEP, "");
     if (name === MAIN) {
       // the page colour: set it, or replace an existing one (usually white)
       if (/<w:background\b/.test(xml)) xml = xml.replace(/<w:background\b[^>]*?(?:\/>|>[\s\S]*?<\/w:background>)/, `<w:background w:color="${hex(mapper.bg)}"/>`); // also in place of a gradient or a texture
@@ -342,7 +408,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   if (themeName) files[themeName] = enc.encode(draw.theme(themeXml));
 
   onProgress({ page: 2, total: 2, stage: "Processing images" });
-  stats.images = recolorMedia(mupdf, files, /^word\/media\//, { mapper, imageMode, photoDim, svg: htmlRecolorer(theme).svg });
+  for (const name in media) if (/^word\/media\//.test(name)) files[name] = media[name];
   const bytes = fflate.zipSync(files, { level: 6 });
   return { bytes, report: { ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings: [], stats } };
 }

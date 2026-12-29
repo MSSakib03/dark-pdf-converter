@@ -21,7 +21,7 @@ function inline(text, refs = new Map()) {
     .replace(/!\[([^\[\]]*)\](?:\[([^\[\]]*)\])?(?![(:])/g, (m, alt, name) => { const url = address(name || alt); return url ? hold(`<img alt="${quoted(alt)}" src="${esc(url).replace(/"/g, "%22")}"/>`) : m; })
     .replace(/\[([^\[\]]+)\](?:\[([^\[\]]*)\])?(?![(:])/g, (m, label, name) => { const url = address(name || label); return url ? `[${label}](${esc(url)})` : m; });
   s = s
-    .replace(new RegExp(`\\[([^\\]]+)\\]\\(${URL}\\)`, "g"), (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? hold(`<a href="${url.replace(/"/g, "%22")}">`) + label + hold("</a>") : label))
+    .replace(new RegExp(`\\[([^\\]]+)\\]\\(${URL}\\)`, "g"), (_, label, url) => (/^(https?:|mailto:)/i.test(url) || !/^[a-z][\w+.-]*:/i.test(url) ? hold(`<a href="${url.replace(/"/g, "%22")}">`) + label + hold("</a>") : label))
     .replace(/&lt;(https?:\/\/(?:[^\s&]|&amp;)+)&gt;/g, (_, url) => hold(`<a href="${url}">${url}</a>`))
     .replace(/\*\*\*(?=\S)([^*]*?\S)\*\*\*/g, "<strong><em>$1</em></strong>")
     .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "<strong>$2</strong>")

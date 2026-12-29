@@ -9,7 +9,8 @@ export function convertEpub(mupdf, fflate, files, { theme, imageMode = "smart", 
   const { mapper, css, page, svg, collect } = htmlRecolorer(theme), enc = new TextEncoder();
   const names = Object.keys(files), pages = names.filter((n) => /\.(x?html?|xml)$/i.test(n) && !/^META-INF\//.test(n));
   const sheets = names.filter((n) => /\.css$/i.test(n));
-  for (const n of sheets) collect(decodeText(files[n], true));
+  const texts = sheets.map((n) => decodeText(files[n], true)), last = (n) => n.slice(n.lastIndexOf("/") + 1);
+  sheets.forEach((n, i) => collect(texts[i], last(n), texts.some((t) => /@import/i.test(t) && t.includes(last(n)))));
   for (const n of sheets) css(decodeText(files[n], true)); // whether there are bright boxes counts for all files
   let count = 0;
   pages.forEach((n, i) => {
