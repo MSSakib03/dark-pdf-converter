@@ -63,6 +63,35 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     return marked === head ? rPrInner : marked + (cut < 0 ? "" : rPrInner.slice(cut));
   };
 
+  /** Patterned shading ("solid", "pct15", stripes) as the plain colour it gives: its pattern colour is mostly automatic (black). */
+  const flattenShading = (xml) => xml.replace(/<w:shd\b[^>]*>/g, (el) => {
+    const get = (k) => new RegExp(`\\bw:${k}="([^"]*)"`).exec(el)?.[1] ?? "", val = get("val");
+    const share = val === "solid" ? 1 : /^pct\d+$/.test(val) ? Number(val.slice(3)) / 100 : /^thin/.test(val) ? 0.25 : /(Stripe|Cross)$/.test(val) ? 0.5 : 0;
+    if (!share) return el;
+    const color = (v, auto) => hexToRgb("#" + (/^[0-9A-Fa-f]{6}$/.test(v) ? v : auto)), fg = color(get("color"), "000000"), bg = color(get("fill"), "FFFFFF");
+    return `<w:shd w:val="clear" w:color="auto" w:fill="${hex(bg.map((v, i) => v + (fg[i] - v) * share))}"${el.endsWith("/>") ? "/>" : ">"}`;
+  });
+  /**
+   * Text on a fill that stays bright (yellow, orange, light green): the default colour of the dark page is not readable
+   * there. Returns the colour a run needs, given its own (6 digits, or null for automatic); null: nothing to do.
+   */
+  const readableOn = (own, fill) => {
+    const back = mapper.mapSurface(hexToRgb("#" + fill)), rgb = own && hexToRgb("#" + own);
+    const usual = !own ? mapper.text : isLight(own) ? rgb : mapper.mapText(rgb);
+    if (contrast(usual, back) >= 4.5) return null;
+    const wanted = rgb ?? [0, 0, 0]; // automatic text was black there
+    return hex(contrast(wanted, back) >= 4.5 ? wanted : mapper.ensureContrast(usual, back));
+  };
+  const COLOR_EL = /<w:color\b[^>]*?\/>/;
+  /** Run properties with a colour that is readable on the fill of the cell or paragraph around the run. */
+  const onFill = (inner, fill) => {
+    const cut = inner.indexOf("<w:rPrChange"), head = cut < 0 ? inner : inner.slice(0, cut), el = COLOR_EL.exec(head)?.[0];
+    const c = readableOn(/w:val="([0-9A-Fa-f]{6})"/.exec(el ?? "")?.[1] ?? null, fill);
+    if (!c) return inner;
+    const now = `<w:color w:val="${KEEP}${c}"/>`;
+    return (el ? head.replace(el, now) : insertBefore(head, AFTER_COLOR, now)) + (cut < 0 ? "" : inner.slice(cut));
+  };
+
   // original theme colours, for shapes that stay as designed
   const themeName = Object.keys(files).find((f) => /^word\/theme\/theme\d*\.xml$/.test(f));
   const themeColors = {};
@@ -86,12 +115,19 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   /** Document parts: runs inside a table cell or paragraph with a kept fill keep their colour. */
   function markKept(xml) {
     const cells = [], paras = [];
-    const TOKEN = /<w:tc(?=[\s>])[^>]*>|<\/w:tc>|<w:p(?=[\s>/])[^>]*>|<\/w:p>|<w:tcPr>[\s\S]*?<\/w:tcPr>|<w:pPr>[\s\S]*?<\/w:pPr>|(<w:r(?=[\s>])[^>]*>\s*<w:rPr>)([\s\S]*?)(<\/w:rPr>)/g;
+    const TOKEN = /<w:tc(?=[\s>])[^>]*>|<\/w:tc>|<w:p(?=[\s>/])[^>]*>|<\/w:p>|<w:tcPr>[\s\S]*?<\/w:tcPr>|<w:pPr>[\s\S]*?<\/w:pPr>|(<w:r(?=[\s>])[^>]*>\s*<w:rPr>)([\s\S]*?)(<\/w:rPr>)|<w:r(?=[\s>])[^>]*>(?!\s*<w:rPr\b)/g;
     return xml.replace(TOKEN, (m, rOpen, rInner, rClose) => {
       if (rOpen !== undefined) {
         const own = fillOf(rInner);
         const fill = own ?? paras.at(-1) ?? cells.at(-1) ?? null;
-        return fill ? rOpen + keepColor(rInner, fill) + rClose : m;
+        if (!fill) return m;
+        // a run with a fill of its own is looked at again in fixRunProps
+        const fixed = own ? rInner : onFill(rInner, fill);
+        return rOpen + (fixed === rInner ? keepColor(rInner, fill) : fixed) + rClose;
+      }
+      if (/^<w:r[\s>]/.test(m)) { // no properties at all
+        const fill = paras.at(-1) ?? cells.at(-1) ?? null, inner = fill ? onFill("", fill) : "";
+        return inner ? `${m}<w:rPr>${inner}</w:rPr>` : m;
       }
       if (m.startsWith("<w:tcPr>")) { if (cells.length) cells[cells.length - 1] = fillOf(m); return m; }
       if (m.startsWith("<w:pPr>")) { if (paras.length) paras[paras.length - 1] = fillOf(m); return m; }
@@ -108,7 +144,12 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     const mark = (block) => {
       const fill = fillOf(/<w:tcPr>[\s\S]*?<\/w:tcPr>/.exec(block)?.[0] ?? /<w:pPr>[\s\S]*?<\/w:pPr>/.exec(block)?.[0] ?? /<w:rPr>[\s\S]*?<\/w:rPr>/.exec(block)?.[0] ?? "");
       if (!fill) return block;
-      return block.replace(/<w:rPr>([\s\S]*?)<\/w:rPr>/, (_, inner) => `<w:rPr>${keepColor(inner, fill)}</w:rPr>`);
+      let found = false;
+      const out = block.replace(/<w:rPr>([\s\S]*?)<\/w:rPr>/, (_, inner) => { found = true; const fixed = onFill(inner, fill); return `<w:rPr>${fixed === inner ? keepColor(inner, fill) : fixed}</w:rPr>`; });
+      const inner = found ? "" : onFill("", fill);
+      if (!inner) return out;
+      const at = /<w:(?:tblPr|trPr|tcPr)\b|<\/w:tblStylePr>|$/.exec(block).index; // schema order: before the table properties
+      return `${block.slice(0, at)}<w:rPr>${inner}</w:rPr>${block.slice(at)}`;
     };
     xml = xml.replace(/<w:tblStylePr\b[^>]*>[\s\S]*?<\/w:tblStylePr>/g, mark);
     // the style's own properties: the part before its first conditional part
@@ -194,6 +235,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     let xml = dec.decode(files[name]);
     // the theme attributes go first: a kept colour must not be overridden by its theme colour
     xml = xml.replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, "");
+    xml = flattenShading(xml);
     xml = recolor(name === "word/styles.xml" ? markKeptStyles(xml) : markKept(markShapes(xml))).replaceAll('="' + KEEP, '="');
     if (name === MAIN) {
       // the page colour: set it, or replace an existing one (usually white)

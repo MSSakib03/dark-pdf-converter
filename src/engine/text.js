@@ -2,17 +2,10 @@
 // screen and uses the fonts of the device, so every script is shown (MuPDF has no Bengali or Arabic font).
 // A PDF is made from it with the browser's own "Save as PDF".
 
-import { htmlRecolorer } from "./epub.js";
+import { decodeText, htmlRecolorer } from "./epub.js";
 import { ConversionError } from "./errors.js";
 
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-
-/** UTF-8, or UTF-16 with a byte order mark. */
-export function decodeText(bytes) {
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes.subarray(2));
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes.subarray(2));
-  return new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, "");
-}
 
 /** Markdown inside one line: code, links, images, bold, italic, strike-through. */
 function inline(text) {
@@ -21,12 +14,14 @@ function inline(text) {
   let s = text.replace(/``([^`]+)``|`([^`]+)`/g, (_, a, b) => hold(`<code>${esc(a ?? b)}</code>`));
   s = esc(s)
     .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => hold(`<img alt="${alt}" src="${url.replace(/"/g, "%22")}"/>`))
-    .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? `<a href="${url.replace(/"/g, "%22")}">${label}</a>` : label))
-    .replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, '<a href="$1">$1</a>')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? hold(`<a href="${url.replace(/"/g, "%22")}">`) + label + hold("</a>") : label))
+    .replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, url) => hold(`<a href="${url}">${url}</a>`))
     .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "<strong>$2</strong>")
     .replace(/(^|[^\w*])(\*|_)(?=\S)([^*_]*?\S)\2(?![\w*])/g, "$1<em>$3</em>")
     .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>");
-  return s.replace(/\u0001(\d+)\u0001/g, (_, k) => keep[Number(k)]);
+  // code inside a link is held twice
+  for (let k = 0; k < 3 && s.includes("\u0001"); k++) s = s.replace(/\u0001(\d+)\u0001/g, (_, n) => keep[Number(n)]);
+  return s;
 }
 
 /** A small Markdown reader: headings, paragraphs, lists, quotes, code blocks, tables, rules. */
@@ -35,7 +30,8 @@ export function markdownToHtml(md) {
   let i = 0;
   const list = (indent) => { // consecutive items of one list, nested ones by indentation
     const ordered = /^\s*\d+[.)]\s/.test(lines[i]);
-    let html = ordered ? "<ol>" : "<ul>";
+    const start = ordered ? parseInt(lines[i], 10) : 1;
+    let html = !ordered ? "<ul>" : start === 1 ? "<ol>" : `<ol start="${start}">`;
     while (i < lines.length) {
       const m = /^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
       if (!m || m[1].length < indent) break;
@@ -98,12 +94,14 @@ pre.plain{background:none;padding:0;font-size:1rem;line-height:1.6}`;
  * @returns {{ bytes: Uint8Array, warnings: string[] }}
  */
 export function convertText(input, format, { theme }) {
-  const text = decodeText(input), r = htmlRecolorer(theme), warnings = [];
+  const text = decodeText(input, format === "html"), r = htmlRecolorer(theme), warnings = [];
   const hex = (rgb) => "#" + rgb.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, "0")).join("");
   if (text.includes("\u0000")) throw new ConversionError("unsupported", "This does not look like a text file.");
   let html;
   if (format === "html") {
     html = r.page(text);
+    // a page that says nothing about its encoding: a browser would guess
+    if (!/<meta\b[^>]*\bcharset\s*=/i.test(html)) html = html.replace(r.base, '<meta charset="utf-8"/>' + r.base);
     if (/<link\b[^>]*rel\s*=\s*["']?stylesheet/i.test(text)) warnings.push("This page uses style sheets from other files. Their colours are not changed.");
   } else {
     const body = format === "md" ? markdownToHtml(text) : `<pre class="plain">${esc(text)}</pre>`;

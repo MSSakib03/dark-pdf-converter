@@ -1,6 +1,6 @@
 // EPUB -> dark EPUB: colours in the style sheets and pages are recoloured; the text still reflows.
 
-import { createMapper, hexToRgb, rgbToHex, rgbToOklab } from "./color.js";
+import { contrast, createMapper, hexToRgb, rgbToHex, rgbToOklab } from "./color.js";
 import { recolorMedia } from "./media.js";
 import { ConversionError } from "./errors.js";
 
@@ -10,6 +10,27 @@ Object.assign(NAMED, { window: "ffffff", canvas: "ffffff", field: "ffffff", wind
 delete NAMED.text; // too common a word outside colours
 const hslToRgb = (h, s, l) => { const a = s * Math.min(l, 1 - l), f = (n) => { const k = (n + h / 30) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); }; return [f(0), f(8), f(4)]; };
 const COLOR = new RegExp(`#[0-9a-f]{8}\\b|#[0-9a-f]{6}\\b|#[0-9a-f]{3,4}\\b|(?:rgb|hsl)a?\\([^)]*\\)|\\b(?:${Object.keys(NAMED).join("|")})\\b(?![-\\w(])`, "gi");
+
+/**
+ * Text of a file in the encoding it is in: a byte order mark, then what the file says about itself (HTML, XML, CSS),
+ * then UTF-8, and Windows-1252 for what is not valid UTF-8, as browsers do.
+ */
+export function decodeText(bytes, markup = false) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+  const head = bytes.subarray(0, 1024);
+  let odd = 0, even = 0; // UTF-16 without a mark: every second byte of Latin text is zero
+  head.forEach((b, i) => { if (!b) { if (i & 1) odd++; else even++; } });
+  if (odd > head.length * 0.3) return new TextDecoder("utf-16le").decode(bytes);
+  if (even > head.length * 0.3) return new TextDecoder("utf-16be").decode(bytes);
+  const declared = markup ? /<\?xml\b[^>]*\bencoding\s*=\s*["']([\w.:-]+)|<meta\b[^>]*\bcharset\s*=\s*["']?([\w.:-]+)|^@charset "([\w.:-]+)"/i.exec(new TextDecoder("latin1").decode(head)) : null;
+  // a page that could be read as ASCII up to here is not UTF-16, whatever it says
+  const label = (declared?.[1] ?? declared?.[2] ?? declared?.[3] ?? "").replace(/^utf-16.*/i, "utf-8");
+  if (label) try { return new TextDecoder(label).decode(bytes).replace(/^\uFEFF/, ""); } catch { /* unknown name */ }
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, ""); } catch { return new TextDecoder("windows-1252").decode(bytes); }
+}
+/** The text is written as UTF-8: what it says about its encoding follows. */
+const sayUtf8 = (s) => s.replace(/^(\s*<\?xml\b[^>]*\bencoding\s*=\s*["'])[^"']*/i, "$1utf-8").replace(/(<meta\b[^>]*\bcharset\s*=\s*["']?)[\w.:-]+/gi, "$1utf-8").replace(/^@charset "[^"]*"/i, '@charset "utf-8"');
 
 /** Recolouring of web pages and style sheets for a theme: { css(text), page(html), base (default rules) }. */
 export function htmlRecolorer(theme) {
@@ -33,21 +54,40 @@ export function htmlRecolorer(theme) {
   const write = (rgb, a) => (a >= 1 ? rgbToHex(rgb) : `rgba(${rgb.map((v) => Math.round(v * 255)).join(",")},${+a.toFixed(3)})`);
   const recolor = (value, map) => value.replace(COLOR, (c) => { const p = parse(c); return p ? write(map(p.rgb), p.a) : c; });
   const asText = (rgb) => (rgbToOklab(rgb)[0] > 0.8 ? rgb : mapper.mapText(rgb));
-  /** Declarations of a style sheet or style attribute. url(...) parts are left alone. */
-  const css = (src) => src.replace(/(^|[;{\s"'])([-a-z]+)(\s*:\s*)((?:url\([^)]*\)|[^;{}"])*)/gi, (m, pre, prop, sep, value) => {
-    const p = prop.toLowerCase();
-    const map = p === "color" || p === "-webkit-text-fill-color" ? asText : /^background(-color|-image)?$/.test(p) ? mapper.mapSurface
-      : /^(border|outline|column-rule|text-decoration)|^(fill|stroke|caret-color)$/.test(p) ? mapper.mapPaint : null;
-    if (!map) return m;
-    return pre + prop + sep + value.split(/(url\([^)]*\))/i).map((v) => (/^url\(/i.test(v) ? v : recolor(v, map))).join("");
-  });
+  /** The new colour of a box, when the text of the dark page is not readable on it (it stays bright), otherwise null. */
+  const brightBox = (value) => {
+    const c = parse((value.replace(/url\([^)]*\)/gi, "").match(COLOR) ?? ["-"])[0]);
+    const back = c && c.a >= 0.6 && !/gradient\(/i.test(value) ? mapper.mapSurface(c.rgb) : null;
+    return back && contrast(mapper.text, back) < 4.5 ? back : null;
+  };
+  const inkOn = (rgb, back) => { const m = asText(rgb); return contrast(m, back) >= 4.5 ? m : contrast(rgb, back) >= 4.5 ? rgb : mapper.ensureContrast(m, back); };
+  /** One block of declarations (or a style attribute). url(...) parts are left alone. */
+  const declarations = (src) => {
+    let back = null, ink = false;
+    for (const m of src.matchAll(/(?:^|[;\s"'])(background(?:-color)?|color)\s*:\s*((?:url\([^)]*\)|[^;"])*)/gi)) if (m[1].toLowerCase() === "color") ink = true; else back = brightBox(m[2]);
+    const out = src.replace(/(^|[;{\s"'])([-a-z]+)(\s*:\s*)((?:url\([^)]*\)|[^;{}"])*)/gi, (m, pre, prop, sep, value) => {
+      const p = prop.toLowerCase();
+      const map = p === "color" || p === "-webkit-text-fill-color" ? (back ? (rgb) => inkOn(rgb, back) : asText) : /^background(-color|-image)?$/.test(p) ? mapper.mapSurface
+        : /^(border|outline|column-rule|text-decoration)|^(fill|stroke|caret-color)$/.test(p) ? mapper.mapPaint : null;
+      if (!map) return m;
+      return pre + prop + sep + value.split(/(url\([^)]*\))/i).map((v) => (/^url\(/i.test(v) ? v : recolor(v, map))).join("");
+    });
+    return back && !ink ? `${out.trimEnd().replace(/;$/, "")};color:${rgbToHex(inkOn([0, 0, 0], back))}` : out;
+  };
+  /** A style sheet, or the text of a style attribute. */
+  const css = (src) => (src.includes("{") ? src.replace(/\{([^{}]*)(\}|$)/g, (_, body, end) => "{" + declarations(body) + end) : declarations(src));
 
   const base = `<style type="text/css">html,body{background-color:${bg} !important}body{color:${text}}a:link,a:visited{color:${link}}</style>`;
   const page = (s) => {
     s = s.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (_, a, body, z) => a + css(body) + z)
       .replace(/(\sstyle\s*=\s*)("[^"]*"|'[^']*')/gi, (_, a, v) => a + v[0] + css(v.slice(1, -1)) + v[0])
       .replace(/(<font\b[^>]*?\scolor\s*=\s*["'])([^"']*)/gi, (_, a, v) => a + recolor(v, asText))
-      .replace(/(\sbgcolor\s*=\s*["'])([^"']*)/gi, (_, a, v) => a + recolor(v, mapper.mapSurface))
+      .replace(/<\w+\b[^>]*?\sbgcolor\s*=[^>]*>/gi, (tag) => { // <td bgcolor="yellow">: the text on it, too
+        const back = brightBox(/\sbgcolor\s*=\s*["']?([^"'\s>]*)/i.exec(tag)[1]), out = tag.replace(/(\sbgcolor\s*=\s*["']?)([^"'\s>]*)/i, (_, a, v) => a + recolor(v, mapper.mapSurface));
+        if (!back || /\sstyle\s*=\s*["'][^"']*(?:^|[;\s"'])color\s*:/i.test(tag)) return out;
+        const color = `color:${rgbToHex(inkOn([0, 0, 0], back))}`;
+        return /\sstyle\s*=\s*["']/i.test(out) ? out.replace(/(\sstyle\s*=\s*["'])/i, `$1${color};`) : out.replace(/^<\w+/, `$& style="${color}"`);
+      })
       // old HTML: <body text link vlink alink>, <table bordercolor>, <hr color>
       .replace(/(<body\b)([^>]*)/gi, (_, a, attrs) => a + attrs.replace(/(\s(?:text|a?link|vlink)\s*=\s*["'])([^"']*)/gi, (_m, p, v) => p + recolor(v, asText)))
       .replace(/(\sbordercolor\s*=\s*["'])([^"']*)/gi, (_, a, v) => a + recolor(v, mapper.mapPaint))
@@ -60,23 +100,23 @@ export function htmlRecolorer(theme) {
     else s = base + s;
     return s;
   };
-  return { mapper, css, page, base };
+  return { mapper, css, page: (s) => page(sayUtf8(s)), base };
 }
 
 export function convertEpub(mupdf, fflate, files, { theme, imageMode = "smart", photoDim = 1, onProgress = () => {} }) {
   if (files["META-INF/rights.xml"] || files["META-INF/license.lcpl"]) throw new ConversionError("unsupported", "This e-book is protected with DRM and cannot be converted.");
-  const { mapper, css, page } = htmlRecolorer(theme), dec = new TextDecoder(), enc = new TextEncoder();
+  const { mapper, css, page } = htmlRecolorer(theme), enc = new TextEncoder();
   const names = Object.keys(files), pages = names.filter((n) => /\.(x?html?|xml)$/i.test(n) && !/^META-INF\//.test(n));
   let count = 0;
   pages.forEach((n, i) => {
     onProgress({ page: i + 1, total: pages.length, stage: "Recolouring chapters" });
-    const s = dec.decode(files[n]);
+    const s = sayUtf8(decodeText(files[n], true));
     if (!/<html\b/i.test(s)) return;
     count++;
     files[n] = enc.encode(page(s));
   });
   if (!count) throw new ConversionError("corrupt", "No readable chapters were found in this e-book.");
-  for (const n of names) if (/\.css$/i.test(n)) files[n] = enc.encode(css(dec.decode(files[n])));
+  for (const n of names) if (/\.css$/i.test(n)) files[n] = enc.encode(css(sayUtf8(decodeText(files[n], true))));
   recolorMedia(mupdf, files, /./, { mapper, imageMode, photoDim });
   // the format requires "mimetype" to be the first entry, uncompressed
   const { mimetype, ...rest } = files;

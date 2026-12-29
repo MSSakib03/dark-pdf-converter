@@ -89,15 +89,19 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
 
   /** A shape or table cell: fillXml is the part that holds its fill. */
   function container(xml, fillXml, styleXml = "") {
-    const own = /<a:solidFill>([\s\S]*?)<\/a:solidFill>/.exec(fillXml.replace(/<a:ln\w*\b[\s\S]*?<\/a:ln\w*>/g, ""));
+    const plain = fillXml.replace(/<a:ln\w*\b[\s\S]*?<\/a:ln\w*>/g, ""), own = /<a:solidFill>([\s\S]*?)<\/a:solidFill>/.exec(plain);
+    const grad = own ? null : /<a:gradFill\b[^>]*>([\s\S]*?)<\/a:gradFill>/.exec(plain);
     const styled = !own && !/<a:(noFill|gradFill|blipFill|pattFill)\b/.test(fillXml) ? /<a:fillRef\s+idx="[1-9]\d*"[^>]*>([\s\S]*?)<\/a:fillRef>/.exec(styleXml) : null;
-    const fill = own ? firstColor(own[1]) : styled ? firstColor(styled[1]) : null;
+    // a gradient counts as the mean of its colours
+    const stops = grad ? [...grad[1].matchAll(COLOR)].map((m) => original(m[1], m[2], m[3])).filter(Boolean) : [];
+    const mean = (list) => toHex([0, 1, 2].map((i) => list.reduce((s, c) => s + hexToRgb("#" + c)[i], 0) / list.length));
+    const fill = own ? firstColor(own[1]) : styled ? firstColor(styled[1]) : stops.length ? mean(stops) : null;
     if (!fill) return text(xml, null);
     const fontRef = /<a:fontRef\b[^>]*>([\s\S]*?)<\/a:fontRef>/.exec(styleXml), fontColor = fontRef ? firstColor(fontRef[1]) : null;
     const light = (fontColor && lightness(fontColor) > 0.8) || [...xml.matchAll(TEXT)].some((m) => { const c = firstColor(m[0]); return c && lightness(c) > 0.8; });
     // a dark or strong fill with light text was designed that way
     if (light && lightness(fill) < 0.75) return paint(xml, asIs);
-    return text(xml, asPaint(fill));
+    return text(xml, stops.length ? mean(stops.map(asPaint)) : asPaint(fill));
   }
 
   return {

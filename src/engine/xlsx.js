@@ -58,6 +58,7 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     const rels = read("xl/_rels/workbook.xml.rels") || '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
     files["xl/_rels/workbook.xml.rels"] = enc.encode(rels.replace("</Relationships>", rel + "</Relationships>"));
   }
+  const xfBack = []; // fill of the cells of each format, as it is now
   if (files["xl/styles.xml"]) {
     let s = read("xl/styles.xml");
     const list = (tag, item) => {
@@ -94,6 +95,7 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
       set("fontId", font);
       return xf;
     };
+    for (const x of list("cellXfs", "xf")) xfBack.push(solid[Number(/\bfillId="(\d+)"/.exec(fixXf(x))?.[1] ?? 0)] ?? null);
     for (const tag of ["cellStyleXfs", "cellXfs"]) s = s.replace(new RegExp(`(<${tag}\\b[^>]*>)([\\s\\S]*?)(</${tag}>)`), (_, a, body, z) => a + body.replace(/<xf\b[^>]*>/g, fixXf) + z);
     const put = (tag, items) => {
       const el = `<${tag} count="${items.length}">${items.join("")}</${tag}>`, re = new RegExp(`<${tag}\\b[^>]*?(?:/>|>[\\s\\S]*?</${tag}>)`);
@@ -107,13 +109,25 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     files["xl/styles.xml"] = enc.encode(s);
   }
 
+  /** Text with several formats inside a cell. back: the fill of the cell. */
+  const richText = (xml, back) => {
+    const on = (c) => (back && contrast(rgbOf(c), rgbOf(back)) < 4.5 ? hex6(mapper.ensureContrast(rgbOf(c), rgbOf(back))) : c);
+    // a formatted part without a colour is drawn in the automatic colour (black), not in the cell's
+    return xml.replace(/<rPr>[\s\S]*?<\/rPr>/g, (r) => (/<color\b/.test(r) ? r.replace(/<color\b[^>]*\/>/g, (el) => `<color rgb="FF${on(textColor(resolve(el)))}"/>`) : r.replace("</rPr>", `<color rgb="FF${on(text)}"/></rPr>`)));
+  };
+  // fills of the cells that show a shared text; a text used on several fills goes by the page
+  const sheets = names.filter((n) => /^xl\/worksheets\/[^/]+\.xml$/.test(n)), sharedBack = new Map();
+  if (/<rPr>/.test(read("xl/sharedStrings.xml"))) for (const n of sheets) for (const m of read(n).matchAll(/<c\b([^>]*\bt="s"[^>]*)>[\s\S]*?<v>(\d+)<\/v>/g)) {
+    const back = xfBack[Number(/\bs="(\d+)"/.exec(m[1])?.[1] ?? 0)] ?? null, k = Number(m[2]);
+    sharedBack.set(k, sharedBack.has(k) && sharedBack.get(k) !== back ? null : back);
+  }
   const draw = drawingRecolorer({ mapper, theme: colors });
   for (const n of names) {
     if (n === "xl/sharedStrings.xml" || /^xl\/worksheets\/[^/]+\.xml$/.test(n)) {
       let s = read(n);
-      // text with several formats inside one cell, and colour scales / data bars
-      // a formatted part without a colour is drawn in the automatic colour (black), not in the cell's
-      s = s.replace(/<rPr>[\s\S]*?<\/rPr>/g, (r) => (/<color\b/.test(r) ? r.replace(/<color\b[^>]*\/>/g, (el) => `<color rgb="FF${textColor(resolve(el))}"/>`) : r.replace("</rPr>", `<color rgb="FF${text}"/></rPr>`)));
+      if (n === "xl/sharedStrings.xml") { let k = 0; s = s.replace(/<si>[\s\S]*?<\/si>|<si\s*\/>/g, (si) => richText(si, sharedBack.get(k++))); }
+      else s = s.replace(/<c\b([^>]*)>\s*<is>[\s\S]*?<\/is>/g, (c, attrs) => richText(c, xfBack[Number(/\bs="(\d+)"/.exec(attrs)?.[1] ?? 0)]));
+      // colour scales and data bars
       s = s.replace(/<(colorScale|dataBar)\b[\s\S]*?<\/\1>/g, (r) => r.replace(/<color\b[^>]*\/>/g, (el) => { const c = resolve(el); return c ? `<color rgb="FF${surface(c)}"/>` : el; }));
       files[n] = enc.encode(s);
     } else if (/^xl\/(charts\/chart[^/]*|drawings\/drawing[^/]*|diagrams\/[^/]+)\.xml$/.test(n)) files[n] = enc.encode(draw.recolor(read(n)));
