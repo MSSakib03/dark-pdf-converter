@@ -3,10 +3,10 @@
 //
 //   const { bytes, report } = convertDocx(mupdf, fflate, inputBytes, { theme });
 
-import { createMapper, hexToRgb, rgbToHex } from "./color.js";
+import { contrast, createMapper, hexToRgb, rgbToHex } from "./color.js";
 import { drawingRecolorer, officeColors, parseTheme } from "./drawing.js";
 import { cssColor, htmlRecolorer } from "./css.js";
-import { recolorMedia } from "./media.js";
+import { onPaper, recolorMedia } from "./media.js";
 import { partName } from "./xml.js";
 import { ConversionError } from "./errors.js";
 
@@ -182,9 +182,10 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     /** One direction of an anchor: [distance, whether it is from the page]. */
     const place = (b, dir, size, total, before, after) => {
       const el = new RegExp(`<wp:position${dir}\\b[^>]*>([\\s\\S]*?)</wp:position${dir}>`).exec(b), from = attr(el?.[0], "relativeFrom"), at = /<wp:posOffset>\s*(-?\d+)/.exec(el?.[1] ?? "")?.[1], align = /<wp:align>\s*(\w+)/.exec(el?.[1] ?? "")?.[1];
-      const [start, room] = from === "page" ? [0, total] : from === "margin" || from === "column" ? [before, total - before - after] : from === "paragraph" ? [0, null] : [null, null];
+      const pct = /<wp14:pctPos[HV]Offset>\s*(-?\d+)/.exec(el?.[1] ?? "")?.[1];
+      const [start, room] = /^(left|top)Margin$/.test(from) ? [0, before] : /^(right|bottom)Margin$/.test(from) ? [total - after, after] : from === "page" ? [0, total] : from === "margin" || from === "column" ? [before, total - before - after] : from === "paragraph" ? [0, null] : [null, null];
       if (start === null) return null;
-      const d = at !== undefined ? Number(at) : room === null ? null : /^(left|top|inside)$/.test(align) ? 0 : align === "center" ? (room - size) / 2 : /^(right|bottom|outside)$/.test(align) ? room - size : null;
+      const d = at !== undefined ? Number(at) : pct !== undefined && room !== null ? (room * Number(pct)) / 100000 : room === null ? null : /^(left|top|inside)$/.test(align) ? 0 : align === "center" ? (room - size) / 2 : /^(right|bottom|outside)$/.test(align) ? room - size : null;
       return d === null ? null : [start + d, from !== "paragraph"];
     };
     let page = 0, para = 0, no = 0, now = null, maps = [];
@@ -229,6 +230,9 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
    */
   function fitText(xml, name) {
     const { over, under } = layers(xml, pictureOf(name));
+    // light text typed over a shape behind the text (letterheads, side bars): such a shape stays dark, too
+    const light = [...xml.matchAll(/<w:color\b[^>]*\bw:val="([0-9A-Fa-f]{6})"/g)].some((m) => contrast(hexToRgb("#" + m[1]), [1, 1, 1]) < 1.6);
+    const behind = (at) => light && /\bbehindDoc="(?:1|true)"/.test(xml.slice(xml.lastIndexOf("<wp:anchor", at), at));
     const sizes = tableSizes(xml), tables = [], paras = [], boxes = [];
     const around = []; // the open tables and text boxes together, outermost first
     const enter = (list, x) => { list.push(x); around.push(x); }, leave = (list) => { const k = around.lastIndexOf(list.pop()); if (k >= 0) around.splice(k, 1); };
@@ -283,7 +287,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
           const below = f ? null : over.get(at) ?? null; // what a box without a fill lies on
           enter(boxes, { fill: next ? f?.fill ?? below : null, auto: f || below ? color : null });
           stats.drawing++;
-          const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = (next && own) || under.has(at) ? surface : paint;
+          const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = (next && own) || under.has(at) || (!next && behind(at)) ? surface : paint;
           let out = sp ? m.replace(sp, () => (line ? sp.split(line).map((x) => drawn(x, map)).join(drawn(line, paint)) : drawn(sp, map))) : m;
           if (style) out = out.replace(style, () => style.replace(/<a:fillRef\b[\s\S]*?<\/a:fillRef>/, (b) => drawn(b, map)).replace(/<a:(lnRef|effectRef)\b[\s\S]*?<\/a:\1>/g, (b) => drawn(b, paint)).replace(/<a:fontRef\b[\s\S]*?<\/a:fontRef>/, (b) => drawn(b, (c) => { const g = f?.fill ?? below; return ink(c, g, g && groundNow(g)); })));
           return out;
@@ -291,21 +295,21 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
         case "v:fill": return m.replace(/\b(color2?)="([^"]*)"/g, (x, name, v) => { const c = vmlColor(v); return c ? `${name}="#${KEEP}${boxes.at(-1)?.fill ? surface(c) : paint(c)}"` : x; });
         default: { // VML shapes of older documents: without a fill colour they are white, without a line colour black
           if (end) { leave(boxes); return m; }
-          if (m.endsWith("/>")) return vmlShape(m, false).tag;
+          if (m.endsWith("/>")) return vmlShape(m, false, false, light).tag;
           const body = xml.slice(at + m.length, at + m.length + 100000), stop = body.indexOf(`</${tag}>`), content = stop < 0 ? body : body.slice(0, stop);
-          const r = vmlShape(m, /<v:textbox\b/.test(content), /<v:imagedata\b/.test(content));
+          const r = vmlShape(m, /<v:textbox\b/.test(content), /<v:imagedata\b/.test(content), light);
           enter(boxes, { fill: r.fill, auto: null, vml: true });
           return r.tag;
         }
       }
     });
   }
-  function vmlShape(tag, box, picture = false) {
+  function vmlShape(tag, box, picture = false, light = false) {
     const value = (name) => attr(tag, name), off = (name) => /^(f|false|0)$/i.test(value(name) ?? ""), set = (name, v) => { tag = value(name) === undefined ? tag.replace(/\s*\/?>$/, (x) => ` ${name}="#${KEEP}${v}"${x.trim() === "/>" ? "/>" : ">"}`) : tag.replace(new RegExp(`(\\b${name}=")[^"]*`), `$1#${KEEP}${v}`); };
     if (picture) return { tag, fill: null };
     const flat = /^<v:(line|polyline)/.test(tag), fill = off("filled") || flat ? null : value("fillcolor") === undefined ? "FFFFFF" : vmlColor(value("fillcolor"));
     stats.drawing++;
-    if (fill) set("fillcolor", box ? surface(fill) : paint(fill));
+    if (fill) set("fillcolor", box || (light && /z-index:\s*-/.test(value("style") ?? "")) ? surface(fill) : paint(fill));
     if (!off("stroked")) { const c = value("strokecolor") === undefined ? "000000" : vmlColor(value("strokecolor")); if (c) set("strokecolor", paint(c)); }
     return { tag, fill: box ? fill : null };
   }
@@ -408,6 +412,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   if (themeName) files[themeName] = enc.encode(draw.theme(themeXml));
 
   onProgress({ page: 2, total: 2, stage: "Processing images" });
+  for (const name of Object.keys(files)) { const rels = PARTS.test(name) && files[name.replace(/([^/]+)$/, "_rels/$1.rels")]; if (rels) files[name] = enc.encode(onPaper(dec.decode(files[name]), dec.decode(rels))); }
   for (const name in media) if (/^word\/media\//.test(name)) files[name] = media[name];
   const bytes = fflate.zipSync(files, { level: 6 });
   return { bytes, report: { ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings: [], stats } };

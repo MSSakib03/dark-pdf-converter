@@ -56,11 +56,16 @@ export function tinted(hex, tint) {
 }
 function applyModifiers(hex, inner) {
   let rgb = hexToRgb("#" + hex);
-  for (const [, name, v] of inner.matchAll(/<a:(lumMod|lumOff|shade|tint)\s+val="(-?\d+)"/g)) {
+  for (const [, name, v] of inner.matchAll(/<a:(lumMod|lumOff|satMod|satOff|hueMod|hueOff|shade|tint)\s+val="(-?\d+)"/g)) {
     const f = Number(v) / 100000;
     if (name === "shade") rgb = rgb.map((c) => c * f);
     else if (name === "tint") rgb = rgb.map((c) => c * f + 1 - f);
-    else { const [h, s, l] = rgbToHsl(rgb); rgb = hslToRgb([h, s, Math.min(1, Math.max(0, name === "lumMod" ? l * f : l + f))]); }
+    else {
+      let [h, s, l] = rgbToHsl(rgb);
+      const part = (x) => Math.min(1, Math.max(0, name.endsWith("Mod") ? x * f : x + f));
+      if (name[0] === "l") l = part(l); else if (name[0] === "s") s = part(s); else h = (((name === "hueMod" ? h * f : h + Number(v) / 21600000) % 1) + 1) % 1;
+      rgb = hslToRgb([h, s, l]);
+    }
   }
   return toHex(rgb);
 }
@@ -90,6 +95,9 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
   const asIs = (hex) => hex, { surface, ink, readable, paint: asPaint } = officeColors(mapper);
   const TEXT = /<a:(rPr|defRPr|endParaRPr)\b[^>]*?(?:\/>|>[\s\S]*?<\/a:\1>)/g;
   const FILL = /<a:(solidFill|gradFill|noFill|blipFill|pattFill|grpFill)\b/, LINE = /<a:ln\w*\b(?:[^>]*\/>|[\s\S]*?<\/a:ln\w*>)/g;
+  const EFFECT = /<a:(effectLst|effectDag)\b(?:[^>]*\/>|[\s\S]*?<\/a:\1>)/g, EXTRA = /<a:extLst>[\s\S]*?<\/a:extLst>/g;
+  /** The colour of letters, from their properties: without the one of their outline and their shadow. */
+  const letters = (xml) => firstColor(xml.replace(LINE, "").replace(EFFECT, ""));
   const mean = (list) => toHex([0, 1, 2].map((i) => list.reduce((s, c) => s + hexToRgb("#" + c)[i], 0) / list.length));
   const colorsIn = (xml) => [...xml.matchAll(COLOR)].map((m) => original(m[1], m[2], m[3])).filter(Boolean);
   const solid = (hex) => `<a:solidFill><a:srgbClr val="${DONE}${hex}"/></a:solidFill>`;
@@ -103,9 +111,9 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
   const opacityOf = (xml) => { const a = [...xml.matchAll(COLOR)].map((m) => Number(/<a:alpha\s+val="(\d+)"/.exec(m[3] ?? "")?.[1] ?? 100000) / 100000); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : 1; };
   /** Fill of a shape or cell: its colour as the author saw it (a gradient counts as the mean of its colours), or null. alpha: how opaque it is. */
   const fillOf = (fillXml, styleXml = "") => {
-    const plain = fillXml.replace(LINE, ""), own = /<a:(solidFill|gradFill|pattFill)\b[^>]*>([\s\S]*?)<\/a:\1>/.exec(plain);
+    const plain = fillXml.replace(EXTRA, "").replace(LINE, "").replace(EFFECT, ""), kind = FILL.exec(plain)?.[1], own = /^(solid|grad|patt)Fill$/.test(kind ?? "") ? new RegExp(`<a:(${kind})\\b[^>]*>([\\s\\S]*?)</a:${kind}>`).exec(plain) : null;
     if (own) { const c = colorsIn(own[2]); return c.length ? { fill: own[1] === "gradFill" ? mean(c) : own[1] === "pattFill" ? c.at(-1) : c[0], grad: own[1] === "gradFill" ? c : null, alpha: own[1] === "pattFill" ? 1 : opacityOf(own[2]) } : null; }
-    if (FILL.test(plain)) return null;
+    if (kind) return null;
     const styled = /<a:fillRef\s+idx="[1-9]\d*"[^>]*>([\s\S]*?)<\/a:fillRef>/.exec(styleXml), c = styled && firstColor(styled[1]);
     return c ? { fill: c } : null;
   };
@@ -135,21 +143,23 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
     if (plain || (now && !readable(usualNow, now))) xml = xml.replace(/<a:(r|fld)\b[^>]*>(?!\s*<a:rPr\b)/g, (m) => m + "<a:rPr/>");
     return xml.replace(TEXT, run);
   }
-  const lightText = (xml, plain) => (plain && lightness(plain) > 0.8) || [...xml.matchAll(TEXT)].some((m) => { const c = firstColor(m[0].replace(/<a:highlight>[\s\S]*?<\/a:highlight>/, "").replace(LINE, "")); return c && lightness(c) > 0.8; });
+  const lightText = (xml, plain) => (plain && lightness(plain) > 0.8) || [...xml.matchAll(TEXT)].some((m) => { const c = letters(m[0].replace(/<a:highlight>[\s\S]*?<\/a:highlight>/, "")); return c && lightness(c) > 0.8; });
   const fontColor = (styleXml) => { const f = /<a:fontRef\b[^>]*>([\s\S]*?)<\/a:fontRef>/.exec(styleXml); return f ? firstColor(f[1]) : null; };
 
   /** Text colour that the list style of a shape gives. */
-  const listColor = (xml) => { const l = /<a:lstStyle>[\s\S]*?<\/a:lstStyle>/.exec(xml)?.[0], m = l && /<a:lvl1pPr\b[\s\S]*?<\/a:lvl1pPr>/.exec(l)?.[0]; return m ? firstColor((/<a:defRPr\b[\s\S]*?<\/a:defRPr>/.exec(m)?.[0] ?? "").replace(LINE, "")) : null; };
+  const listColor = (xml) => { const l = /<a:lstStyle>[\s\S]*?<\/a:lstStyle>/.exec(xml)?.[0], m = l && /<a:lvl1pPr\b[\s\S]*?<\/a:lvl1pPr>/.exec(l)?.[0]; return m ? letters(/<a:defRPr\b[\s\S]*?<\/a:defRPr>/.exec(m)?.[0] ?? "") : null; };
   /**
    * A shape or table cell: fillXml is the part that holds its fill, under what it stands on.
    * frozen: on a slide that stays as it is, nothing changes; the default colours of its text, which come from the
    * changed theme and master, are written out. (A function: the default colour of a shape, null: leave it.)
+   * heir: the colour a placeholder takes over from its master, where that one was fitted to a background this text does
+   * not stand on.
    */
-  function container(xml, fillXml, styleXml = "", under = PAGE, frozen = null, forLight = false) {
+  function container(xml, fillXml, styleXml = "", under = PAGE, frozen = null, forLight = false, heir = null) {
     const f = fillOf(fillXml, styleXml), plain = listColor(xml) ?? fontColor(styleXml);
     if (frozen) { const own = plain ?? frozen(xml), on = f?.fill ?? under.fill; return paint(own && on ? text(xml, { fill: on, now: on, same: true }, own) : xml, asIs); }
-    if (!f) return text(xml, under, under.now ? plain ?? (readable(usualNow, under.now) ? null : under.usual?.(xml) ?? null) : null);
-    const { keep, fill, now } = groundOf(f, forLight || lightText(xml, plain), under), out = text(xml, { fill, now }, plain);
+    if (!f) return text(xml, under, under.now ? plain ?? heir ?? (readable(usualNow, under.now) ? null : under.usual?.(xml) ?? null) : null);
+    const { keep, fill, now } = groundOf(f, forLight || lightText(xml, plain), under), out = text(xml, { fill, now }, plain ?? heir);
     return keep ? paint(out, asIs) : out;
   }
 
@@ -198,9 +208,9 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
       if (groups.at(-1).fill) b = b.replace(/<a:grpFill\s*\/>/, () => groups.at(-1).fill);
       const { sp, style, plain } = partsOfShape(b, ns), f = fillOf(sp, style), x = at && at[0] + at[2] / 2, y = at && at[1] + at[3] / 2;
       const below = (!f || f.alpha < 0.98) && at ? placed.findLast((q) => covers(q.at, x, y)) : null, under = below?.on ?? page;
-      const forLight = !!f && !!at && !/<a:t>[^<]*\S/.test(b) && light.some(([k, lx, ly]) => k > index && covers(at, lx, ly));
-      const out = container(b, sp, style, /<a:blipFill\b/.test(sp) ? onPhoto : under, frozen, forLight);
-      if (f && at) { const g = groundOf(f, forLight || lightText(b, plain), under); placed.push({ at, on: { fill: g.fill, now: frozen ? g.fill : g.now, usual: page.usual } }); }
+      const taken = /<p:ph\b/.test(b) ? page.usual?.(b) ?? null : null, bright = lightText(b, plain ?? taken) || !!f && !!at && !/<a:t>[^<]*\S/.test(b) && light.some(([k, lx, ly]) => k > index && covers(at, lx, ly));
+      const out = container(b, sp, style, /<a:blipFill\b/.test(sp) ? onPhoto : under, frozen, bright, page.now && (f || under !== page) ? taken : null);
+      if (f && at) { const g = groundOf(f, bright, under); if (!page.behind || !/<p:ph\b/.test(b)) placed.push({ at, on: { fill: g.fill, now: frozen ? g.fill : g.now, usual: page.usual } }); }
       else if (at && photo) placed.push({ at, on: onPhoto });
       return out;
     });
@@ -288,9 +298,9 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
     /** Is there light text that does not stand on a filled shape? */
     lightOnPage: (xml) => [...xml.matchAll(new RegExp(`<(${NS}):sp(?=[\\s>])[\\s\\S]*?</\\1:sp>`, "g"))].some(([b, ns]) => !fillOf(new RegExp(`<${ns}:spPr\\b[\\s\\S]*?</${ns}:spPr>`).exec(b)?.[0] ?? "", new RegExp(`<${ns}:style>[\\s\\S]*?</${ns}:style>`).exec(b)?.[0] ?? "") && lightText(b, null)),
     /** Text colour that text of this theme has by itself ("tx1"), and the one of the first level of a list style. */
-    usual: usualOwn, levelColor: (xml) => { const m = /<a:lvl1pPr\b[\s\S]*?<\/a:lvl1pPr>/.exec(xml)?.[0]; return m ? firstColor((/<a:defRPr\b[\s\S]*?<\/a:defRPr>/.exec(m)?.[0] ?? "").replace(LINE, "")) : null; },
+    usual: usualOwn, levelColor: (xml) => { const m = /<a:lvl1pPr\b[\s\S]*?<\/a:lvl1pPr>/.exec(xml)?.[0]; return m ? letters(/<a:defRPr\b[\s\S]*?<\/a:defRPr>/.exec(m)?.[0] ?? "") : null; },
     /** The filled shapes and photos of a layout or a master, which lie below those of its slides (see shapes()). Placeholders are not drawn there. */
-    ground: (xml, page) => { const placed = []; shapes(xml.replace(/<p:sp>(?:(?!<\/p:sp>)[\s\S])*?<p:ph\b[\s\S]*?<\/p:sp>/g, ""), page, null, placed); return placed; },
+    ground: (xml, page) => { const placed = []; shapes(xml, { ...page, behind: true }, null, placed); return placed; },
     /** Make every colour explicit without changing it. page: the background. usual: the text colour of a shape without one (see container). */
     freeze(xml, known = "", page = PAGE, usual = usualOwn) {
       xml = tables(shapes(xml, { ...page, usual }, usual), known, page, usual);

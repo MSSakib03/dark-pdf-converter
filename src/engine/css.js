@@ -88,8 +88,15 @@ export function htmlRecolorer(theme) {
   const boxInk = (back) => ({ rgb: [0, 0, 0], now: contrast(mapper.text, back) < 4.5 ? inkOn([0, 0, 0], back) : mapper.text });
 
   /** Values of the variables of a page, as far as they are plain: to know what stands on what. */
-  const vars = new Map(), many = new Set(); // many: those with more than one value
-  const collect = (src) => { for (const m of src.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+)/g)) if (!vars.has(m[1])) { vars.set(m[1], m[2].trim()); values.clear(); } else if (vars.get(m[1]) !== m[2].trim()) many.add(m[1]); };
+  const vars = new Map(), many = new Set(), tinted = new Set(); // many: those with more than one value, tinted: those that are a colour somewhere
+  const isColour = (v) => { COLOR.lastIndex = 0; const yes = !!cssColor(v) || TRIPLE.test(v) || v.startsWith("var(") || COLOR.test(v); COLOR.lastIndex = 0; return yes; };
+  const collect = (src) => {
+    for (const m of src.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+)/g)) {
+      const v = m[2].trim();
+      if (!tinted.has(m[1]) && isColour(v)) tinted.add(m[1]);
+      if (!vars.has(m[1])) { vars.set(m[1], v); values.clear(); } else if (vars.get(m[1]) !== v) many.add(m[1]);
+    }
+  };
   /** Whether a value is the same everywhere on the page. */
   const sure = (value, depth = 0) => depth < 8 && [...value.matchAll(/var\(\s*(--[\w-]+)/g)].every((m) => vars.has(m[1]) && !many.has(m[1]) && sure(vars.get(m[1]), depth + 1));
   const values = new Map(); // of the variables, worked out once; undefined while one is being worked out
@@ -191,8 +198,7 @@ export function htmlRecolorer(theme) {
       let depth = 1, k = at + 4;
       while (k < value.length && depth) { if (value[k] === "(") depth++; else if (value[k] === ")") depth--; k++; }
       const call = value.slice(at, k), name = /^var\(\s*(--[\w-]+)/.exec(call)?.[1], v = name && known(`var(${name})`), rest = name ? call.slice(call.indexOf(name) + name.length, -1) : "";
-      const colour = name && (cssColor(v) || TRIPLE.test(v) || v.startsWith("var(") || (COLOR.lastIndex = 0, COLOR.test(v)));
-      COLOR.lastIndex = 0;
+      const colour = name && (tinted.has(name) || isColour(v));
       out += value.slice(i, at) + (colour ? `var(${name}${ROLE[role]},var(${name}${varCalls(rest, role)}))` : call);
       i = k;
     }
@@ -223,7 +229,7 @@ export function htmlRecolorer(theme) {
           const rgb = value.match(/\d+/g).map((v) => Math.min(255, Number(v)) / 255), join = value.includes(",") ? ", " : " ", as = (map) => map(rgb).map((v) => Math.round(v * 255)).join(join);
           return `${pre}${prop}${sep}${as(mapper.mapPaint)};${prop}-dkt:${as(asText)};${prop}-dks:${as(mapper.mapSurface)}`;
         }
-        if (!has && !/var\(/.test(value)) return list[k];
+        if (!has && !/var\(/.test(value)) return tinted.has(prop) ? `${list[k]};${prop}-dkt:${value};${prop}-dks:${value}` : list[k]; // "transparent"
         const pair = partner(p);
         return `${pre}${prop}${sep}${mapValue(value, mapper.mapPaint, "paint")};${prop}-dkt:${mapValue(value, pair ? (rgb) => inkOn(rgb, pair) : asText, "text")};${prop}-dks:${mapValue(value, mapper.mapSurface, "box")}`;
       }

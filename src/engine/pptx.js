@@ -1,10 +1,10 @@
 // PPTX -> dark PPTX: slides, layouts, masters, charts, tables and SmartArt are recoloured in place.
 
 import { partName } from "./xml.js";
-import { createMapper } from "./color.js";
+import { createMapper, rgbToHex } from "./color.js";
 import { drawingRecolorer, lightness, officeColors, parseTheme } from "./drawing.js";
 import { htmlRecolorer } from "./css.js";
-import { recolorMedia } from "./media.js";
+import { onPaper, recolorMedia } from "./media.js";
 
 export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", photoDim = 1, onProgress = () => {} }) {
   const mapper = createMapper(theme), dec = new TextDecoder(), enc = new TextEncoder(), warnings = [];
@@ -88,7 +88,7 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
   const grounds = new Map(), groundsOf = (n, page) => {
     if (!/^ppt\/slides\//.test(n)) return [];
     const layout = related(n, "slideLayout"), list = /\bshowMasterSp="(?:0|false)"/.test(/<p:sld\b[^>]*>/.exec(read(n))?.[0] ?? "") ? [] : [/\bshowMasterSp="(?:0|false)"/.test(/<p:sldLayout\b[^>]*>/.exec(read(layout))?.[0] ?? "") ? null : masterOf(n), layout];
-    return list.filter(Boolean).flatMap((p) => { const key = [p, page.fill, page.now].join("|"); if (!grounds.has(key)) grounds.set(key, drawOf(n).ground(read(p), { fill: page.fill, now: page.now, picture: pictureOf(p) })); return grounds.get(key); });
+    return list.filter(Boolean).flatMap((p) => { const key = [p, page.fill, page.now].join("|"); if (!grounds.has(key)) grounds.set(key, drawOf(n).ground(read(p), { fill: page.fill, now: page.now, usual: usualColor(p, drawOf(p)), picture: pictureOf(p), placeOf: placeOf(p) })); return grounds.get(key); });
   };
   parts.forEach((n, i) => {
     onProgress({ page: Math.min(i + 1, slides.length), total: slides.length, stage: "Recolouring slides" });
@@ -98,6 +98,9 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
     const page = { fill: b?.fill ?? null, now: b?.fill ? (b.photo || (b.light && lightness(b.fill) < 0.75) ? b.fill : surface(b.fill)) : null, usual, picture: pictureOf(n), placeOf: placeOf(n) };
     page.under = groundsOf(n, page);
     out[n] = dark ? draw.freeze(read(n), tableStyles, { fill: b.fill, now: b.fill, placeOf: page.placeOf }, usual) : draw.recolor(read(n), page, tableStyles);
+    // a master without a background is drawn white (LibreOffice writes such ones)
+    const paper = `<p:bg><p:bgPr><a:solidFill><a:srgbClr val="${rgbToHex(mapper.bg).slice(1)}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>`;
+    if (/^ppt\/slideMasters\//.test(n) && !b?.fill) out[n] = /<p:bg>/.test(out[n]) ? out[n].replace(/<p:bg>(?:(?!<\/p:bg>)[\s\S])*<a:noFill\s*\/>[\s\S]*?<\/p:bg>/, paper) : out[n].replace(/<p:cSld\b[^>]*>/, (m) => m + paper);
     // charts and diagrams go with the slide that shows them
     for (const m of inside(n)) for (const part of [m, ...inside(m)]) out[part] ??= dark ? draw.freeze(read(part), "", { fill: b.fill, now: b.fill }) : draw.recolor(read(part), { fill: page.fill, now: page.now });
   });
@@ -108,7 +111,7 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
   if (allDark) warnings.push("This presentation is already dark, so it was left as it is.");
   else {
     Object.assign(files, media);
-    for (const n in out) files[n] = enc.encode(out[n]);
+    for (const n in out) files[n] = enc.encode(onPaper(out[n], read(n.replace(/([^/]+)$/, "_rels/$1.rels"))));
     if (darkSlides) warnings.push(`${darkSlides} ${darkSlides === 1 ? "slide was" : "slides were"} already dark and kept.`);
   }
   return { bytes: fflate.zipSync(files, { level: 6 }), warnings, pages: slides.length };

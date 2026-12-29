@@ -152,3 +152,17 @@ export function convertImageFile(mupdf, input, { theme, imageMode = "smart", pho
   const warnings = type === "photo" && photoDim >= 1 ? ["This looks like a photo, so it was left as it is. Choose Invert in the preview to convert it anyway."] : [];
   return { bytes, report: { pages: 1, ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings, pageReports: [{ page: 1, type }] } };
 }
+
+/**
+ * Drawings in the old Windows formats (EMF, WMF: formulas, embedded tables) cannot be recoloured, and are mostly black
+ * on nothing: they get white paper behind them. xml: a part, rels: its relationships.
+ */
+export function onPaper(xml, rels) {
+  const ids = [...rels.matchAll(/<Relationship\b[^>]*>/g)].filter((m) => /\bTarget="[^"]*\.(?:emf|wmf)"/i.test(m[0])).map((m) => /\bId="([^"]*)"/.exec(m[0])?.[1]);
+  if (!ids.length) return xml;
+  const old = (b, re) => ids.includes(re.exec(b)?.[1]), white = '<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>';
+  return xml.replace(/<(pic|p|xdr):pic(?=[\s>])[\s\S]*?<\/\1:pic>/g, (b) => (!old(b, /\br:embed="([^"]+)"/) ? b : b.replace(/(<(?:pic|p|xdr):spPr\b[^>]*>)([\s\S]*?)(<\/(?:pic|p|xdr):spPr>)/, (m, a, inner, z) => {
+    if (/<a:(?:solid|grad|patt|blip)Fill\b/.test(inner.replace(/<a:extLst>[\s\S]*?<\/a:extLst>/g, "").replace(/<a:ln\b[\s\S]*?<\/a:ln>/g, ""))) return m;
+    return a + inner.replace(/(<\/a:prstGeom>|<a:prstGeom\b[^>]*\/>|<\/a:custGeom>)(\s*<a:noFill\s*\/>)?/, (_, g) => g + white) + z;
+  }))).replace(/<v:shape\b[^>]*>(?=(?:(?!<\/v:shape>)[\s\S])*?<v:imagedata\b[^>]*\br:id="([^"]+)")/g, (tag, id) => (ids.includes(id) ? tag.replace(/\s(?:filled|fillcolor)="[^"]*"/g, "").replace(/>$/, ' filled="t" fillcolor="white">') : tag));
+}

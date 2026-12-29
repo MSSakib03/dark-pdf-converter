@@ -4,7 +4,7 @@
 import { contrast, createMapper, hexToRgb, rgbToHex, rgbToOklab } from "./color.js";
 import { drawingRecolorer, lightness, officeColors, parseTheme, tinted } from "./drawing.js";
 import { htmlRecolorer } from "./css.js";
-import { recolorMedia } from "./media.js";
+import { onPaper, recolorMedia } from "./media.js";
 import { withoutPrefix } from "./xml.js";
 import { writeTableStyles } from "./tables.js";
 
@@ -72,6 +72,8 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     const rels = read("xl/_rels/workbook.xml.rels") || '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
     files["xl/_rels/workbook.xml.rels"] = enc.encode(rels.replace("</Relationships>", rel + "</Relationships>"));
   }
+  // two versions of a font or a fill (Hancom Office): the common one counts, or the numbers would no longer fit
+  if (/<mc:AlternateContent\b/.test(read("xl/styles.xml") ?? "")) files["xl/styles.xml"] = enc.encode(read("xl/styles.xml").replace(/<mc:AlternateContent\b[\s\S]*?<\/mc:AlternateContent>/g, (b) => /<mc:Fallback>([\s\S]*?)<\/mc:Fallback>/.exec(b)?.[1] ?? ""));
   writeTableStyles({ files, read, enc, colors, resolve });
   /** One conditional format: its text has to be readable on its fill. */
   const format = (d) => {
@@ -175,7 +177,7 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
         .replace(/<x14:(fillColor|negativeFillColor)\b[^>]*\/>/g, (el, tag) => { const c = resolve(el); return c ? `<x14:${tag} rgb="FF${below(c)}"/>` : el; })
         .replace(/<x14:(borderColor|negativeBorderColor|axisColor|color(?:Series|Negative|Axis|Markers|First|Last|High|Low))\b[^>]*\/>/g, (el, tag) => { const c = resolve(el); return c ? `<x14:${tag} rgb="FF${hex6(mapper.mapPaint(rgbOf(c)))}"/>` : el; });
       files[n] = enc.encode(s);
-    } else if (/^xl\/(charts\/chart[^/]*|drawings\/drawing[^/]*|diagrams\/[^/]+)\.xml$/.test(n)) files[n] = enc.encode(draw.recolor(read(n)));
+    } else if (/^xl\/(charts\/chart[^/]*|drawings\/drawing[^/]*|diagrams\/[^/]+)\.xml$/.test(n)) files[n] = enc.encode(onPaper(draw.recolor(read(n)), read(n.replace(/([^/]+)$/, "_rels/$1.rels"))));
   }
   if (themeName) files[themeName] = enc.encode(draw.theme(read(themeName)));
   onProgress({ page: 2, total: 2, stage: "Processing images" });
