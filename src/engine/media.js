@@ -83,7 +83,7 @@ export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart",
 }
 
 /** EXIF orientation (1-8) of a JPEG: phone photos are stored sideways and turned by the viewer. */
-function exifOrientation(b) {
+export function exifOrientation(b) {
   for (let i = 2; i + 4 < b.length && b[i] === 0xff;) {
     const marker = b[i + 1], len = b[i + 2] * 256 + b[i + 3];
     if (marker === 0xda || len < 2) break;

@@ -1,9 +1,69 @@
 // Several converted files -> one PDF, in the order given. PDFs give their pages; pictures become one page each.
 
 import { ConversionError } from "./errors.js";
+import { exifOrientation } from "./media.js";
 import { saveOptions } from "./pdf.js";
 
 const A4 = [595.28, 841.89];
+
+/**
+ * Add the pages of a converted PDF. MuPDF's graftPage takes the page content only: links and bookmarks are made
+ * again for the new page numbers. Form fields and comments are kept as what they look like: fields of
+ * several files cannot share one form (equal names would become one field).
+ */
+function addPdf(mupdf, out, src, first) {
+  const n = src.countPages();
+  const links = Array.from({ length: n }, (_, i) => {
+    const page = src.loadPage(i), list = [];
+    try {
+      for (const l of page.getLinks()) {
+        try { list.push(l.isExternal() ? { box: l.getBounds(), uri: l.getURI() } : { box: l.getBounds(), dest: src.resolveLinkDestination(l) }); } catch { /* a link that leads nowhere */ }
+      }
+    } finally { page.destroy(); }
+    return list;
+  });
+  const tree = (items) => (items ?? []).map((o) => ({ title: o.title ?? "", page: o.page, uri: o.uri, open: o.open, down: tree(o.down) }));
+  let outline = [];
+  try { outline = tree(src.loadOutline()); } catch { /* damaged bookmarks */ }
+  // comments and fields become part of the page; links are no part of its look
+  src.bake(true, true);
+  // one map for the whole file: what its pages share (fonts, images) is copied once
+  const map = out.newGraftMap();
+  try { for (let i = 0; i < n; i++) map.graftPage(-1, src, i); } finally { map.destroy?.(); }
+  links.forEach((list, i) => {
+    if (!list.length) return;
+    const page = out.loadPage(first + i);
+    try {
+      for (const l of list) {
+        if (l.dest && !(l.dest.page >= 0 && l.dest.page < n)) continue;
+        page.createLink(l.box, l.uri ?? out.formatLinkURI({ ...l.dest, chapter: 0, page: first + l.dest.page }));
+      }
+    } finally { page.destroy(); }
+  });
+  const moved = (items) => items.map((o) => ({ title: o.title, page: o.page >= 0 && o.page < n ? first + o.page : undefined, uri: /^[a-z][a-z\d+.-]*:/i.test(o.uri ?? "") ? o.uri : undefined, down: moved(o.down) }));
+  return moved(outline);
+}
+
+/** Bookmarks as outline objects: [{ title, page (0-based) or uri, down }]. Returns { first, last, count } of a level. */
+function outlineLevel(out, parent, list, open) {
+  const items = list.map(() => out.addObject(out.newDictionary()));
+  let count = 0;
+  list.forEach((m, k) => {
+    const it = items[k];
+    it.put("Title", out.newString(m.title || " ")); it.put("Parent", parent);
+    if (m.page !== undefined) { const dest = out.newArray(); dest.push(out.findPage(m.page)); dest.push(out.newName("Fit")); it.put("Dest", dest); }
+    else if (m.uri) { const a = out.newDictionary(); a.put("S", out.newName("URI")); a.put("URI", out.newString(m.uri)); it.put("A", a); }
+    if (k > 0) it.put("Prev", items[k - 1]);
+    if (k < items.length - 1) it.put("Next", items[k + 1]);
+    count++;
+    if (m.down?.length) {
+      const sub = outlineLevel(out, it, m.down, false);
+      it.put("First", sub.first); it.put("Last", sub.last); it.put("Count", open ? sub.count : -sub.count);
+      if (open) count += sub.count;
+    }
+  });
+  return { first: items[0], last: items[items.length - 1], count };
+}
 
 /**
  * @param {Array<{ bytes: Uint8Array, kind: "pdf"|"png"|"jpg", name: string, password?: string }>} parts
@@ -16,36 +76,35 @@ export function mergeToPdf(mupdf, parts, options = {}) {
     parts.forEach((part, k) => {
       onProgress({ page: k + 1, total: parts.length, stage: "Adding " + part.name });
       const first = out.countPages();
+      let down = [];
       if (part.kind === "pdf") {
         const src = new mupdf.PDFDocument(part.bytes);
         try {
           if (src.needsPassword() && !(part.password && src.authenticatePassword(part.password))) throw new ConversionError("password-required", `${part.name} is password-protected and cannot be added.`);
-          for (let i = 0, n = src.countPages(); i < n; i++) out.graftPage(-1, src, i);
+          down = addPdf(mupdf, out, src, first);
         } finally { src.destroy(); }
       } else {
         const image = new mupdf.Image(part.bytes);
         try {
           // as large as an A4 sheet allows, in the picture's own proportions and orientation
-          const w = image.getWidth(), h = image.getHeight(), [pw, ph] = w > h ? [A4[1], A4[0]] : A4, s = Math.min(pw / w, ph / h);
+          // phone photos are stored sideways, with a note how to turn them
+          const o = part.kind === "jpg" ? exifOrientation(part.bytes) : 1, iw = image.getWidth(), ih = image.getHeight();
+          const [w, h] = o >= 5 ? [ih, iw] : [iw, ih], [pw, ph] = w > h ? [A4[1], A4[0]] : A4, s = Math.min(pw / w, ph / h);
           const res = out.newDictionary(), xo = out.newDictionary();
           xo.put("Im", out.addImage(image)); res.put("XObject", xo);
-          out.insertPage(-1, out.addPage([0, 0, w * s, h * s], 0, res, `q ${(w * s).toFixed(2)} 0 0 ${(h * s).toFixed(2)} 0 0 cm /Im Do Q`));
+          const W = +(w * s).toFixed(2), H = +(h * s).toFixed(2);
+          // unit square of the picture -> page, for the eight EXIF orientations
+          const m = [[W, 0, 0, H, 0, 0], [-W, 0, 0, H, W, 0], [-W, 0, 0, -H, W, H], [W, 0, 0, -H, 0, H], [0, -H, -W, 0, W, H], [0, -H, W, 0, 0, H], [0, H, W, 0, 0, 0], [0, H, -W, 0, W, 0]][o - 1];
+          out.insertPage(-1, out.addPage([0, 0, w * s, h * s], 0, res, `q ${m.join(" ")} cm /Im Do Q`));
         } finally { image.destroy(); }
       }
-      if (out.countPages() > first) marks.push({ title: part.name, page: first });
+      if (out.countPages() > first) marks.push({ title: part.name, page: first, down });
     });
     if (!out.countPages()) throw new ConversionError("no-pages", "There is nothing to merge.");
-    // one bookmark per file
-    if (marks.length > 1) {
-      const root = out.addObject(out.newDictionary()), items = marks.map(() => out.addObject(out.newDictionary()));
-      marks.forEach((m, k) => {
-        const it = items[k], dest = out.newArray();
-        dest.push(out.findPage(m.page)); dest.push(out.newName("Fit"));
-        it.put("Title", out.newString(m.title)); it.put("Parent", root); it.put("Dest", dest);
-        if (k > 0) it.put("Prev", items[k - 1]);
-        if (k < items.length - 1) it.put("Next", items[k + 1]);
-      });
-      root.put("Type", out.newName("Outlines")); root.put("First", items[0]); root.put("Last", items[items.length - 1]); root.put("Count", items.length);
+    // one bookmark per file, with the file's own ones below it
+    if (marks.length > 1 || marks[0].down.length) {
+      const root = out.addObject(out.newDictionary()), { first, last, count } = outlineLevel(out, root, marks, false);
+      root.put("Type", out.newName("Outlines")); root.put("First", first); root.put("Last", last); root.put("Count", count);
       out.getTrailer().get("Root").put("Outlines", root);
     }
     const buf = out.saveToBuffer(saveOptions({ compress: options.compress, outputPassword: options.outputPassword ?? "" }));
