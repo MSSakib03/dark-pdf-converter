@@ -275,7 +275,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   useEffect(() => {
     let alive = true;
     if (!renderer || !count || !ready) return;
-    const id = keyB ? `${keyB}|${page}` : `${look}|${page}`;
+    const id = keyB ? `${keyB}|${page}` : `${keyA}|${look}|${page}`;
     setLiveErr(false);
     if (gone) { setAfter(null); return; } // a removed page has no converted side
     if (tooMuch(failedLive.current, id, width) || (keyB && !shownB) || (!keyB && !opts.current)) { setLiveErr(true); setAfter(null); return; }
@@ -324,6 +324,8 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
       if (r.hits.length) setPage(r.hits[Math.max(0, at)].page);
     } catch { setFound(null); }
   };
+  // another document is searched now (converted meanwhile, with the text of its scans): the hits are those of the old one
+  useEffect(() => { setFound(null); }, [shownB || keyA]);
   const moveHit = (d: number) => {
     if (!found?.hits.length) return;
     const at = (found.at + d + found.hits.length) % found.hits.length;
@@ -393,8 +395,8 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
             <Sep />
             <span className="flex items-center gap-0.5">
               <button className="btn-icon" disabled={page <= 0} onClick={() => goTo(page - 1)} aria-label="Previous page"><Icon name="chevron-left" className="size-4" /></button>
-              <form className="flex items-center gap-1 text-xs text-zinc-400 tabular-nums" onSubmit={(e) => { e.preventDefault(); const n = parseInt(pageInput, 10); if (n) goTo(n - 1); else setPageInput(String(page + 1)); }}>
-                <input value={pageInput} onChange={(e) => setPageInput(latinDigits(e.target.value).replace(/\D/g, ""))} onBlur={() => { const n = parseInt(pageInput, 10); if (n) goTo(n - 1); else setPageInput(String(page + 1)); }}
+              <form className="flex items-center gap-1 text-xs text-zinc-400 tabular-nums" onSubmit={(e) => { e.preventDefault(); const n = parseInt(pageInput, 10); if (n) goTo(n - 1); setPageInput(String(n ? Math.min(count, Math.max(1, n)) : page + 1)); }}>
+                <input value={pageInput} onChange={(e) => setPageInput(latinDigits(e.target.value).replace(/\D/g, ""))} onBlur={() => { const n = parseInt(pageInput, 10); if (n) goTo(n - 1); setPageInput(String(n ? Math.min(count, Math.max(1, n)) : page + 1)); }}
                   inputMode="numeric" aria-label={`Page number, 1 to ${count}`} className="input h-8 w-12 px-1 text-center text-xs" />
                 <span aria-hidden="true">/ {count}</span>
               </form>
@@ -455,7 +457,7 @@ function SearchBar({ found, onSearch, onMove, onClose, scanned }: { found: { tex
   const [busy, setBusy] = useState(false);
   return (
     <form className="flex flex-wrap items-center gap-2 px-4 sm:px-5 py-2 border-b border-line bg-black/15" onKeyDown={(e) => { if (e.key === "Escape") onClose(); }}
-      onSubmit={async (e) => { e.preventDefault(); if (found && found.text === text) { onMove(1); return; } setBusy(true); try { await onSearch(text); } finally { setBusy(false); } }}>
+      onSubmit={async (e) => { e.preventDefault(); if (found?.hits.length && found.text === text) { onMove(1); return; } setBusy(true); try { await onSearch(text); } finally { setBusy(false); } }}>
       <input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Find in document" aria-label="Find in document" className="input h-9 w-full sm:w-auto sm:flex-1 sm:min-w-40" />
       <button className="btn-secondary !h-9 text-xs" disabled={!text.trim() || busy}>{busy ? "Searching…" : found && found.text === text && found.hits.length ? "Next" : "Find"}</button>
       <button type="button" className="btn-icon !size-9" disabled={!found?.hits.length} onClick={() => onMove(-1)} aria-label="Previous match"><Icon name="chevron-left" className="size-4" /></button>

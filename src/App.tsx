@@ -302,10 +302,11 @@ export default function App() {
   // after a password is entered, convert that file right away
   useEffect(() => { if (autoRun.length && !busy && !merging) { setAutoRun([]); void runQueue(autoRun); } });
 
-  const startedAt = useRef(0);
+  const startedAt = useRef(0), cancelledAt = useRef(0);
   const cancel = () => {
     if (Date.now() - startedAt.current < 500) return; // the second click of a double click on Convert, which was in this place
     setAutoRun([]);
+    cancelledAt.current = Date.now();
     cancelRequested.current = true; ocr.current.cancel(); convert.current.cancel();
   };
   const remove = (id: string) => {
@@ -406,15 +407,16 @@ export default function App() {
   const options = useMemo(() => (selectedJob ? optionsFor(settings, selectedJob, newPassword) : null), [settings, selectedJob, newPassword]);
 
   // the one thing to do next: convert, cancel, or save what is converted
+  const press = (act: () => void) => () => { if (Date.now() - cancelledAt.current >= 500) act(); }; // not the second click of a double click on Cancel, which was in this place
   const mainAction = busy || merging ? (
     <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
   ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
     // everything is converted: the next step is to save it
-    <button onClick={() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll())} disabled={zipping} className="btn-primary flex-1">
+    <button onClick={press(() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll()))} disabled={zipping} className="btn-primary flex-1">
       <Icon name="download" className="size-4" /> {zipping ? "Zipping…" : doneCount === 1 ? "Download" : `Download all (ZIP, ${doneCount})`}
     </button>
   ) : (
-    <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
+    <button onClick={press(() => void runQueue())} disabled={pendingCount === 0} className="btn-primary flex-1">
       <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
         : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "Nothing to convert"}
     </button>

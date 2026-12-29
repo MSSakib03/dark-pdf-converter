@@ -490,6 +490,11 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) if (test(pathBox.x0 + ((i + 0.5) / N) * (pathBox.x1 - pathBox.x0), pathBox.y0 + ((j + 0.5) / N) * (pathBox.y1 - pathBox.y0))) n++;
     return n / (N * N);
   };
+  /** A letter, an icon or a thin bar. Solid boxes (panels, cells, the ground of a logo) are paper, which turns dark. */
+  const isMark = () => {
+    const w = pathBox.x1 - pathBox.x0, h = pathBox.y1 - pathBox.y0, size = Math.min(w, h);
+    return size < 8 || (pathOther && size <= 160 && ((w <= h && size < 24) || coverage(10) <= 0.7));
+  };
   /** Is a path with many segments an area (an oval, a slice of a pie), not a letter? */
   const isArea = () => { const c = coverage(10); return c > 0.7 || (c > 0.3 && Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) >= 24 && pending.filter((p) => p.op === "m" || p.op === "re").length === 1); };
   /**
@@ -614,7 +619,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       linked = !!ctx.links && !!gs.fill && Math.max(...gs.fill) - Math.min(...gs.fill) > 0.25 && ctx.links.some((l) => x >= l[0] && x <= l[2] && y >= l[1] && y <= l[3]);
     } else if (ctx.analyze) {
       // light letters drawn as shapes mark the box below them as made for light text, too
-      if (isOutline() && gs.fill && !gs.fillPattern && gs.alpha > 0.5 && rgbL(gs.fill) > 0.85) addTextPoint((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2);
+      if (isOutline() && gs.fill && !gs.fillPattern && gs.alpha > 0.5 && rgbL(gs.fill) > 0.85 && (Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) < 16 || coverage(10) <= 0.7)) addTextPoint((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2);
       return null;
     } else if (pathBox) {
       bd = backdropAt((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2);
@@ -657,7 +662,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       if (darkens()) setBlend("Normal");
     } else if (darkens() && unchanged(bd) && !bd.surface) {
       rgb = gs.fill; setBlend(gs.blend); // shade on a photo: as designed
-    } else if (!darkens() && unchanged(bd) && rgbL(gs.fill) > 0.85 && pathBox && Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) <= 160 && !ctx.textPoints?.dark?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1, pathTest())) {
+    } else if (!darkens() && unchanged(bd) && rgbL(gs.fill) > 0.85 && pathBox && isMark() && !ctx.textPoints?.dark?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1, pathTest())) {
       // a white bar, letter or icon on a dark banner or a photo. (One with text on it is a label, which turns dark like paper.)
       emitRgb("fill", gs.fill);
       return { rgb: gs.fill, kept: true };

@@ -699,7 +699,7 @@ function* convert(mupdf, input, options, owned) {
     onProgress({ page: i + 1, total: n, stage: "Analysing page" });
     converted = null;
     let page;
-    try { page = doc.loadPage(i); } catch (e) { // damaged file: the list of pages names one that is not there
+    try { page = doc.loadPage(i); if (!page.getObject().isDictionary()) { free(page); throw new Error("no page"); } } catch (e) { // damaged file: the list of pages names one that is not there
       if (isFatal(e)) throw e;
       lost.add(i); pageReports.push({ page: i + 1, type: "missing" });
       continue;
