@@ -145,7 +145,7 @@ export function createMapper(theme, opts = {}) {
     let r = cache.get(key);
     if (!r) {
       const base = mapPaint(rgb);
-const on = backdrop ?? bg;
+      const on = backdrop ?? bg;
       // on a box that keeps a bright colour (a yellow marker) the designed colour reads best: black stays black
       r = contrast(base, on) < minTextContrast && contrast(rgb, on) >= minTextContrast ? rgb : ensureContrast(base, on);
       cache.set(key, r);
@@ -176,4 +176,17 @@ const on = backdrop ?? bg;
   }
 
   return { bg, text, link, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, isDeep, ensureContrast };
+}
+
+/**
+ * The mapper for the other direction (a dark page made light): colours that were chosen for a dark page, on white.
+ * The lightness is turned round, starting from the usual level of a dark background; hues stay.
+ */
+export function createLightMapper() {
+  const base = createMapper({ bg: "#FFFFFF", text: "#111111" });
+  const turn = (rgb) => { const [L, C, h] = rgbToOklch(rgb), l = clamp01((L - 0.27) / 0.73); return oklchToRgb(1 - l * 0.85, C, h); };
+  const mapText = (rgb, backdrop) => base.ensureContrast(turn(rgb), backdrop ?? base.bg);
+  /** For Multiply in place of Screen: the tint of a highlight, at full brightness. */
+  const multiplyPaint = (rgb) => { const mx = Math.max(...rgb, 0.05); return rgb.map((v) => clamp01(v / mx)); };
+  return { ...base, mapPaint: turn, mapSurface: turn, mapText, screenPaint: multiplyPaint };
 }

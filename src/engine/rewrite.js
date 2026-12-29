@@ -11,7 +11,7 @@
 import { contrast } from "./color.js";
 import { tokenize, serialize, num } from "./tokenizer.js";
 import { makeFunction } from "./functions.js";
-import { remapShading as remapShadingObject } from "./shading.js";
+import { remapShading as remapShadingObject, shadingColor } from "./shading.js";
 import { Points, Regions } from "./spatial.js";
 import { fontMetrics, stringBytes } from "./fonts.js";
 
@@ -60,6 +60,8 @@ function labToRgb(L, a, b) {
   const lin = [3.1339 * X - 1.6169 * Y - 0.4906 * Z, -0.9788 * X + 1.9161 * Y + 0.0335 * Z, 0.0719 * X - 0.2290 * Y + 1.4052 * Z];
   return lin.map((v) => { v = Math.min(1, Math.max(0, v)); return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055; });
 }
+/** The last n numbers of an operator's operands as colour components: missing ones are 0, values stay in 0..1. */
+const components = (v, n) => Array.from({ length: n }, (_, k) => { const x = v[Math.max(0, v.length - n) + k]; return Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0; });
 const rgbL = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 /**
  * CMYK as viewers show it (press inks: a 75/0/100 green is not neon). cmykTable: RGB of a 9x9x9x9 grid
@@ -68,7 +70,7 @@ const rgbL = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 let cmykTable = null;
 export const setCmykTable = (t) => { cmykTable = t; };
 export const CMYK_STEPS = 9;
-function cmykToRgb(...v) {
+export function cmykToRgb(...v) {
   const [c, m, y, k] = v.map((x) => Math.min(1, Math.max(0, x || 0)));
   if (!cmykTable || (c < 0.005 && m < 0.005 && y < 0.005)) return [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
   const N = CMYK_STEPS, out = [0, 0, 0], pos = [c, m, y, k].map((x) => { const p = x * (N - 1), i = Math.min(N - 2, Math.floor(p)); return [i, p - i]; });
@@ -82,8 +84,8 @@ function cmykToRgb(...v) {
 
 /** Resolve a colour-space name into a converter: comps[] -> rgb. */
 function colorSpaceInfo(name, resources) {
-  if (name === "DeviceGray" || name === "G" || name === "CalGray") return { n: 1, grey: true, conv: (c) => [c[0], c[0], c[0]] };
-  if (name === "DeviceRGB" || name === "RGB" || name === "CalRGB") return { n: 3, conv: (c) => [c[0], c[1], c[2]] };
+  if (name === "DeviceGray" || name === "G" || name === "CalGray") return { n: 1, grey: true, conv: (c) => { const [v] = components(c, 1); return [v, v, v]; } };
+  if (name === "DeviceRGB" || name === "RGB" || name === "CalRGB") return { n: 3, conv: (c) => components(c, 3) };
   if (name === "DeviceCMYK" || name === "CMYK") return { n: 4, conv: (c) => cmykToRgb(c[0], c[1], c[2], c[3]) };
   if (name === "Pattern") return { n: 0, pattern: true };
   const csDict = resources && !resources.isNull() ? resources.get("ColorSpace") : null;
@@ -165,7 +167,7 @@ function remapType3(ctx, resources, font) {
     if (p.isIndirect() && p.isStream()) {
       const src = ctx.readStream(p);
       if (!/\bd1\b/.test(src.slice(0, 200))) {
-        const body = rewriteStream(src, res, { ...ctx, regions: new Regions(), textPoints: new Points(), links: null, depth: (ctx.depth ?? 0) + 1 }, IDENT, true);
+        const body = rewriteStream(src, res, { ...ctx, ...FRESH, regions: new Regions(), textPoints: new Points(), links: null, depth: (ctx.depth ?? 0) + 1 }, IDENT, true);
         ref = doc.addStream(ctx.toBytes(body), doc.newDictionary());
         changed++;
       }
@@ -230,7 +232,7 @@ function remapPattern(ctx, resources, name, mode, fn) {
     // tiling pattern: its cell is a small content stream (hatches, textures, images drawn as patterns).
     // An uncoloured one (PaintType 2) contains no colours: it takes the colour given with scn.
     const res = p.get("Resources");
-    const tctx = { ...ctx, regions: new Regions(), textPoints: new Points(), links: null, analyze: false, depth: (ctx.depth ?? 0) + 1 };
+    const tctx = { ...ctx, ...FRESH, regions: new Regions(), textPoints: new Points(), links: null, analyze: false, depth: (ctx.depth ?? 0) + 1 };
     const body = rewriteStream(ctx.readStream(ref), res.isNull() ? null : res, tctx);
     result = doc.addStream(ctx.toBytes(body), copyDict(doc, p, ["Length", "Filter", "DecodeParms"]));
     ctx.stats.patternsRemapped++;
@@ -243,6 +245,7 @@ function remapPattern(ctx, resources, name, mode, fn) {
 
 // ---------------------------------------------------------------- rewriter
 
+const FRESH = { alpha: 1, startAlpha: 1 }; // opacity of the surroundings, for streams that are looked at by themselves
 const MAX_DEPTH = 12; // nested forms/patterns (a damaged file may contain a form that draws itself)
 const DARKEN = new Set(["Multiply", "Darken", "ColorBurn"]);
 /** Full names of the abbreviations allowed in inline images. */
@@ -275,10 +278,13 @@ function inlineToXObject(doc, inline, resources) {
 }
 
 const PATH_OPS = new Set(["m", "l", "c", "v", "y", "h", "re", "W", "W*"]);
+/** A painting operator without its fill or its stroke, by what is left of it. */
+const PAINT_WITHOUT = { "": () => "n", f: (op) => (op.includes("*") ? "f*" : "f"), s: (op) => (op.startsWith("b") ? "s" : "S") };
 const PAINT_OPS = new Set(["f", "F", "f*", "B", "B*", "b", "b*", "S", "s", "n"]);
 
 /**
- * @param ctx { mapper, doc, regions, stats, formCache, patternCache, readStream, toBytes, convertImage }
+ * @param ctx { mapper, doc, regions, stats, formCache, patternCache, readStream, toBytes, convertImage,
+ *              keepBlend (leave Multiply as it is: annotations on a page made light) }
  */
 export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = false) {
   const instrs = tokenize(src);
@@ -293,8 +299,11 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     eFill: inherit ? "inherit" : "0 0 0", eStroke: inherit ? "inherit" : "0 0 0", // in effect (mapped)
     tr: 0, fontSize: 1, leading: 0, font: null, charSpace: 0, wordSpace: 0, hScale: 1,
     fillComps: null, strokeComps: null, // colour given with an uncoloured tiling pattern
-    blend: "Normal", eBlend: "Normal", alpha: 1, // blend mode of the original / in effect, fill opacity
+    blend: "Normal", eBlend: "Normal", // blend mode of the original / in effect
+    alpha: ctx.startAlpha ?? 1, strokeAlpha: 1, masked: false, // fill and stroke opacity; painted through a soft mask
   };
+  /** Opacity of what is filled now, with that of the forms around it. A soft mask hides an unknown part. */
+  const opacity = () => gs.alpha * (ctx.alpha ?? 1) * (gs.masked ? 0.6 : 1);
   const csCache = new Map(); // colour spaces used by this stream
   const colorSpace = (name) => { let i = csCache.get(name); if (!i) csCache.set(name, (i = colorSpaceInfo(name, resources))); return i; };
   /**
@@ -311,7 +320,27 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     gs.eBlend = mode;
     out.push({ op: "gs", operands: [{ type: "name", raw: "/" + name, value: name }] });
   };
-  const darkens = () => !ctx.analyze && DARKEN.has(gs.blend);
+  /**
+   * Overprint only means something for CMYK and spot inks. Every colour written here is RGB, and a viewer that
+   * simulates overprint lets the black of the dark background show through light text. A graphics state
+   * that turns it on is used as a copy without it: kept pages may use the same one.
+   */
+  const withoutOverprint = (g, name) => {
+    if (!g.isDictionary() || !["OP", "op"].some((k) => g.get(k).toString() === "true")) return null;
+    const memo = ctx.gsCache ?? (ctx.gsCache = new Map()), key = g.isIndirect() ? g.asIndirect() : null;
+    let copy = key === null ? undefined : memo.get(key);
+    if (!copy) {
+      const d = copyDict(ctx.doc, g, ["OP", "op"]);
+      d.put("OP", false); d.put("op", false);
+      copy = ctx.doc.addObject(d);
+      if (key !== null) memo.set(key, copy);
+      ctx.stats.overprintOff = (ctx.stats.overprintOff ?? 0) + 1;
+    }
+    const nn = name + "_dkG" + copy.asIndirect();
+    resources.get("ExtGState").put(nn, copy);
+    return { op: "gs", operands: [{ type: "name", raw: nameToken(nn), value: nn }] };
+  };
+  const darkens = () => !ctx.analyze && !ctx.keepBlend && DARKEN.has(gs.blend);
   const stack = [];
   let tm = IDENT, tlm = IDENT;
 
@@ -350,13 +379,58 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     else { if (gs.eStroke === key) return; gs.eStroke = key; out.push({ op: "CS", operands: [pat] }, { op: "SCN", operands: [nm] }); }
   };
 
+  /**
+   * What lies under a point: { color, changed, orig, surface }, { keep: true } when it is unchanged but its colour
+   * is not known, or null for the page background. Translucent areas are mixed with what is below them: a
+   * faint grey panel or a faded watermark is almost as dark as the page, whatever its own colour is.
+   */
   function backdropAt(x, y) {
-    // null: page background
-    return regions.find(x, y, (r) => (r.inside && !r.inside(x, y) ? null : r.keep ? { keep: true }
-      : r.sample ? r.sample(x, y) // { color, changed }; null: see-through here
-        : { color: r.color, changed: r.changed !== false, surface: r.surface, orig: r.orig }));
+    let sheer = null;
+    const base = regions.find(x, y, (r) => {
+      if (r.inside && !r.inside(x, y)) return null;
+      const v = r.keep ? { keep: true } : r.sample ? r.sample(x, y) // null: see-through here
+        : { color: r.color, changed: r.changed !== false, surface: r.surface, orig: r.orig };
+      if (!v || !(r.alpha < 0.98)) return v;
+      (sheer ??= []).push([v, r.alpha]);
+      return null;
+    });
+    if (!sheer) return base;
+    let under = base;
+    for (let k = sheer.length - 1; k >= 0; k--) {
+      const [v, a] = sheer[k];
+      if (v.keep || under?.keep) { if (a >= 0.6) under = v; continue; }
+      const u = under ?? { color: ctx.mapper.bg, changed: true, orig: [1, 1, 1] };
+      const mix = (p, q) => p.map((c, i) => c + (q[i] - c) * a);
+      const solid = a >= 0.6;
+      under = {
+        color: mix(u.color, v.color), orig: mix(u.orig ?? [1, 1, 1], v.orig ?? v.color), sheer: true,
+        changed: solid ? v.changed !== false : u.changed !== false || (v.changed !== false && a >= 0.3), surface: solid ? v.surface : u.surface,
+      };
+    }
+    return under;
   }
   const unchanged = (bd) => bd && (bd.keep || bd.changed === false);
+  /** Colour of text or ink on a backdrop that is not changed: its own, unless the page showing through made that unreadable. */
+  const asDesigned = (rgb, bd) => (bd.sheer && contrast(rgb, bd.color) < Math.min(4.5, contrast(rgb, bd.orig)) ? ctx.mapper.mapText(rgb, bd.color) : rgb);
+  /** Colour of a line, a stencil or an icon: it stands out from what is under it as much as it did, up to the level of text. */
+  const inkOn = (rgb, bd) => {
+    if (!bd) return ctx.mapper.mapPaint(rgb);
+    if (unchanged(bd)) return bd.keep ? rgb : asDesigned(rgb, bd);
+    const mapped = ctx.mapper.mapPaint(rgb), was = contrast(rgb, bd.orig ?? [1, 1, 1]), need = Math.min(4.5, was);
+    if (was <= 1.6 || contrast(mapped, bd.color) >= need) return mapped;
+    return contrast(rgb, bd.color) >= need ? rgb : ctx.mapper.ensureContrast(mapped, bd.color, need);
+  };
+  /** What lies under the whole current path (and a little around it): null when that is more than one thing. */
+  const boxBackdrop = (grow = 0) => {
+    if (!pathBox) return null;
+    const { x0, y0, x1, y1 } = pathBox, bd = backdropAt((x0 + x1) / 2, (y0 + y1) / 2);
+    if (!bd) return null;
+    for (const [x, y] of [[x0 - grow, y0 - grow], [x1 + grow, y0 - grow], [x0 - grow, y1 + grow], [x1 + grow, y1 + grow]]) {
+      const c = backdropAt(x, y);
+      if (!c || !!unchanged(c) !== !!unchanged(bd) || (!unchanged(bd) && contrast(c.color, bd.color) > 1.5)) return null;
+    }
+    return bd;
+  };
 
   /**
    * A small curved shape: usually a letter or a line of text converted to outlines (common in books
@@ -364,7 +438,8 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
    */
   // regions are cut to the clipping box: a clipped background is not behind text outside of it
   const addRegion = (g) => {
-    const c = gs.clip;
+    const c = gs.clip, alpha = opacity();
+    if (alpha < 0.98) g = { ...g, alpha };
     if (c) g = { ...g, x0: Math.max(g.x0, c.x0), y0: Math.max(g.y0, c.y0), x1: Math.min(g.x1, c.x1), y1: Math.min(g.y1, c.y1) };
     if (g.x1 > g.x0 && g.y1 > g.y0) regions.push(g);
   };
@@ -387,24 +462,60 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     return n / (N * N);
   };
 
+  /** Colour of a shading pattern of this stream at a point of the page, or null when it is not known. */
+  const gradients = new Map();
+  const gradientOf = (name) => {
+    if (gradients.has(name)) return gradients.get(name);
+    let at = null;
+    const p = resGet(resources, "Pattern", name);
+    if (p && p.isDictionary() && p.get("PatternType").toString() === "2") {
+      const mo = p.get("Matrix"), m = mo.isArray() && mo.length === 6 ? [0, 1, 2, 3, 4, 5].map((k) => mo.get(k).asNumber()) : IDENT;
+      at = shadingAt(p.get("Shading"), mul(m, baseCtm)); // a pattern belongs to the page or form, not to the current matrix
+    }
+    gradients.set(name, at);
+    return at;
+  };
+  const shadingAt = (sh, m) => {
+    let color = null;
+    try { color = shadingColor(sh, colorSpaceFromObject(sh.get("ColorSpace"), resources)); } catch (e) { if (e instanceof WebAssembly.RuntimeError) throw e; }
+    const inv = color && invert(m);
+    return color && ((x, y) => color(...apply(inv, x, y)));
+  };
+  /** A dark gradient with light text on it was designed that way and stays, like a dark box does. */
+  const madeForLightText = (grad, b, test) => {
+    if (!ctx.textPoints?.anyIn(b.x0, b.y0, b.x1, b.y1, test)) return false;
+    for (let i = 0; i < 5; i++) for (let j = 0; j < 5; j++) {
+      const c = grad(b.x0 + ((i + 0.5) / 5) * (b.x1 - b.x0), b.y0 + ((j + 0.5) / 5) * (b.y1 - b.y0));
+      if (c && contrast(c, [1, 1, 1]) < 2.5) return false;
+    }
+    return true;
+  };
+
   /** Emit the colour for a fill of the given role. Returns the mapped rgb (if a plain colour). */
+  /** Position of the text being painted, and what lies under it. */
+  function textBackdrop() {
+    // first, middle and last letter: a string may start outside the box that holds most of it
+    const m = mul(mul([gs.fontSize, 0, 0, gs.fontSize, 0, 0], tm), gs.ctm);
+    const first = textLead + 0.25, last = Math.max(first, textEnd - 0.25);
+    const [x, y] = apply(m, (first + last) / 2, 0.3);
+    if (ctx.analyze) return { x, y, bd: null };
+    let bd = backdropAt(x, y);
+    if (last - first > 0.5) {
+      const a = backdropAt(...apply(m, first, 0.3)), b = backdropAt(...apply(m, last, 0.3));
+      const same = (p, q) => p === q || (!!p && !!q && !!p.keep === !!q.keep && String(p.color) === String(q.color));
+      if (!same(a, bd) && same(a, b)) bd = a; // the middle letter is the exception (e.g. a marked word)
+    }
+    return { x, y, bd };
+  }
   function paintFill(role) {
     let bd = null, linked = false;
     if (role === "text") {
-      // first, middle and last letter: a string may start outside the box that holds most of it
-      const m = mul(mul([gs.fontSize, 0, 0, gs.fontSize, 0, 0], tm), gs.ctm);
-      const first = textLead + 0.25, last = Math.max(first, textEnd - 0.25);
-      let [x, y] = apply(m, (first + last) / 2, 0.3);
+      const at = textBackdrop(), { x, y } = at;
       if (ctx.analyze) { // analysis pass: only record where light text sits
         if (gs.fill && !gs.fillPattern && rgbL(gs.fill) > 0.6) ctx.textPoints.push([x, y]);
         return null;
       }
-      bd = backdropAt(x, y);
-      if (last - first > 0.5) {
-        const a = backdropAt(...apply(m, first, 0.3)), b = backdropAt(...apply(m, last, 0.3));
-        const same = (p, q) => p === q || (!!p && !!q && !!p.keep === !!q.keep && String(p.color) === String(q.color));
-        if (!same(a, bd) && same(a, b)) bd = a; // the middle letter is the exception (e.g. a marked word)
-      }
+      bd = at.bd;
       ctx.stats.text++;
       // coloured text on a link gets the theme's link colour (black entries of a contents list do not)
       linked = !!ctx.links && !!gs.fill && Math.max(...gs.fill) - Math.min(...gs.fill) > 0.25 && ctx.links.some((l) => x >= l[0] && x <= l[2] && y >= l[1] && y <= l[3]);
@@ -420,23 +531,33 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       if (unchanged(bd)) { emitPattern("fill", gs.fillPattern); return { keep: true }; }
       if (darkens()) setBlend("Screen");
       const back = bd ? bd.color : null;
+      // the colours of a gradient at every point, for the text that is painted on it later
+      const grad = role === "text" ? null : gradientOf(gs.fillPattern);
+      if (grad && pathBox && madeForLightText(grad, pathBox, pathOther ? inShape() : null)) {
+        emitPattern("fill", gs.fillPattern);
+        return { sample: (x, y) => { const c = grad(x, y); return c && { color: c, changed: false, surface: true, orig: c }; } };
+      }
       const pname = role === "text"
-        ? remapPattern(ctx, resources, gs.fillPattern, "T", (c) => ctx.mapper.mapText(c, back))
+        ? remapPattern(ctx, resources, gs.fillPattern, "T" + (back ? back.map((v) => Math.round(v * 20)).join("-") : ""), (c) => ctx.mapper.mapText(c, back))
         : remapPattern(ctx, resources, gs.fillPattern, "P", (c) => ctx.mapper.mapPaint(c));
       emitPattern("fill", pname || gs.fillPattern, role === "text" ? (c) => ctx.mapper.mapText(c, back) : ctx.mapper.mapPaint);
-      // Unmappable patterns (tiling textures, sampled functions) are often translucent overlays:
-      // do not register them as backdrop.
-      return { mappedPattern: !!pname };
+      // tiling textures and gradients that cannot be evaluated are no backdrop
+      return pname && grad ? { sample: (x, y) => { const c = grad(x, y); return c && { color: ctx.mapper.mapPaint(c), changed: true, orig: c }; } } : null;
     }
     if (gs.fill === undefined || gs.fill === null) return null;
     let rgb;
+    if (role === "stencil") { // an image mask: bitmap letters, icons, the ink of a scan
+      if (darkens()) setBlend("Normal");
+      emitRgb("fill", inkOn(gs.fill, boxBackdrop()));
+      return null;
+    }
     if (role === "text") {
-      if (unchanged(bd)) { rgb = gs.fill; ctx.stats.textKept++; }
+      if (unchanged(bd)) { rgb = bd.keep ? gs.fill : asDesigned(gs.fill, bd); ctx.stats.textKept++; }
       else { rgb = linked ? ctx.mapper.ensureContrast(ctx.mapper.link, bd ? bd.color : ctx.mapper.bg) : ctx.mapper.mapText(gs.fill, bd ? bd.color : null); if (darkens()) setBlend("Normal"); }
     } else if (darkens() && unchanged(bd) && !bd.surface) {
       rgb = gs.fill; setBlend(gs.blend); // shade on a photo: as designed
     } else if (unchanged(bd) && isOutline()) {
-      rgb = gs.fill; // lettering on a photo or on a banner that keeps its colour
+      rgb = bd.keep ? gs.fill : asDesigned(gs.fill, bd); // lettering on a photo or on a banner that keeps its colour
       if (darkens()) setBlend("Normal");
     } else {
       // A "surface" is a container that carries light text (dark card / banner designed for light
@@ -465,7 +586,10 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     return { rgb };
   }
   function paintStroke(role) {
-    if (ctx.analyze) return;
+    if (ctx.analyze) {
+      if (role === "text" && gs.tr % 4 === 1 && gs.stroke && !gs.strokePattern && rgbL(gs.stroke) > 0.6) { const { x, y } = textBackdrop(); ctx.textPoints.push([x, y]); }
+      return;
+    }
     if (darkens()) setBlend("Normal");
     if (gs.strokePattern) {
       const pname = remapPattern(ctx, resources, gs.strokePattern, "P", (c) => ctx.mapper.mapPaint(c));
@@ -473,9 +597,17 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       return;
     }
     if (gs.stroke === undefined || gs.stroke === null) return;
+    if (role === "text") {
+      const { bd } = textBackdrop();
+      emitRgb("stroke", !unchanged(bd) ? ctx.mapper.mapText(gs.stroke, bd ? bd.color : null) : bd.keep ? gs.stroke : asDesigned(gs.stroke, bd));
+      return;
+    }
+    // lines inside a photo or a box go by what they are drawn on; a frame around it is on the page
+    const on = boxBackdrop(1.5);
+    if (on) { emitRgb("stroke", inkOn(gs.stroke, on)); return; }
     // light lines on a photo or on a dark area that keeps its colour stay light
-    const onDark = role !== "text" && pathBox && rgbL(gs.stroke) > 0.6 && unchanged(backdropAt((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2));
-    emitRgb("stroke", role === "text" ? ctx.mapper.mapText(gs.stroke, null) : onDark ? gs.stroke : ctx.mapper.mapPaint(gs.stroke));
+    const light = pathBox && rgbL(gs.stroke) > 0.6 && unchanged(backdropAt((pathBox.x0 + pathBox.x1) / 2, (pathBox.y0 + pathBox.y1) / 2));
+    emitRgb("stroke", light ? gs.stroke : ctx.mapper.mapPaint(gs.stroke));
   }
 
   const nums = (ops) => ops.filter((o) => o.type === "number").map((o) => o.value);
@@ -495,7 +627,8 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
   function noteFill(res) {
     if (!res || !pathBox) return;
     const paint = { color: res.rgb, orig: gs.fill, changed: !res.kept, surface: res.kept };
-    if (res.keep) addRegion({ ...pathBox, inside: pathOther ? inShape() : null, keep: true });
+    if (res.sample) { if (!pathOther || pathSegs <= 60) addRegion({ ...pathBox, inside: pathOther || pathRects.length > 1 ? inShape() : null, sample: res.sample }); }
+    else if (res.keep) addRegion({ ...pathBox, inside: pathOther ? inShape() : null, keep: true });
     else if (res.rgb && !pathOther) {
       for (const [x, y, w, h] of pathRects) {
         const p1 = apply(gs.ctm, x, y), p2 = apply(gs.ctm, x + w, y + h);
@@ -530,6 +663,13 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     if (!ctx.analyze) out.push({ op: "re", operands: [0, 0, 1, 1].map(num) }, { op: "f", operands: [] });
   }
 
+  /** Colour of an image mask, which paints with the fill colour. */
+  function paintStencil() {
+    for (const [x, y] of [[0, 0], [1, 0], [0, 1], [1, 1]]) addPt(x, y);
+    paintFill("stencil");
+    flushPath();
+  }
+
   /** Draw an image: a converted copy under a new name, or the original. xo: the image XObject. */
   function paintImage(xo, name, original) {
     const flat = ctx.flatColor?.(xo);
@@ -561,7 +701,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     if (memo.has(key)) return memo.get(key);
     memo.set(key, []); // a form that draws itself
     const textPoints = new Points();
-    rewriteStream(ctx.readStream(xo), fres, { ...ctx, textPoints, regions: new Regions(), depth: (ctx.depth ?? 0) + 1 }, IDENT, true);
+    rewriteStream(ctx.readStream(xo), fres, { ...ctx, ...FRESH, textPoints, regions: new Regions(), depth: (ctx.depth ?? 0) + 1 }, IDENT, true);
     memo.set(key, textPoints.list);
     return textPoints.list;
   }
@@ -593,17 +733,18 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     const x0 = Math.min(...cs.map((c) => c[0])), x1 = Math.max(...cs.map((c) => c[0])), y0 = Math.min(...cs.map((c) => c[1])), y1 = Math.max(...cs.map((c) => c[1]));
     const under = backdropAt((x0 + x1) / 2, (y0 + y1) / 2);
     const light = !!ctx.textPoints?.anyIn(x0, y0, x1, y1);
-    const key = [id, ctx.variant ?? "", under ? (under.keep ? "keep" : under.color.map((v) => v.toFixed(1)).join() + !!under.changed) : "", light].join("|");
+    // a transparency group is blended as a whole; any other form goes on with the caller's opacity
+    const grouped = xo.get("Group").isDictionary(), alpha = grouped ? opacity() : (ctx.alpha ?? 1) * (gs.masked ? 0.6 : 1), startAlpha = grouped ? 1 : gs.alpha;
+    const key = [(alpha * startAlpha).toFixed(1), id, ctx.variant ?? "", under ? (under.keep ? "keep" : under.color.map((v) => v.toFixed(1)).join() + !!under.changed) : "", light].join("|");
     let hit = ownRes ? ctx.formCache.get(key) : undefined;
     if (!hit) {
       const start = regions.length;
-      const s = rewriteStream(ctx.readStream(xo), fres, { ...ctx, depth: (ctx.depth ?? 0) + 1 }, base, true);
+      const s = rewriteStream(ctx.readStream(xo), fres, { ...ctx, alpha, startAlpha, depth: (ctx.depth ?? 0) + 1 }, base, true);
       const nd = copyDict(ctx.doc, xo, ["Length", "Filter", "DecodeParms", "Group"]);
       const grp = xo.get("Group");
       if (grp.isDictionary()) nd.put("Group", copyDict(ctx.doc, grp));
       const nref = ctx.doc.addStream(ctx.toBytes(s), nd);
       ctx.rgbGroup?.(nref);
-      ctx.noOverprint?.(fres);
       hit = { nref, base, regions: regions.slice(start) };
       if (ownRes) ctx.formCache.set(key, hit);
       ctx.stats.forms++;
@@ -678,7 +819,9 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       if (fills) noteFill(res);
       flushPath();
       clip();
-      out.push(ins);
+      // the colorant None paints nothing (its colour was dropped, so the operator must not paint either)
+      const noFill = fills && gs.fill === null && !gs.fillPattern, noStroke = strokes && gs.stroke === null && !gs.strokePattern;
+      out.push(noFill || noStroke ? { op: PAINT_WITHOUT[(fills && !noFill ? "f" : "") + (strokes && !noStroke ? "s" : "")](op), operands: [] } : ins);
       continue;
     }
     if (pending.length) flushPath(); // malformed stream: path not terminated
@@ -687,24 +830,26 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       case "q": stack.push({ ...gs }); out.push(ins); break;
       // an unmatched Q would pop the page wrapper's q and reset colours behind our back: drop it
       case "Q": if (stack.length) { gs = stack.pop(); out.push(ins); } break;
-      case "cm": gs.ctm = mul(nums(operands), gs.ctm); out.push(ins); break;
+      case "cm": { const v = nums(operands); if (v.length === 6) gs.ctm = mul(v, gs.ctm); out.push(ins); break; }
 
       // ---- colour setting: record original, drop instruction ----
-      case "g": { const v = nums(operands)[0] ?? 0; gs.fill = [v, v, v]; } gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceGray"); break;
-      case "G": { const v = nums(operands)[0] ?? 0; gs.stroke = [v, v, v]; } gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceGray"); break;
-      case "rg": gs.fill = nums(operands); gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceRGB"); break;
-      case "RG": gs.stroke = nums(operands); gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceRGB"); break;
+      case "g": { const [v] = components(nums(operands), 1); gs.fill = [v, v, v]; } gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceGray"); break;
+      case "G": { const [v] = components(nums(operands), 1); gs.stroke = [v, v, v]; } gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceGray"); break;
+      case "rg": gs.fill = components(nums(operands), 3); gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceRGB"); break;
+      case "RG": gs.stroke = components(nums(operands), 3); gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceRGB"); break;
       case "gs": {
         const g = operands[0] ? resGet(resources, "ExtGState", operands[0].value) : null;
-        out.push(ins);
+        out.push(ctx.analyze || !g ? ins : withoutOverprint(g, operands[0].value) ?? ins);
         if (!g || !g.isDictionary()) break;
         const bm = g.get("BM"), first = bm.isArray() ? bm.get(0) : bm;
         if (first.isName()) gs.blend = gs.eBlend = first.asName();
         if (g.get("ca").isNumber()) gs.alpha = g.get("ca").asNumber();
+        const sm = g.get("SMask");
+        if (!sm.isNull()) gs.masked = sm.isDictionary(); // or /None
         break;
       }
-      case "k": gs.fill = cmykToRgb(...nums(operands)); gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceCMYK"); break;
-      case "K": gs.stroke = cmykToRgb(...nums(operands)); gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceCMYK"); break;
+      case "k": gs.fill = cmykToRgb(...components(nums(operands), 4)); gs.fillPattern = null; gs.fillCS = colorSpaceInfo("DeviceCMYK"); break;
+      case "K": gs.stroke = cmykToRgb(...components(nums(operands), 4)); gs.strokePattern = null; gs.strokeCS = colorSpaceInfo("DeviceCMYK"); break;
       case "cs": case "CS": {
         const info = colorSpace(operands[0]?.value);
         const fill = op === "cs";
@@ -735,9 +880,9 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
 
       // ---- text state ----
       case "BT": tm = IDENT; tlm = IDENT; out.push(ins); break;
-      case "Tm": tm = tlm = nums(operands); out.push(ins); break;
-      case "Td": { const [tx, ty] = nums(operands); tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; out.push(ins); break; }
-      case "TD": { const [tx, ty] = nums(operands); gs.leading = -ty; tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; out.push(ins); break; }
+      case "Tm": { const v = nums(operands); if (v.length === 6) tm = tlm = v; out.push(ins); break; }
+      case "Td": { const [tx = 0, ty = 0] = nums(operands); tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; out.push(ins); break; }
+      case "TD": { const [tx = 0, ty = 0] = nums(operands); gs.leading = -ty; tlm = mul([1, 0, 0, 1, tx, ty], tlm); tm = tlm; out.push(ins); break; }
       case "T*": tlm = mul([1, 0, 0, 1, 0, -gs.leading], tlm); tm = tlm; out.push(ins); break;
       case "TL": gs.leading = nums(operands)[0] ?? 0; out.push(ins); break;
       case "Tf": {
@@ -770,7 +915,11 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         if (mode === 1 || mode === 2) paintStroke("text");
         textLead = textEnd = 0;
         tm = mul([1, 0, 0, 1, w, 0], tm);
-        out.push(ins);
+        const noFill = (mode === 0 || mode === 2) && gs.fill === null && !gs.fillPattern, noStroke = (mode === 1 || mode === 2) && gs.stroke === null && !gs.strokePattern;
+        if (noFill || noStroke) { // the colorant None: the text stays, unpainted
+          const left = mode === 2 && !(noFill && noStroke) ? (noFill ? 1 : 0) : 3;
+          out.push({ op: "Tr", operands: [num(left + (gs.tr >= 4 ? 4 : 0))] }, ins, { op: "Tr", operands: [num(gs.tr)] });
+        } else out.push(ins);
         break;
       }
 
@@ -782,11 +931,11 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         const sub = xo.get("Subtype").isName() ? xo.get("Subtype").asName() : "";
         if (sub === "Form") paintForm(xo, name, ins);
         else if (sub === "Image" && xo.get("ImageMask").toString() !== "true") paintImage(xo, name, ins);
-        else { if (sub === "Image") paintFill("fill"); out.push(ins); }
+        else { if (sub === "Image") paintStencil(); out.push(ins); }
         break;
       }
       case "BI": {
-        if (/\/(IM|ImageMask)\s+true/.test(ins.inline.dictRaw)) { paintFill("fill"); out.push(ins); break; }
+        if (/\/(IM|ImageMask)\s+true/.test(ins.inline.dictRaw)) { paintStencil(); out.push(ins); break; }
         ctx.stats.inlineImages++;
         let xo = null;
         if (!ctx.analyze && ctx.convertImage && resources?.isDictionary()) {
@@ -798,9 +947,15 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       case "sh": {
         ctx.stats.shadings++;
         const name = operands[0]?.value;
-        const c = gs.clip, on = c && !ctx.analyze ? backdropAt((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2) : null;
-        // on a photo or a dark area that keeps its colours, a gradient keeps them too
-        const nn = ctx.analyze || name === undefined || unchanged(on) ? null : remapShadingResource(ctx, resources, name, (c) => ctx.mapper.mapPaint(c));
+        if (ctx.analyze || name === undefined) { out.push(ins); break; }
+        const c = gs.clip, on = c ? backdropAt((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2) : null;
+        const sh = resGet(resources, "Shading", name), grad = sh && sh.isDictionary() ? shadingAt(sh, gs.ctm) : null;
+        const box = c ?? { x0: -20000, y0: -20000, x1: 20000, y1: 20000 }, s = gs.clipShape, inside = s && s.segs <= 60 ? insideTest(s.path, s.ctm, s.evenOdd) : null;
+        // on a photo or a dark area that keeps its colours, a gradient keeps them too; so does a dark one made for light text
+        const same = unchanged(on) || (grad && c && madeForLightText(grad, c, inside));
+        const nn = same ? null : remapShadingResource(ctx, resources, name, (c) => ctx.mapper.mapPaint(c));
+        if (darkens()) setBlend(same ? gs.blend : "Screen");
+        if (grad && (same || nn) && !(s && s.segs > 60)) addRegion({ ...box, inside, sample: (x, y) => { const v = grad(x, y); return v && { color: same ? v : ctx.mapper.mapPaint(v), changed: !same, surface: same, orig: v }; } });
         out.push(nn ? { op: "sh", operands: [{ type: "name", raw: nameToken(nn), value: nn }] } : ins);
         break;
       }
