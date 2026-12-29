@@ -163,6 +163,8 @@ function* convert(mupdf, input, options, owned) {
     }
   }
 
+  const pagesOf = doc.getTrailer().get("Root");
+  if (!pagesOf.isDictionary() || !pagesOf.get("Pages").isDictionary()) throw new ConversionError("corrupt", "No pages were found in this PDF. It may be damaged.");
   const warnings = [];
   const acro = doc.getTrailer().get("Root").get("AcroForm");
   if (!acro.isNull() && (acro.get("SigFlags").isNumber() ? acro.get("SigFlags").asNumber() : 0) & 1) {
@@ -436,7 +438,9 @@ function* convert(mupdf, input, options, owned) {
   }
 
   separateRepeatedPages(doc);
-  const n = doc.countPages();
+  let n = 0;
+  try { n = doc.countPages(); } catch (e) { if (isFatal(e)) throw e; }
+  if (n < 1) throw new ConversionError("corrupt", "No pages were found in this PDF. It may be damaged.");
   // Changes to single pages: { remove, rotate (90, 180, 270), keep: areas left as in the original }.
   // An area is [x0, y0, x1, y1] in fractions of the page as it is shown before any rotation.
   const pageEdits = options.pageEdits ?? {};
@@ -685,6 +689,7 @@ function* convert(mupdf, input, options, owned) {
   }
   // a helper: only these pages (a list of page numbers, or a function that says yes or no)
   const listed = Array.isArray(options.pages) ? new Set(options.pages) : null;
+  const lost = new Set();
   const mine = listed ? (i) => listed.has(i) : options.pages ?? null;
   for (let i = 0; i < n; i++) {
     if (shouldCancel()) throw new ConversionError("cancelled", "Conversion cancelled.");
@@ -692,8 +697,13 @@ function* convert(mupdf, input, options, owned) {
     if (mine && !mine(i)) continue;
     yield i;
     onProgress({ page: i + 1, total: n, stage: "Analysing page" });
-    const page = doc.loadPage(i);
     converted = null;
+    let page;
+    try { page = doc.loadPage(i); } catch (e) { // damaged file: the list of pages names one that is not there
+      if (isFatal(e)) throw e;
+      lost.add(i); pageReports.push({ page: i + 1, type: "missing" });
+      continue;
+    }
     try {
       pageReports.push({ page: i + 1, type: toLight ? lightenPage(i, page) : convertPage(i, page) });
       noteXObjects(page.getObject(), toLight ? null : converted);
@@ -708,7 +718,8 @@ function* convert(mupdf, input, options, owned) {
     if (options.saveMemory || mine) mupdf.emptyStore();
   }
   if (mine) return { helper: true, pages: n };
-  const left = [...Array(n).keys()].filter((i) => !removed(i + 1));
+  const left = [...Array(n).keys()].filter((i) => !removed(i + 1) && !lost.has(i));
+  if (!left.length && lost.size) throw new ConversionError("corrupt", "None of the pages could be read. The PDF may be damaged.");
   if (!left.length) throw new ConversionError("no-pages", "Every page of this file is removed. Restore at least one page.");
   if (failedPages.length === left.length) throw new ConversionError("corrupt", "None of the pages could be converted. The PDF may be damaged.");
   if (failedPages.length) warnings.push(`${failedPages.length === 1 ? "Page" : "Pages"} ${failedPages.slice(0, 10).join(", ")}${failedPages.length > 10 ? "…" : ""} could not be converted (damaged) and stayed as in the original.`);
@@ -716,7 +727,8 @@ function* convert(mupdf, input, options, owned) {
 
   onProgress({ page: n, total: n, stage: "Saving" });
   dropUnused();
-  for (let i = 0; i < n; i++) turn(i);
+  if (lost.size) warnings.push(`${lost.size === 1 ? "1 page is" : `${lost.size} pages are`} missing in this damaged file.`);
+  for (const i of left) turn(i);
   if (left.length < n) doc.rearrangePages(left); // also drops the bookmarks and links that led to the removed pages
   const outBuf = doc.saveToBuffer(saveOptions({ compress: options.compress, outputPassword }));
   const bytes = outBuf.asUint8Array().slice();

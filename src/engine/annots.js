@@ -15,6 +15,7 @@
 import { cmykToRgb, rewriteStream, copyDict } from "./rewrite.js";
 import { tokenize } from "./tokenizer.js";
 import { Points, Regions } from "./spatial.js";
+import { contrast } from "./color.js";
 
 const IDENT = [1, 0, 0, 1, 0, 0];
 const SKIP = new Set(["Link", "Popup"]);
@@ -41,7 +42,7 @@ export function convertAnnotations(pobj, env) {
   if (!annots.isArray()) return 0;
   const { doc, mapper } = env;
   let count = 0;
-  const from = env.light ? LIGHTEN : DARKEN, blend = mapper.tintMode;
+  const from = env.light ? new Set([...LIGHTEN, ...DARKEN]) : DARKEN, blend = mapper.tintMode;
 
   const screenColor = mapper.screenPaint;
   const screenMapper = { ...mapper, mapPaint: screenColor, mapSurface: screenColor, mapText: (c) => screenColor(c), ensureContrast: (c) => c };
@@ -63,11 +64,20 @@ export function convertAnnotations(pobj, env) {
     return kept.concat(`${m.map(f4).join(" ")} rg`).join(" ");
   };
 
+  /** The one thing on the page that lies under an annotation, or null. */
+  const below = (a) => {
+    const q = a.get("Rect"), regions = env.light ? null : env.ctx.regions;
+    if (!regions?.length || !q.isArray() || q.length !== 4) return null;
+    const v = [0, 1, 2, 3].map((k) => q.get(k).asNumber()), at = (tx, ty) => { const x = v[0] + (v[2] - v[0]) * tx, y = v[1] + (v[3] - v[1]) * ty; return regions.find(x, y, (r) => (r.tint || r.alpha < 0.98 || (r.inside && !r.inside(x, y)) ? null : r.keep ? { keep: true } : r.sample ? r.sample(x, y) : { color: r.color, changed: r.changed !== false, surface: r.surface, orig: r.orig })); };
+    const mid = at(0.5, 0.5);
+    if (!mid || mid.keep) return null;
+    return [[0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9]].every(([x, y]) => { const c = at(x, y); return c && !c.keep && contrast(c.color, mid.color) < 1.3; }) ? mid : null;
+  };
   const cache = env.ctx.annotCache ?? (env.ctx.annotCache = new Map());
   /** Converted copy of one appearance stream (indirect reference). */
-  const convertAppearance = (ref) => {
+  const convertAppearance = (ref, on = null) => {
     if (!ref.isIndirect() || !ref.isStream()) return ref;
-    const num = ref.asIndirect();
+    const num = ref.asIndirect() + (on ? "|" + on.color.map((v) => v.toFixed(2)).join() : "");
     if (cache.has(num)) return cache.get(num);
     let res = ref.get("Resources");
     // appearance with a Multiply-like blend: copy its graphics states with Screen instead (light: the other way round)
@@ -91,7 +101,9 @@ export function convertAnnotations(pobj, env) {
         }
       }
     }
-    const sctx = { ...env.ctx, regions: new Regions(), textPoints: new Points(), links: null, analyze: false, keepBlend: env.ctx.keepBlend || (screen && blend === "Multiply"), ...(screen ? { mapper: screenMapper, patternCache: new Map(), formCache: new Map() } : {}) };
+    const regions = new Regions();
+    if (on && !screen) regions.push({ x0: -1e5, y0: -1e5, x1: 1e5, y1: 1e5, ...on });
+    const sctx = { ...env.ctx, regions, textPoints: new Points(), links: null, analyze: false, keepBlend: env.ctx.keepBlend || (screen && blend === "Multiply"), ...(screen ? { mapper: screenMapper, patternCache: new Map(), formCache: new Map() } : {}) };
     // an appearance starts with the default graphics state (black): not inherited from the page
     const body = rewriteStream(env.readStream(ref), res.isNull() ? null : res, sctx, IDENT, false);
     const nd = copyDict(doc, ref, ["Length", "Filter", "DecodeParms", "Group", "Resources"]);
@@ -131,14 +143,14 @@ export function convertAnnotations(pobj, env) {
     const sub = a.get("Subtype").isName() ? a.get("Subtype").asName() : "";
     if (SKIP.has(sub)) continue;
 
-    const ap = a.get("AP");
+    const ap = a.get("AP"), on = below(a);
     if (ap.isDictionary()) {
       const nap = doc.newDictionary();
       ap.forEach((v, key) => {
-        if (v.isIndirect() && v.isStream()) nap.put(key, convertAppearance(v));
+        if (v.isIndirect() && v.isStream()) nap.put(key, convertAppearance(v, on));
         else if (v.isDictionary()) { // appearance states (check boxes, radio buttons)
           const states = doc.newDictionary();
-          v.forEach((sv, sk) => states.put(sk, sv.isIndirect() && sv.isStream() ? convertAppearance(sv) : sv));
+          v.forEach((sv, sk) => states.put(sk, sv.isIndirect() && sv.isStream() ? convertAppearance(sv, on) : sv));
           nap.put(key, states);
         } else nap.put(key, v);
       });
@@ -152,7 +164,7 @@ export function convertAnnotations(pobj, env) {
       for (let o = a, d = 0; o && o.isDictionary() && d < 10; o = o.get("Parent"), d++) { const v = o.get("DA"); if (v.isString()) { da = v.asString(); break; } }
       da ??= env.acroDA;
       const box = arrayRgb(sub === "Widget" ? (a.get("MK").isDictionary() ? a.get("MK").get("BG") : null) : a.get("C"));
-      const back = box ? mapper.mapSurface(box) : null; // the box is mapped below: the text goes by its new colour
+      const back = box ? mapper.mapSurface(box) : on?.color ?? null; // the box is mapped below: the text goes by its new colour
       if (da) a.put("DA", doc.newString(mapDA(da, back)));
       const ds = a.get("DS");
       if (ds.isString()) {

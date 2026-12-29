@@ -466,10 +466,15 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
   };
   const addTextPoint = (x, y) => { if (!hidden()) ctx.textPoints.push([x, y]); };
   const isOutline = () => {
-    if (!pathOther || pathSegs < 4 || !pathBox) return false;
-    const size = Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0);
-    if (pathSegs <= 10 && size >= 16 && gs.fill && rgbL(gs.fill) > 0.85) return false; // white disc or label, not a letter
-    if (pathSegs >= 14 && size >= 12 && ctx.textPoints?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1, inShape()) && isArea()) return false; // an oval or a slice of a pie drawn as a polygon, with text on it
+    if (!pathOther || pathSegs < 3 || !pathBox) return false;
+    const size = Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0), light = gs.fill && rgbL(gs.fill) > 0.6;
+    if (pathSegs <= 10 && size >= 16 && gs.fill && rgbL(gs.fill) > 0.85) { // a white disc or label, or a simple letter, an arrow, a tick
+      if (coverage(10) > 0.7) return false;
+      if (size <= 160) return true;
+    }
+    if (pathSegs < 4) return false;
+    if (pathSegs >= 14 && size >= 12 && ctx.textPoints?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1, inShape()) && (light ? coverage(10) > 0.7 : isArea())) return false; // (light letters are counted as light text themselves)
+    // an oval or a slice of a pie drawn as a polygon, with text on it
     if (size <= 48 || (pathSegs >= 14 && size <= 160)) return true; // many segments: large letters and ornaments, not boxes
     return pathSegs >= 60 && coverage() < 0.4; // a whole paragraph in one path
   };
@@ -497,10 +502,13 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
   };
   /**
    * Gradients are often exported as many strips, each a little lighter than the one before. They are treated as one:
-   * all strips keep their colours, or all of them are mapped, so that there is no seam. The runs are found in the
+   * all strips keep their colours, or all of them are mapped, so that there is no seam. (Shapes of similar colours that
+   * leave much of their common box free are a drawing.) The runs are found in the
    * analysis pass, by the number of the fill in its stream.
    */
   let fillNo = 0, run = null;
+  /** Painted area of a simple path in square points. */
+  const pathArea = () => { const e = flatten(pending, gs.ctm, true); let a = 0; for (let k = 0; k < e.length; k += 4) a += e[k] * e[k + 3] - e[k + 2] * e[k + 1]; return Math.abs(a) / 2; };
   const runs = ctx.analyze ? new Map() : ctx.runs?.get(src);
   const fillRun = () => {
     fillNo++;
@@ -508,8 +516,8 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     const c = gs.fill;
     if (!c || gs.fillPattern || !pathBox || pathSegs > 12) { run = null; return; }
     const b = pathBox, r = run, near = r && c.every((v, k) => Math.abs(v - r.last[k]) < 0.08) && b.x0 <= r.box.x1 + 0.7 && b.x1 >= r.box.x0 - 0.7 && b.y0 <= r.box.y1 + 0.7 && b.y1 >= r.box.y0 - 0.7;
-    if (!near) run = { box: { ...b }, last: c, colors: new Set(), dark: true, deep: true };
-    run.last = c; run.colors.add(String(c)); run.dark &&= contrast(c, [1, 1, 1]) >= 2.5; run.deep &&= rgbL(c) < 0.45 || ctx.mapper.isDeep(c);
+    if (!near) run = { box: { ...b }, last: c, colors: new Set(), dark: true, deep: true, area: 0 };
+    run.last = c; run.colors.add(String(c)); run.dark &&= contrast(c, [1, 1, 1]) >= 2.5; run.deep &&= ctx.mapper.isDeep(c); run.area += pathArea();
     run.box = { x0: Math.min(run.box.x0, b.x0), y0: Math.min(run.box.y0, b.y0), x1: Math.max(run.box.x1, b.x1), y1: Math.max(run.box.y1, b.y1) };
     runs.set(fillNo, run);
   };
@@ -677,18 +685,33 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
         // (a shadow becomes invisible, as shadows are on a dark page): not a backdrop of their own
         if (gs.alpha > 0.9 && rgbL(gs.fill) < 0.35) setBlend("Normal");
         else {
-          const paint = ctx.mapper.screenPaint(gs.fill), dark = ctx.mapper.tintMode === "Screen";
-          setBlend(ctx.mapper.tintMode); emitRgb("fill", paint);
-          return dark && Math.max(...paint) < 0.02 ? null : { tint: dark ? (c, i) => c + paint[i] - c * paint[i] : (c, i) => c * paint[i] };
+          const t = tinted(gs.fill);
+          setBlend(ctx.mapper.tintMode); emitRgb("fill", t.paint);
+          return t.tint ? { tint: t.tint } : null;
         }
       }
     }
     emitRgb("fill", rgb);
     return { rgb };
   }
+  /** Paint of a Multiply tint, and what it makes of a colour below it (null: nothing). */
+  function tinted(rgb) {
+    const paint = ctx.mapper.screenPaint(rgb), dark = ctx.mapper.tintMode === "Screen";
+    return { paint, tint: dark && Math.max(...paint) < 0.02 ? null : dark ? (c, i) => c + paint[i] - c * paint[i] : (c, i) => c * paint[i] };
+  }
   function paintStroke(role) {
     if (ctx.analyze) {
       if (role === "text" && gs.tr % 4 === 1 && gs.stroke && !gs.strokePattern && rgbL(gs.stroke) > 0.6) { const { x, y } = textBackdrop(); addTextPoint(x, y); }
+      return;
+    }
+    const width = gs.lineWidth * Math.sqrt(Math.abs(gs.ctm[0] * gs.ctm[3] - gs.ctm[1] * gs.ctm[2])), thick = role !== "text" && width >= 8 && pathBox && pathSegs <= 60;
+    const area = () => { const h = width / 2; return { x0: pathBox.x0 - h, y0: pathBox.y0 - h, x1: pathBox.x1 + h, y1: pathBox.y1 + h, inside: strokeTest(pending, gs.ctm, h) }; };
+    // a highlighter: the text below shows through
+    if (thick && darkens() && gs.stroke && !gs.strokePattern && !(gs.strokeAlpha > 0.9 && rgbL(gs.stroke) < 0.35)) {
+      const t = tinted(gs.stroke);
+      inherited();
+      setBlend(ctx.mapper.tintMode); emitRgb("stroke", t.paint);
+      if (t.tint) addRegion({ ...area(), tint: t.tint, orig: gs.stroke }, opacity(gs.strokeAlpha));
       return;
     }
     if (darkens()) setBlend("Normal");
@@ -711,12 +734,11 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       return light ? gs.stroke : ctx.mapper.mapPaint(gs.stroke);
     };
     // a very thick line is an area: a bar or a banner, with text on it
-    const width = gs.lineWidth * Math.sqrt(Math.abs(gs.ctm[0] * gs.ctm[3] - gs.ctm[1] * gs.ctm[2]));
-    if (width >= 8 && pathBox && pathSegs <= 60) {
-      const h = width / 2, inside = strokeTest(pending, gs.ctm, h), box = { x0: pathBox.x0 - h, y0: pathBox.y0 - h, x1: pathBox.x1 + h, y1: pathBox.y1 + h };
-      const surface = !!ctx.textPoints?.anyIn(box.x0, box.y0, box.x1, box.y1, inside), rgb = surface ? ctx.mapper.mapSurface(gs.stroke) : lineColor(boxBackdrop());
+    if (thick) {
+      const box = area();
+      const surface = !!ctx.textPoints?.anyIn(box.x0, box.y0, box.x1, box.y1, box.inside), rgb = surface ? ctx.mapper.mapSurface(gs.stroke) : lineColor(boxBackdrop());
       emitRgb("stroke", rgb);
-      addRegion({ ...box, inside, color: rgb, orig: gs.stroke, changed: rgb !== gs.stroke, surface: rgb === gs.stroke }, opacity(gs.strokeAlpha));
+      addRegion({ ...box, color: rgb, orig: gs.stroke, changed: rgb !== gs.stroke, surface: rgb === gs.stroke }, opacity(gs.strokeAlpha));
       return;
     }
     // lines inside a photo or a box go by what they are drawn on; a frame around it is on the page
@@ -803,7 +825,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       if (on && !on.keep && contrast(ctx.mapper.text, on.color) < 3) {
         let own = 0, now = 0, n = 0;
         for (let i = 0; i < 256; i++) { const q = conv.sample(((i % 16) + 0.5) / 16, (Math.floor(i / 16) + 0.5) / 16); if (q) { n++; own += contrast(q.orig ?? q.color, on.color); now += contrast(q.color, on.color); } }
-        if (n && now / n < 2.5 && own > now * 1.3) { out.push(original); return; }
+        if (n && now / n < 2.5 && own > now * 1.3) { if (darkens()) setBlend("Normal"); out.push(original); return; }
       }
     }
     if (conv && !letters) { // unit square -> device space bbox, with pixel sampler for text backdrop
@@ -887,7 +909,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       ctx.rgbGroup?.(nref);
       hit = { nref, base, regions: regions.slice(start) };
       if (gs.clip) for (let k = start; k < regions.length; k++) regions.list[k] = clipped(regions.list[k]); // the clip around the form belongs to this place only
-      if (!uses.has(id)) uses.set(id, false);
+      if (!uses.has(id) && !gs.fillPattern && !gs.strokePattern) uses.set(id, false);
       if (ownRes) ctx.formCache.set(makeKey(), hit);
       ctx.stats.forms++;
     } else {
@@ -1141,7 +1163,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     }
   }
   if (pending.length) flushPath();
-  if (ctx.analyze && ctx.runs) { const found = [...runs].filter(([, r]) => r.colors.size >= 4); if (found.length) ctx.runs.set(src, new Map(found)); }
+  if (ctx.analyze && ctx.runs) { const found = [...runs].filter(([, r]) => r.colors.size >= 4 && r.area >= 0.8 * (r.box.x1 - r.box.x0) * (r.box.y1 - r.box.y0)); if (found.length) ctx.runs.set(src, new Map(found)); }
   if (ctx.used?.res === resources && !ctx.analyze) for (const x of out) if (x.op === "Do" && x.operands[0]) ctx.used.names.add(x.operands[0].value);
   return serialize(out);
 }

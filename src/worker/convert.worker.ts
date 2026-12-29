@@ -65,7 +65,7 @@ self.onmessage = async (ev: MessageEvent<ToConvertWorker>) => {
       if (msg.options.helpers && isPdf(msg.bytes)) {
         // anything unexpected with helpers (no nested workers, no memory left): convert on one core instead
         try { helped = await convertWithHelpers(msg.bytes, msg.options, onProgress); }
-        catch (e) { if ((e as { code?: string }).code) throw e; }
+        catch (e) { if (typeof (e as { code?: unknown }).code === "string") throw e; }
       }
       const result = helped ?? convertFile(mupdf, fflate, new Uint8Array(msg.bytes), { ...msg.options, onProgress }) as { kind: FileKind; bytes: Uint8Array; report: ConversionReport };
       const out = own(result.bytes);
