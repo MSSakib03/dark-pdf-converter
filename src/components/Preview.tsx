@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { defaultPageMode, type Area, type ConvertOptions, type CoverMode, type Hit, type PageEdit, type PageEdits, type PageMode } from "../lib/protocol";
-import { hasPages, kindOf, type Job } from "../lib/jobs";
+import { absentPages, hasPages, kindOf, type Job } from "../lib/jobs";
 import { formatPages, latinDigits, parsePages } from "../lib/ranges";
 import { decodeText } from "../engine/css.js";
 import type { RenderClient } from "../lib/workers";
@@ -144,7 +144,8 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   const edits = job.pageEdits ?? {}, edit: PageEdit = edits[page + 1] ?? {};
   const rot = edit.rotate ?? 0, gone = !!edit.remove;
   const removedPages = Object.keys(edits).map(Number).filter((n) => edits[n].remove).sort((a, b) => a - b);
-  const resultIndex = page - removedPages.filter((n) => n < page + 1).length; // the converted file has no removed pages
+  const absent = keyB ? absentPages(edits, job.result?.report) : removedPages, lost = !gone && absent.includes(page + 1); // lost: missing in a damaged file
+  const resultIndex = page - absent.filter((n) => n < page + 1).length; // the converted file does not have these pages
   const [drawing, setDrawing] = useState(false);
   const [draft, setDraft] = useState<Area | null>(null);
   const drawStart = useRef<[number, number] | null>(null);
@@ -277,7 +278,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     if (!renderer || !count || !ready) return;
     const id = keyB ? `${keyB}|${page}` : `${keyA}|${look}|${page}`;
     setLiveErr(false);
-    if (gone) { setAfter(null); return; } // a removed page has no converted side
+    if (gone || lost) { setAfter(null); return; } // a removed page has no converted side
     if (tooMuch(failedLive.current, id, width) || (keyB && !shownB) || (!keyB && !opts.current)) { setLiveErr(true); setAfter(null); return; }
     (async () => {
       await new Promise((r) => setTimeout(r, keyB ? 130 : 300)); // sliders being moved
@@ -291,7 +292,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
       }
     })();
     return () => { alive = false; };
-  }, [openedKey, page, count, renderer, width, keyB ? "" : look, gone, resultIndex, rot]);
+  }, [openedKey, page, count, renderer, width, keyB ? "" : look, gone, lost, resultIndex, rot]);
 
   /** Give pages a mode; what a page would get anyway is not stored (no "settings changed" for nothing). */
   const setModes = (pages: number[], mode: PageMode) => {
@@ -313,8 +314,8 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     try {
       // the converted file also has the text found by OCR
       const key = shownB || keyA, r = await renderer.search(key, text.trim());
-      if (key === keyB && removedPages.length) { // the converted file has no removed pages: back to the numbers of the original
-        const left = [...Array(count).keys()].filter((n) => !edits[n + 1]?.remove);
+      if (key === keyB && absent.length) { // the converted file does not have all pages: back to the numbers of the original
+        const left = [...Array(count).keys()].filter((n) => !absent.includes(n + 1));
         for (const h of r.hits) h.page = left[h.page] ?? h.page;
       }
       // places are kept for the page as it is in the file, like kept areas; pages of the converted file are already turned
@@ -438,11 +439,12 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
       </div>
       <div ref={box} className="bg-[#0a0908] p-2.5 sm:p-6 overflow-auto" style={zoom > 1 ? { maxHeight: "var(--zoom-h)" } : undefined}>
         {err && <p className="text-sm text-rose-300">{err}</p>}
-        {!err && before && (both && !gone ? <Compare before={before.url} after={after.url} style={style} pan={zoom > 1 && !drawing} live={after.live} light={!!job.result?.report.light}>{marks}{overlay}</Compare>
+        {!err && before && (both && !gone && !lost ? <Compare before={before.url} after={after.url} style={style} pan={zoom > 1 && !drawing} live={after.live} light={!!job.result?.report.light}>{marks}{overlay}</Compare>
           : <div className="relative mx-auto rounded-[3px] shadow-2xl ring-1 ring-white/10 overflow-hidden" style={style}><img src={before.url} alt={`Page ${before.page + 1}`} className="size-full" />{marks}{!gone && overlay}
-            {gone && <div className="absolute inset-0 grid place-items-center bg-black/75 p-4 text-center text-sm text-zinc-200">This page is left out of the converted file.</div>}</div>)}
+            {gone && <div className="absolute inset-0 grid place-items-center bg-black/75 p-4 text-center text-sm text-zinc-200">This page is left out of the converted file.</div>}
+            {lost && <div className="absolute inset-0 grid place-items-center bg-black/75 p-4 text-center text-sm text-zinc-200">This page is missing in the damaged file, so the converted file does not have it.</div>}</div>)}
         {!err && !before && <div className="aspect-[3/4] max-h-[70vh] mx-auto rounded bg-white/[0.03] motion-safe:animate-pulse" />}
-        {keyB && liveErr && !gone && before && <p className="mt-3 text-center text-xs text-zinc-400">The converted page cannot be shown on this device. The file itself is complete: download it to see it.</p>}
+        {keyB && liveErr && !gone && !lost && before && <p className="mt-3 text-center text-xs text-zinc-400">The converted page cannot be shown on this device. The file itself is complete: download it to see it.</p>}
         {!keyB && before && zoom === 1 && <p className="mt-3 text-center text-xs text-zinc-400">{liveErr ? "This page cannot be previewed in dark." : job.result ? <>These settings are not in the converted file yet. Press <b>Convert</b> to update it.</> : <>Shows the chosen settings. Press <b>Convert</b> to make the file.</>}</p>}
       </div>
     </div>

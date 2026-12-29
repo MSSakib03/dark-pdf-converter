@@ -48,6 +48,7 @@ export function FileRow({ job, active, outdated, large, saver, onSelect, onRemov
         <p className="mt-2 text-xs text-rose-300" role="status">{job.error} <button type="button" onClick={onRetry} className="underline text-zinc-200 hover:text-white">Try again</button></p>
       )}
       {r?.report.warnings?.map((w) => <p key={w} className="mt-2 text-xs text-amber-300">{w}</p>)}
+      {job.status === "done" && r?.report.ocrFailed && !outdated && <button type="button" onClick={onRetry} className="mt-1 text-xs underline text-zinc-200 hover:text-white">Try text recognition again</button>}
       {job.status === "password" && (
         <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (pw) onPassword(pw); }}>
           <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="PDF password" aria-label={`Password for ${job.file.name}`} className="input flex-1 min-w-0" autoComplete="off" />

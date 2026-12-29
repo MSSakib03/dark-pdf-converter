@@ -38,6 +38,16 @@ export const ACCEPT = [".pdf,.docx,.pptx,.xlsx,.epub,.png,.jpg,.jpeg,.txt,.text,
 export const isSupported = (name: string) => EXTENSION.test(name) || OTHER_PICTURE.test(name);
 export const kindOf = (f: File) => { const e = EXTENSION.exec(f.name)?.[1].toLowerCase() ?? "pdf"; return (/^(txt|text|md|markdown|html?|xhtml)$/.test(e) ? "html" : e.replace("jpeg", "jpg")) as FileKind; };
 
+/** A picture of another kind under the name of a JPG or PNG, as messengers and websites save them. */
+export async function isOtherPicture(file: File) {
+  if (!/\.(png|jpe?g)$/i.test(file.name)) return false;
+  const head = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
+  return /^RIFF[\s\S]{4}WEBP|^GIF8|^BM|^[\s\S]{4}ftyp/.test(head);
+}
+/** Pages of the original that the converted file does not have: removed by hand, or missing in a damaged file. */
+export const absentPages = (edits: PageEdits | undefined, report?: ConversionReport) =>
+  [...new Set([...Object.keys(edits ?? {}).map(Number).filter((n) => edits![n].remove), ...(report?.pageReports ?? []).filter((r) => r.type === "missing").map((r) => r.page)])].sort((a, b) => a - b);
+
 /** A WebP, AVIF, GIF, BMP or HEIC picture as a PNG file, decoded by the browser. Rejects when it cannot. */
 export async function toPng(file: File): Promise<File> {
   const bitmap = await createImageBitmap(file);
@@ -47,7 +57,7 @@ export async function toPng(file: File): Promise<File> {
     canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
     const blob = await new Promise<Blob | null>((ok) => canvas.toBlob(ok, "image/png"));
     if (!blob) throw new Error("no picture");
-    return new File([blob], file.name.replace(OTHER_PICTURE, "") + ".png", { type: "image/png", lastModified: file.lastModified });
+    return new File([blob], file.name.replace(OTHER_PICTURE, "").replace(/\.(png|jpe?g)$/i, "") + ".png", { type: "image/png", lastModified: file.lastModified });
   } finally { bitmap.close(); }
 }
 /** Kinds whose pages can be drawn in the preview (Word documents are drawn in another way). */

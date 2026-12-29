@@ -3,7 +3,7 @@ import { zip } from "fflate";
 import { ConvertClient, RenderClient } from "./lib/workers";
 import { OcrClient } from "./lib/ocr";
 import { largeFileLimit } from "./lib/device";
-import { download, extensionOf, fmtSize, isSupported, kindOf, MIME, newId, OTHER_PICTURE, outName, toPng, type Job } from "./lib/jobs";
+import { absentPages, isOtherPicture, download, extensionOf, fmtSize, isSupported, kindOf, MIME, newId, OTHER_PICTURE, outName, toPng, type Job } from "./lib/jobs";
 import { lookKey, optionsFor, resultKey, usesMemorySaver, useSettings, type Settings } from "./lib/settings";
 import { deleteAll, deleteJob, loadJobs, onNews, saveJob, tellTabs } from "./lib/store";
 import { DropZone } from "./components/DropZone";
@@ -105,10 +105,11 @@ export default function App() {
     });
   };
   const loaded = useRef(false);
+  const listLoaded = useRef<Promise<void> | null>(null); // files that are opened with the app wait for the stored list
   useEffect(() => {
     if (loaded.current || !latest.current.settings.remember) return;
     loaded.current = true;
-    loadJobs().then((old) => {
+    listLoaded.current = loadJobs().then((old) => {
       if (!old.length) return;
       setJobs((js) => [...old.filter((o) => !js.some((j) => j.id === o.id)), ...js]);
       // a file that made the browser give up while it was being opened is not opened again by itself
@@ -141,14 +142,16 @@ export default function App() {
     if (switched && patch.remember) { latest.current.settings = { ...latest.current.settings, remember: true }; for (const j of jobsRef.current) store(j.id); }
   };
 
-  const addFiles = useCallback(async (given: File[]) => {
+  /** opened: files that were opened with the app or shared with it: the first one is shown, also when it is in the list already. */
+  const addFiles = useCallback(async (given: File[], opened = false) => {
     if (!given.length) return; // e.g. a drop of text or of an empty folder
+    if (opened) await listLoaded.current;
     const accepted: Job[] = [];
     const rejected: string[] = [];
     // pictures the engine cannot read (WebP, AVIF, GIF, BMP, HEIC) are decoded by the browser, if it can
     const files: File[] = [];
     for (const f of given) {
-      if (!OTHER_PICTURE.test(f.name)) { files.push(f); continue; }
+      if (!OTHER_PICTURE.test(f.name) && !(await isOtherPicture(f))) { files.push(f); continue; }
       try { files.push(await toPng(f)); }
       catch { rejected.push(`${f.name}: this browser cannot open this kind of picture${/\.hei[cf]$/i.test(f.name) ? " (HEIC opens in Safari; elsewhere, save it as JPG first)" : ""}.`); }
     }
@@ -163,9 +166,9 @@ export default function App() {
     if (accepted.length) {
       convert.current.warmUp();
       setJobs((js) => [...js, ...accepted]);
-      setSelected((s) => s ?? accepted[0].id);
+      setSelected((s) => (opened ? accepted[0].id : s ?? accepted[0].id));
       for (const j of accepted) store(j.id);
-    }
+    } else if (opened) { const there = jobsRef.current.find((j) => files.some((f) => same(j.file, f))); if (there) setSelected(there.id); }
   }, []);
 
   // Files dropped anywhere on the page are added (instead of the browser opening them and leaving the app).
@@ -210,12 +213,12 @@ export default function App() {
             files.push(new File([await res.blob()], name + ext, { type }));
           }
           await caches.delete("darkpdf-shared");
-          void addFiles(files);
+          void addFiles(files, true);
         } catch { /* nothing shared */ }
       })();
     }
     const lq = (window as unknown as { launchQueue?: { setConsumer: (f: (p: { files?: { getFile: () => Promise<File> }[] }) => void) => void } }).launchQueue;
-    lq?.setConsumer(async (params) => { if (params.files?.length) addFiles(await Promise.all(params.files.map((h) => h.getFile()))); });
+    lq?.setConsumer(async (params) => { if (params.files?.length) addFiles(await Promise.all(params.files.map((h) => h.getFile())), true); });
   }, [addFiles]);
 
   /** Adds searchable text to the scanned pages; without it the converted file is still good. */
@@ -228,15 +231,17 @@ export default function App() {
       // about 300 dpi for A4, enough for small print
       const layers = await ocr.current.run(pages, language, async (p) => (await images.open(key, () => j.file.arrayBuffer(), j.password), await images.render(key, p - 1, 2400, j.pageEdits?.[p]?.rotate)).png,
         (done) => update(j.id, { progress: { page: done + 1 > pages.length ? pages.length : done + 1, total: pages.length, stage: "Reading text on page" } }));
+      report.ocrFailed = ocr.current.failed > 0;
       if (ocr.current.failed) report.warnings.push(`${ocr.current.failed} of ${pages.length} scanned pages could not be read, so they are not searchable.`);
       if (!layers.length) { if (!ocr.current.failed) report.warnings.push("No readable text was found on the scanned pages."); return output; }
       // the converted file has no removed pages: later pages have moved up
-      const removed = Object.keys(j.pageEdits ?? {}).map(Number).filter((n) => j.pageEdits![n].remove);
+      const removed = absentPages(j.pageEdits, report);
       const placed = layers.map((l) => ({ ...l, page: l.page - removed.filter((n) => n < l.page).length }));
       return await convert.current.addText(j.id, output.slice(0), placed, options);
     } catch (e) {
       const err = e as Error & { code?: string };
       if (err.code === "cancelled") throw e;
+      report.ocrFailed = true;
       report.warnings.push(`The scanned pages are not searchable. ${err.message}`);
       return output;
     } finally { images.dispose(); report.ms += Date.now() - t0; }

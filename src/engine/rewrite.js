@@ -681,8 +681,10 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       // large coloured areas that are dark already (book covers, side bars) need no lightening
       const large = !lettering && !inRun && pathBox && (pathBox.x1 - pathBox.x0) * (pathBox.y1 - pathBox.y0) >= 8000 && ctx.mapper.isDeep(gs.fill);
       // bullets, marks and other small shapes go by what they are drawn on, like lines and icons (light labels turn dark like paper)
-      const small = !surface && !inRun && !darkens() && pathBox && !(rgbL(gs.fill) > 0.85 && Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) >= 16) && Math.max(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) <= 60 ? boxBackdrop() : null;
-      rgb = inRun === "keep" ? gs.fill : surface || large ? ctx.mapper.mapSurface(gs.fill) : small ? inkOn(gs.fill, small) : ctx.mapper.mapPaint(gs.fill);
+      const small = !surface && !inRun && !darkens() && pathBox && !(rgbL(gs.fill) > 0.85 && Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) >= 16) && Math.max(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) <= (rgbL(gs.fill) < 0.35 ? 600 : 60) ? boxBackdrop() : null;
+      // where the ground turned dark, one colour stays one colour, whatever the size (bars of a chart, squares of its key)
+      const bySpot = small && (unchanged(small) || contrast(ctx.mapper.text, small.color) < 4.5);
+      rgb = inRun === "keep" ? gs.fill : surface || large ? ctx.mapper.mapSurface(gs.fill) : bySpot ? inkOn(gs.fill, small) : ctx.mapper.mapPaint(gs.fill);
       // a dark surface kept as designed: text on it keeps its colour too (white stays white)
       if (rgb === gs.fill) { if (darkens()) setBlend("Normal"); emitRgb("fill", rgb); return { rgb, kept: true }; }
       if (isOutline()) {

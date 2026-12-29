@@ -69,11 +69,12 @@ a Chrome-generated PDF with gradients and dark pages, scanned books (yellowed pa
 ## 4. Architecture
 
 - **Static site, no backend.** Vite + React 18 + TypeScript + Tailwind CSS v4.
-- **PDF engine:** MuPDF.js `1.28.6` (WebAssembly, ~10 MB, ~4.8 MB gzipped). **ZIP (DOCX):** fflate `0.8.2`.
-- **Two Web Workers:** `convert.worker.ts` (conversion) and `render.worker.ts` (preview rendering), so the UI never blocks.
+- **PDF engine:** MuPDF.js `1.28.6` (WebAssembly, ~10 MB, ~4.8 MB gzipped). **ZIP (DOCX):** fflate `0.8.4`.
+- **Web Workers:** `convert.worker.ts` (conversion), `render.worker.ts` (preview rendering) and, on large computers,
+  `helper.worker.ts` (prepares images on other cores), so the UI never blocks.
 - **Offline / PWA:** `sw/sw.js` is a template; the build (`vite.config.ts`) writes `dist/sw.js` with the list of every
   app file (cached on install, so conversion works offline) and a content-hash version (each deploy gets a new cache,
-  old ones are deleted). A new version waits; the page shows "A new version is ready — Update". Also
+  old ones are deleted when no open page needs them). A new version waits; the page shows "A new version is ready — Update". Also
   `public/manifest.webmanifest` (with `file_handlers`: "Open with" for the installed app), icons. The build also adds a
   Content-Security-Policy meta tag and `licenses.txt` (licences of every shipped library).
 - **The same engine** is used by the web app, the CLI (`tools/cli.mjs`) and the regression check (`tools/regress.mjs`).
@@ -95,7 +96,9 @@ src/
     fonts.js      widths of drawn text; spatial.js: grid indexes for backdrop areas and text points
     ocr.js        addTextLayers(): lays OCR text (one-page PDFs from Tesseract) over the pages
     media.js      pictures in Office files / e-books, and PNG/JPEG files; errors.js: ConversionError
-    drawing.js    DrawingML colours (theme, tints); used by pptx.js and xlsx.js. epub.js: CSS and XHTML
+    drawing.js    DrawingML colours (theme, tints, what a text stands on); used by docx.js, pptx.js and xlsx.js
+    pptx.js, xlsx.js, tables.js (looks of Excel table styles), epub.js, xml.js (prefixes, part names)
+    css.js        style sheets and web pages: colours, variables, rules, text on bright boxes
     tokenizer.js  binary-safe content-stream lexer/serializer (inline images, dicts, arrays, strings)
     color.js      OKLab/OKLCH, WCAG contrast, createMapper(theme): mapPaint / mapText / mapSurface / ensureContrast
     images.js     image classifier (diagram / photo-on-paper / photo), 3D LUT, transforms, samplers
@@ -104,7 +107,7 @@ src/
     themes.js     18 built-in themes (bg, text, link); 3 are light. "word" = calibrated to Microsoft Word dark mode
     text.js       convertText(): TXT / Markdown / HTML -> a dark HTML page (kind "html")
     merge.js      mergeToPdf(): converted PDFs and pictures as one PDF with a bookmark per file
-  worker/         convert.worker.ts, render.worker.ts
+  worker/         convert.worker.ts, render.worker.ts, helper.worker.ts
   lib/            protocol.ts (worker messages, types), workers.ts (ConvertClient, RenderClient), jobs.ts, settings.ts
                   (settings, result fingerprints), store.ts (IndexedDB), ocr.ts (Tesseract), device.ts, ranges.ts
                   print.ts (print dialog from a hidden frame), officePreview.ts (XLSX / PPTX -> simple HTML)
@@ -114,7 +117,8 @@ src/
   main.tsx, index.css
 public/           favicon.svg, icons, manifest.webmanifest
 sw/sw.js          service-worker template (filled in by the build)
-tools/            cli.mjs, regress.mjs, smoke.mjs, e2e.mjs, bench.mjs, make_big.mjs, inspect.mjs, probe.mjs, debug_mask.mjs
+tools/            cli.mjs, regress.mjs, smoke.mjs, e2e.mjs, bench.mjs, make_big.mjs, inspect.mjs, probe.mjs, debug_mask.mjs,
+                  parallel-check.mjs (helpers give the same bytes)
 .github/workflows/deploy.yml   build + deploy to GitHub Pages on push to main
 DEVLOG.md         development log with all measurements and decisions
 ```
@@ -217,6 +221,10 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 - PPTX/XLSX output was only checked on generated files, not in PowerPoint or Excel. Their preview is a simple
   HTML view (`officePreview.ts`), far from what the Office programs show.
 - Vector flags and logos are recoloured like other drawings (white parts turn dark); set the page to Keep if this matters.
+- White text on a white page of a PDF becomes visible: hiding it could hide real text.
+- Drawings in EMF/WMF format (old formulas, embedded tables) are not recoloured: they get white paper behind them.
+- Word: black text typed over a bright shape that lies behind the text turns light with the page (light text over a
+  dark shape is handled, and so are text boxes over shapes).
 - Unused originals stay in the file when a page shares its resources dictionary with forms, patterns or fonts.
 
 ---
@@ -224,7 +232,7 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 ## 9. Backlog (priority order)
 
 1. ~~Annotations and highlights~~ (done 2026-12-20, `src/engine/annots.js`). Annotations without an appearance
-   stream (drawn by the viewer itself) are still left as they are.
+   stream are handled as well (2026-12-30).
 2. ~~Blend modes in content streams~~ (Multiply/Darken done 2026-12-24).
 3. ~~Memory saver and warning, OCR, faded photos, live preview~~ (done 2026-12-24). Check them with real files and phones.
 4. ~~Preview for PPTX and XLSX~~ (simple view, done 2026-12-25). Charts, number formats and real text layout are missing.
@@ -232,6 +240,10 @@ e2e passes on desktop and phone with no page errors; 350-page digital PDF in ~29
 8. ~~Shadings of every type, Type3 glyph colours~~ (done 2026-12-24).
 9. Unit tests for `color.js` / `tokenizer.js` (CI already runs `tools/smoke.mjs`).
 10. ~~Inline images, spatial index~~ (done 2026-12-24).
+
+11. Left open by the fifth audit (see `DEVLOG.md`, 2026-12-30): scatter plots made of thousands of overlapping marker forms
+    grow in size (`paintForm` cache key); a bordered table inside a picture of a whole page stays white
+    (`keepTexturedComponents`); a further audit round, because the last one still found defects.
 
 For each item: implement -> test (regression + e2e, plus visual check of before/after renders) -> fix -> retest ->
 update `DEVLOG.md` -> commit as MSSakib03 (no AI attribution) on a branch -> pull request (CI must pass) -> merge ->

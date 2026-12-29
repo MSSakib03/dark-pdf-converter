@@ -116,14 +116,23 @@ export function pptxToHtml(bytes: Uint8Array): string {
       return null;
     };
     let html = "";
-    for (const sp of read(name).match(/<p:(sp|pic|cxnSp)>[\s\S]*?<\/p:\1>/g) ?? []) {
-      const ph = /<p:ph\b[^>]*>/.exec(sp)?.[0], xf = /<a:xfrm\b[\s\S]*?<\/a:xfrm>/.exec(sp)?.[0] ?? (ph ? inherited(ph) : null);
+    for (const sp of read(name).match(/<p:(sp|pic|cxnSp|graphicFrame)>[\s\S]*?<\/p:\1>/g) ?? []) {
+      const ph = /<p:ph\b[^>]*>/.exec(sp)?.[0], xf = /<([ap]):xfrm\b[\s\S]*?<\/\1:xfrm>/.exec(sp)?.[0] ?? (ph ? inherited(ph) : null);
       if (!xf) continue;
       const off = /<a:off\b[^>]*>/.exec(xf)?.[0] ?? "", ext = /<a:ext\b[^>]*>/.exec(xf)?.[0] ?? "";
       const pct = (v: string | undefined, of: number) => ((Number(v ?? 0) / of) * 100).toFixed(3) + "%";
       const pr = /<p:spPr\b[\s\S]*?<\/p:spPr>/.exec(sp)?.[0] ?? "", back = solid(pr), line = fill(/<a:ln\b[\s\S]*?<\/a:ln>/.exec(pr)?.[0]);
       const title = /^(title|ctrTitle)$/.test(ph ? attr(ph, "type") ?? "" : "");
       let inner = "";
+      const table = /<a:tbl>[\s\S]*?<\/a:tbl>/.exec(sp)?.[0];
+      if (sp.startsWith("<p:graphicFrame") && !table) continue; // a chart or a diagram
+      if (table) { // the cells with their own colours; what only the table style says is not shown
+        const size = Number(/<a:rPr\b[^>]*\bsz="(\d+)"/.exec(table)?.[1] ?? 1800);
+        inner = `<table style="font-size:${((size * 127) / W * 100).toFixed(3)}cqw">${(table.match(/<a:tr\b[\s\S]*?<\/a:tr>/g) ?? []).map((tr) => `<tr>${(tr.match(/<a:tc(?=[\s>])[\s\S]*?<\/a:tc>/g) ?? []).filter((c) => !/^<a:tc\b[^>]*\b[hv]Merge="(?:1|true)"/.test(c)).map((c) => {
+          const cell = solid(/<a:tcPr\b[\s\S]*?<\/a:tcPr>/.exec(c)?.[0].replace(/<a:ln\w*\b[\s\S]*?<\/a:ln\w*>/g, "") ?? ""), words = fill(/<a:solidFill>[\s\S]*?<\/a:solidFill>/.exec(/<a:rPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:rPr>)/.exec(c)?.[0] ?? "")?.[0]), open = /^<a:tc\b[^>]*>/.exec(c)![0];
+          return `<td colspan="${attr(open, "gridSpan") ?? 1}" rowspan="${attr(open, "rowSpan") ?? 1}" style="${cell ? `background:#${cell};` : ""}${words ? `color:#${words}` : ""}">${(c.match(/<a:p>[\s\S]*?<\/a:p>/g) ?? []).map((q) => [...q.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)].map((t) => esc(unxml(t[1]))).join("")).join("<br/>")}</td>`;
+        }).join("")}</tr>`).join("")}</table>`;
+      }
       const blip = /<a:blip\b[^>]*r:embed="([^"]+)"/.exec(sp)?.[1];
       if (blip) {
         const target = (new RegExp(`<Relationship\\b[^>]*Id="${blip}"[^>]*>`).exec(relsOf(name))?.[0].match(/\bTarget="([^"]+)"/) ?? [])[1], url = target ? dataUrl(resolve(name, target)) : null;
@@ -144,5 +153,5 @@ export function pptxToHtml(bytes: Uint8Array): string {
   });
   return page(body || "<p>This presentation has no slides.</p>", `body{padding:12px}.no{color:#a1a1aa;font-size:12px;margin:10px 0 4px}.slide{position:relative;container-type:inline-size;overflow:hidden;border-radius:4px;box-shadow:0 2px 12px #0008}
 .sp{position:absolute;box-sizing:border-box;overflow:hidden;display:flex;flex-direction:column;justify-content:center;padding:.6cqw 1cqw}.sp p{margin:0;line-height:1.2}.sp img{position:absolute;inset:0;width:100%;height:100%;object-fit:fill}
-.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.nopic{position:absolute;inset:0;display:grid;place-items:center;background:#8883;color:#888;font-size:1.6cqw}`);
+.sp table{border-collapse:collapse;width:100%;height:100%}.sp td{border:1px solid #8888;padding:.2cqw .6cqw}.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.nopic{position:absolute;inset:0;display:grid;place-items:center;background:#8883;color:#888;font-size:1.6cqw}`);
 }

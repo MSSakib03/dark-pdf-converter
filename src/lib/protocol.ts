@@ -58,6 +58,7 @@ export interface ConversionReport {
   outputBytes: number;
   warnings: string[];
   pageReports?: { page: number; type: string }[];
+  ocrFailed?: boolean; // text recognition did not work, or not for all pages: it can be tried again
   unsearchable?: number[]; // pages without any text (1-based)
   light?: boolean; // made light instead of dark
 }
