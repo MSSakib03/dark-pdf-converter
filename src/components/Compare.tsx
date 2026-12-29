@@ -6,7 +6,7 @@ import { useRef, useState, type ReactNode } from "react";
  * style: size of the page. pan: the page is zoomed in, so only the handle moves the divider and
  * everything else scrolls. children: drawn over the page (search hits).
  */
-export function Compare({ before, after, style, pan = false, live = false, children }: { before: string; after: string; style: React.CSSProperties; pan?: boolean; live?: boolean; children?: ReactNode }) {
+export function Compare({ before, after, style, pan = false, live = false, light = false, children }: { before: string; after: string; style: React.CSSProperties; pan?: boolean; live?: boolean; light?: boolean; children?: ReactNode }) {
   const [pos, setPos] = useState(50);
   const ref = useRef<HTMLDivElement>(null);
   const gesture = useRef<{ id: number; x: number; y: number; dragging: boolean } | null>(null);
@@ -61,7 +61,7 @@ export function Compare({ before, after, style, pan = false, live = false, child
         </button>
       </div>
       <span className="absolute top-2 left-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white">Original</span>
-      <span className="absolute top-2 right-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white">{live ? "Preview" : "Dark"}</span>
+      <span className="absolute top-2 right-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white">{live ? "Preview" : light ? "Light" : "Dark"}</span>
     </div>
   );
 }

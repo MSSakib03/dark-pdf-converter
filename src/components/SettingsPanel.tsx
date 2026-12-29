@@ -58,14 +58,14 @@ export function SettingsPanel({ settings: s, set, password, onPassword }: {
         <div className="rounded-lg px-3.5 py-3 ring-1 ring-white/10" style={{ background: colors.bg, color: colors.text }}>
           <div className="flex items-baseline justify-between gap-3">
             <p className="font-display text-lg leading-tight truncate">{name}</p>
-            <span className="shrink-0 text-[11px] tabular-nums opacity-75" title="How strongly the text stands out from the page (WCAG contrast; 4.5 or more reads well)">
+            <span className="shrink-0 text-[11px] tabular-nums opacity-80" title="How strongly the text stands out from the page (WCAG contrast; 4.5 or more reads well)">
               <span className="sr-only">Contrast </span>{ratio.toFixed(1)}:1{ratio < 4.5 ? " · low" : ""}
             </span>
           </div>
           <p className="mt-1 text-[13px] leading-snug opacity-90">
             Body text looks like this, and <span className="underline underline-offset-2" style={{ color: link }}>links like this</span>.
           </p>
-          {builtIn?.note && <p className="mt-1 text-[11px] opacity-60 truncate" title={builtIn.note}>{builtIn.note}</p>}
+          {builtIn?.note && <p className="mt-1 text-[11px] opacity-80 truncate" title={builtIn.note}>{builtIn.note}</p>}
         </div>
 
         <div className="flex flex-wrap gap-x-4 gap-y-2.5" role="radiogroup" onKeyDown={radioKeys} aria-label="Theme">

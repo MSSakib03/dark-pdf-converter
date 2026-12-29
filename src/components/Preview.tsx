@@ -126,6 +126,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   const opts = useRef(options);
   opts.current = options;
   const failedLive = useRef(new Set<string>()); // settings and page that ended the preview worker: not tried again
+  const failed = useRef(new Set<string>()); // the same for pages as they are, and for whole files
   const keyA = job.id + ":orig";
   const keyB = job.result && current ? job.id + ":dark:" + job.resultKey : "";
   const ready = openedKey === keyA + "|" + keyB;
@@ -218,19 +219,25 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     setOpenedKey("");
     if (!renderer) return;
     renderer.closeAllExcept(keyB ? [keyA, keyB] : [keyA]);
+    if (failed.current.has(keyA)) { setErr("This file cannot be previewed on this device."); return; }
+    const note = (on: boolean) => { try { if (on) localStorage.setItem("opening", job.id); else localStorage.removeItem("opening"); } catch { /* no storage */ } };
+    let openingB = false;
+    note(true); // see App: a file that ends the browser tab is not opened again by itself
     (async () => {
       try {
         const { pageCount } = await renderer.open(keyA, () => job.file.arrayBuffer(), job.password);
         const out = job.result?.output;
-        if (keyB && out) await renderer.open(keyB, () => out.arrayBuffer(), opts.current?.outputPassword);
+        openingB = true;
+        if (keyB && out && !failed.current.has(keyB)) await renderer.open(keyB, () => out.arrayBuffer(), opts.current?.outputPassword);
         if (alive) { setCount(pageCount); setOpenedKey(keyA + "|" + keyB); }
       } catch (e) {
+        if ((e as { fatal?: boolean }).fatal) failed.current.add(openingB ? keyB : keyA);
         if (!alive) return;
         if ((e as Error).message === "Password required" && !job.password) onLocked(job.id);
         else setErr("This file cannot be previewed.");
       }
     })();
-    return () => { alive = false; };
+    return () => { alive = false; note(false); };
   }, [keyA, keyB, job.password, renderer, renderGen]);
   useEffect(() => () => renderer?.closeAllExcept([]), [renderer]);
 
@@ -239,13 +246,18 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     let alive = true;
     if (!renderer || !count || !ready) return;
     (async () => {
+      if (failed.current.has(`${keyA}|${page}`)) { setErr("This page needs more memory than this device has for the preview."); return; }
       // pages flipped quickly: only the page the user stops on is rendered (the worker renders in order)
       await new Promise((r) => setTimeout(r, 120));
       if (!alive) return;
       try {
         const a = await renderer.render(keyA, page, width, rot);
+        try { localStorage.removeItem("opening"); } catch { /* no storage */ }
         if (alive) { setErr(null); setBefore({ page, rot, url: toUrl(a.png), ratio: a.height / a.width }); }
-      } catch { if (alive) setErr("This page could not be rendered."); }
+      } catch (e) {
+        if ((e as { fatal?: boolean }).fatal) failed.current.add(`${keyA}|${page}`);
+        if (alive) setErr("This page could not be rendered.");
+      }
     })();
     return () => { alive = false; };
   }, [openedKey, page, count, renderer, width, rot]);
@@ -254,10 +266,10 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   useEffect(() => {
     let alive = true;
     if (!renderer || !count || !ready) return;
-    const id = `${look}|${page}`;
+    const id = keyB ? `${keyB}|${page}` : `${look}|${page}`;
     setLiveErr(false);
     if (gone) { setAfter(null); return; } // a removed page has no converted side
-    if (!keyB && (!opts.current || failedLive.current.has(id))) { setLiveErr(true); return; }
+    if (failedLive.current.has(id) || failed.current.has(keyB) || (!keyB && !opts.current)) { setLiveErr(true); return; }
     (async () => {
       await new Promise((r) => setTimeout(r, keyB ? 130 : 300)); // sliders being moved
       if (!alive) return;
@@ -291,8 +303,11 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     if (!renderer || !ready || !text.trim()) { setFound(null); return; }
     try {
       // the converted file also has the text found by OCR
-      const key = removedPages.length ? keyA : keyB || keyA; // page numbers differ once pages are removed
-      const r = await renderer.search(key, text.trim());
+      const key = keyB || keyA, r = await renderer.search(key, text.trim());
+      if (key === keyB && removedPages.length) { // the converted file has no removed pages: back to the numbers of the original
+        const left = [...Array(count).keys()].filter((n) => !edits[n + 1]?.remove);
+        for (const h of r.hits) h.page = left[h.page] ?? h.page;
+      }
       // places are kept for the page as it is in the file, like kept areas; pages of the converted file are already turned
       if (key === keyB) for (const h of r.hits) h.rects = h.rects.map(([x, y, w, hh]) => { const [a, b, c, d] = toStored([x, y, x + w, y + hh], edits[h.page + 1]?.rotate ?? 0); return [a, b, c - a, d - b]; });
       const at = r.hits.findIndex((h) => h.page >= page);
@@ -361,7 +376,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
             <button className="btn-icon hidden sm:grid" onClick={() => setExpanded((x) => !x)} aria-pressed={expanded} aria-label={expanded ? "Fit page to screen" : "Full width"} title={expanded ? "Fit page to screen" : "Full width"}>
               <Icon name={expanded ? "shrink" : "expand"} className="size-4" />
             </button>
-            {job.result?.kind === "pdf" && keyB && <button className="btn-icon" onClick={openResult} aria-label="Open the dark PDF in a new tab" title="Open the dark PDF in a new tab"><Icon name="external" className="size-4" /></button>}
+            {job.result?.kind === "pdf" && keyB && <button className="btn-icon" onClick={openResult} aria-label="Open the converted PDF in a new tab" title="Open the converted PDF in a new tab"><Icon name="external" className="size-4" /></button>}
           </div>
         )}
         {count > 0 && (
@@ -408,11 +423,11 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
         </div>
       )}
       {drawing && <p className="px-4 sm:px-5 py-2 text-xs text-emerald-300 border-b border-line" role="status">Draw a box around the part that should stay as in the original (a photo, a chart, a stamp).</p>}
-      {thumbs && renderer && ready && <Thumbnails key={removedPages.length ? keyA : keyB || keyA} count={count} page={page} docKey={removedPages.length ? keyA : keyB || keyA} renderer={renderer} modes={job.pageModes} edits={edits} turn={!!removedPages.length || !keyB} onPick={goTo} />}
+      {thumbs && renderer && ready && <Thumbnails key={removedPages.length ? keyA : keyB || keyA} count={count} page={page} docKey={removedPages.length ? keyA : keyB || keyA} renderer={renderer} modes={job.pageModes} edits={edits} turn={!!removedPages.length || !keyB} failed={failed.current} onPick={goTo} />}
       </div>
       <div ref={box} className="bg-[#0a0908] p-2.5 sm:p-6 overflow-auto" style={zoom > 1 ? { maxHeight: "var(--zoom-h)" } : undefined}>
         {err && <p className="text-sm text-rose-300">{err}</p>}
-        {!err && before && (both && !gone ? <Compare before={before.url} after={after.url} style={style} pan={zoom > 1 && !drawing} live={after.live}>{marks}{overlay}</Compare>
+        {!err && before && (both && !gone ? <Compare before={before.url} after={after.url} style={style} pan={zoom > 1 && !drawing} live={after.live} light={!!job.result?.report.light}>{marks}{overlay}</Compare>
           : <div className="relative mx-auto rounded-[3px] shadow-2xl ring-1 ring-white/10 overflow-hidden" style={style}><img src={before.url} alt={`Page ${before.page + 1}`} className="size-full" />{marks}{!gone && overlay}
             {gone && <div className="absolute inset-0 grid place-items-center bg-black/75 p-4 text-center text-sm text-zinc-200">This page is left out of the converted file.</div>}</div>)}
         {!err && !before && <div className="aspect-[3/4] max-h-[70vh] mx-auto rounded bg-white/[0.03] motion-safe:animate-pulse" />}
@@ -464,7 +479,7 @@ function BulkModes({ count, modes, removed, onApply, onRemove, onReset }: { coun
   );
 }
 
-function Thumbnails({ count, page, docKey, renderer, modes, edits, turn, onPick }: { count: number; page: number; docKey: string; renderer: RenderClient; modes?: Record<number, PageMode>; edits: PageEdits; turn: boolean; onPick: (n: number) => void }) {
+function Thumbnails({ count, page, docKey, renderer, modes, edits, turn, failed, onPick }: { count: number; page: number; docKey: string; renderer: RenderClient; modes?: Record<number, PageMode>; edits: PageEdits; turn: boolean; failed: Set<string>; onPick: (n: number) => void }) {
   const strip = useRef<HTMLDivElement>(null);
   const [urls, setUrls] = useState<Record<number, string>>({});
   const all = useRef<string[]>([]);
@@ -480,13 +495,14 @@ function Thumbnails({ count, page, docKey, renderer, modes, edits, turn, onPick 
       while (alive && wanted.size) {
         const n = [...wanted][0];
         wanted.delete(n);
+        if (failed.has(`${docKey}|${n}`)) continue;
         try {
           const r = await renderer.render(docKey, n, 160);
           if (!alive) break;
           const url = toUrl(r.png);
           all.current.push(url); done.add(n);
           setUrls((u) => ({ ...u, [n]: url }));
-        } catch { /* page without a picture */ }
+        } catch (e) { if ((e as { fatal?: boolean }).fatal) failed.add(`${docKey}|${n}`); /* page without a picture */ }
       }
       busy = false;
     };

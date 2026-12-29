@@ -113,13 +113,17 @@ export class RenderClient {
   /** Resolves once the worker has loaded MuPDF: messages posted while it loads can be lost. */
   private ready: Promise<void> = Promise.resolve();
 
+  private started = false; // the present worker has loaded
+  private failedAt = 0; // when a worker could not even start (offline, its file is gone)
+
   private start() {
+    this.started = false;
     const w = new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" });
     let markReady!: () => void;
     this.ready = new Promise<void>((r) => (markReady = r));
     w.onmessage = (ev: MessageEvent<FromRenderWorker>) => {
       const m = ev.data;
-      if (m.type === "ready") { markReady(); return; }
+      if (m.type === "ready") { this.started = true; markReady(); return; }
       const key = m.type === "opened" ? "open:" + m.key : "key" in m && m.reqId === undefined ? "open:" + m.key : m.reqId!;
       const waiter = this.waiting.get(key);
       if (!waiter) return;
@@ -136,12 +140,21 @@ export class RenderClient {
   private restart(w: Worker) {
     if (this.worker !== w) return;
     w.terminate();
-    const waiters = [...this.waiting.values()];
+    const waiters = [...this.waiting.values()], loaded = this.started;
     this.waiting.clear();
     this.opened.clear();
-    this.start();
+    if (loaded) this.start(); else this.failedAt = Date.now(); // trying again at once would fail again, without end
     for (const x of waiters) x.reject(Object.assign(new Error("The preview stopped unexpectedly."), { fatal: true }));
-    this.onRestart?.();
+    if (loaded) this.onRestart?.();
+  }
+
+  /** A worker that could not start is tried again with the next request, after a while. */
+  private get broken() {
+    if (!this.failedAt) return false;
+    if (Date.now() - this.failedAt < 5000) return true;
+    this.failedAt = 0;
+    this.start();
+    return false;
   }
 
   /** Post once the worker is ready (to the worker that is current then, e.g. after a restart). */
@@ -161,6 +174,7 @@ export class RenderClient {
       // closed (or re-opened) while the bytes were being read: don't open a document nobody tracks
       if (this.opened.get(key) !== entry) throw new Error("Document closed");
       return new Promise<{ pageCount: number }>((resolve, reject) => {
+        if (this.broken) { reject(new Error("The preview could not be started.")); return; }
         this.waiting.set("open:" + key, { resolve, reject });
         const copy = typeof bytes === "function" ? data : data.slice(0);
         this.post({ type: "open", key, bytes: copy, password }, [copy]);
@@ -174,6 +188,7 @@ export class RenderClient {
   private request<T>(make: (reqId: number) => ToRenderWorker, transfer: Transferable[] = []) {
     const reqId = ++this.seq;
     return new Promise<T>((resolve, reject) => {
+      if (this.broken) { reject(new Error("The preview could not be started.")); return; }
       this.waiting.set(reqId, { resolve, reject });
       this.post(make(reqId), transfer);
     });

@@ -29,7 +29,22 @@ export async function saveJob(j: Job): Promise<void> {
   times.set(j.id, time);
   const keep = j.result && !j.password;
   const row: Row = { id: j.id, time, file: j.file, name: j.file.name, type: j.file.type, lastModified: j.file.lastModified, pageModes: j.pageModes, pageEdits: j.pageEdits, result: keep ? j.result : undefined, resultKey: keep ? j.resultKey : undefined, downloaded: j.downloaded };
-  await tx("readwrite", (s) => s.put(row));
+  await tx("readwrite", (s) => {
+    if (j.result) { s.put(row); return; }
+    // another tab may have converted the file: its result stays (its key tells whether it is still up to date)
+    const old = s.get(j.id) as IDBRequest<Row | undefined>;
+    old.onsuccess = () => s.put(!j.password && old.result?.result ? { ...row, result: old.result.result, resultKey: old.result.resultKey, downloaded: old.result.downloaded } : row);
+  });
+}
+
+/** What other tabs have to know about the shared list. */
+export type StoreNews = { removed: string } | { cleared: true } | { remember: boolean };
+const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel("dark-pdf-store");
+export const tellTabs = (news: StoreNews) => channel?.postMessage(news);
+export function onNews(fn: (news: StoreNews) => void) {
+  const on = (e: MessageEvent<StoreNews>) => fn(e.data);
+  channel?.addEventListener("message", on);
+  return () => channel?.removeEventListener("message", on);
 }
 export const deleteJob = (id: string) => tx("readwrite", (s) => s.delete(id));
 export const deleteAll = () => tx("readwrite", (s) => s.clear());

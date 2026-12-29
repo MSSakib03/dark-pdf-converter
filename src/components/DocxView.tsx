@@ -30,7 +30,8 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
       const { renderAsync } = await import("docx-preview");
       if (!alive) return;
       const body = document.createElement("div"), styles = document.createElement("div");
-      await renderAsync(data, body, styles, { inWrapper: false, renderAltChunks: false, renderComments: false, className: "docx" });
+      // pictures as data: addresses, which go away with the page (the library never frees blob: ones)
+      await renderAsync(data, body, styles, { inWrapper: false, renderAltChunks: false, renderComments: false, className: "docx", useBase64URL: true });
       if (!alive || !host.current) return;
       const { bg, text } = side === "dark" ? (adjustTheme(opts.current.theme) as { bg: string; text: string }) : { bg: "#fff", text: "#000" };
       const own = document.createElement("style");

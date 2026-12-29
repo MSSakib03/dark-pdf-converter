@@ -5,19 +5,13 @@ import { contrast, createMapper, hexToRgb, rgbToHex, rgbToOklab } from "./color.
 import { drawingRecolorer, lightness, officeColors, parseTheme, tinted } from "./drawing.js";
 import { htmlRecolorer } from "./css.js";
 import { recolorMedia } from "./media.js";
+import { withoutPrefix } from "./xml.js";
 
 // the classic 56-colour palette (indexes 8-63; 0-7 repeat the first eight)
 const PALETTE = "000000 FFFFFF FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF 800000 008000 000080 808000 800080 008080 C0C0C0 808080 9999FF 993366 FFFFCC CCFFFF 660066 FF8080 0066CC CCCCFF 000080 FF00FF FFFF00 00FFFF 800080 800000 008080 0000FF 00CCFF CCFFFF CCFFCC FFFF99 99CCFF FF99CC CC99FF FFCC99 3366FF 33CCCC 99CC00 FFCC00 FF9900 FF6600 666699 969696 003366 339966 003300 333300 993300 993366 333399 333333".split(" ");
 const SLOTS = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
 const hex6 = (rgb) => rgbToHex(rgb).slice(1);
 const rgbOf = (hex) => hexToRgb("#" + hex);
-
-/** Some programs write every element with a prefix (<x:row>): the same without it. */
-export function withoutPrefix(xml) {
-  const m = /<([\w.-]+):(?:styleSheet|worksheet|workbook|sst)\b[^>]*>/.exec(xml.slice(0, 4000));
-  if (!m || / xmlns="/.test(m[0])) return xml;
-  return xml.replaceAll(`<${m[1]}:`, "<").replaceAll(`</${m[1]}:`, "</").replace(` xmlns:${m[1]}="`, ' xmlns="');
-}
 
 export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", photoDim = 1, onProgress = () => {} }) {
   const mapper = createMapper(theme), dec = new TextDecoder(), enc = new TextEncoder();

@@ -28,7 +28,7 @@ export function FileRow({ job, active, outdated, large, saver, onSelect, onRemov
             </span>
           </span>
         </button>
-        {job.status === "done" && r && (
+        {job.status !== "converting" && r && (
           <button onClick={() => { download(r.output, outName(job.file, r.kind, r.report.light), MIME[r.kind]); onDownloaded(); }}
             className={`btn-icon ${outdated ? "text-zinc-400" : "text-amber-300"}`}
             aria-label={`Download ${outName(job.file, r.kind, r.report.light)}${outdated ? " (made with the previous settings)" : ""}`}

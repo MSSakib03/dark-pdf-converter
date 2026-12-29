@@ -1,6 +1,7 @@
 // Simple pictures of Excel and PowerPoint files, as web pages: enough to judge the colours of the dark
 // copy next to the original. Number formats, fonts, charts and animations are not reproduced.
 import { unzipSync, strFromU8 } from "fflate";
+import { withoutPrefix } from "../engine/xml.js";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const unxml = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d))).replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16))).replace(/&amp;/g, "&");
@@ -11,13 +12,13 @@ const page = (body: string, css: string) => `<!DOCTYPE html><html><head><meta ch
 /** Theme colours of an Office file: dk1, lt1, dk2, lt2, accent1-6, hlink, folHlink. */
 function themeColors(xml: string) {
   const out: Record<string, string> = {};
-  for (const m of xml.matchAll(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val="([0-9A-Fa-f]{6})"|sysClr [^>]*?lastClr="([0-9A-Fa-f]{6})")/g)) out[m[1]] = m[2] ?? m[3];
+  for (const m of xml.split("</a:clrScheme>")[0].matchAll(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val="([0-9A-Fa-f]{6})"|sysClr [^>]*?lastClr="([0-9A-Fa-f]{6})")/g)) out[m[1]] = m[2] ?? m[3];
   return out;
 }
 
 const MAX_ROWS = 200, MAX_COLS = 30;
 export function xlsxToHtml(bytes: Uint8Array): string {
-  const files = unzipSync(bytes), read = (n: string) => (files[n] ? strFromU8(files[n]) : ""), names = Object.keys(files);
+  const files = unzipSync(bytes), read = (n: string): string => (files[n] ? withoutPrefix(strFromU8(files[n])) : ""), names = Object.keys(files);
   const theme = themeColors(read(names.find((n) => /^xl\/theme\/theme\d*\.xml$/.test(n)) ?? ""));
   const SLOTS = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
   const color = (el: string | undefined) => { if (!el) return null; const rgb = attr(el, "rgb"), th = attr(el, "theme"); return rgb && /^[0-9A-Fa-f]{6,8}$/.test(rgb) ? rgb.slice(-6) : th !== undefined ? theme[SLOTS[Number(th)]] ?? null : null; };
@@ -26,20 +27,24 @@ export function xlsxToHtml(bytes: Uint8Array): string {
   const fonts = list("fonts", "font").map((f) => ({ color: color(/<color\b[^>]*\/>/.exec(f)?.[0]), bold: /<b\s*\/>|<b\s+val="(1|true)"/.test(f), italic: /<i\s*\/>/.test(f) }));
   const fills = list("fills", "fill").map((f) => (/patternType="solid"/.test(f) ? color(/<fgColor\b[^>]*\/>/.exec(f)?.[0]) : null));
   const xfs = list("cellXfs", "xf").map((x) => ({ font: fonts[Number(attr(x, "fontId") ?? 0)], fill: fills[Number(attr(x, "fillId") ?? 0)] ?? null, align: /<alignment\b[^>]*horizontal="(\w+)"/.exec(x)?.[1] }));
-  const runs = (si: string) => { // text of a string item; formatted parts keep their colour
+  const runs = (si: string) => { // text of a string item; formatted parts keep their colour, reading aids over Japanese text are left out
+    si = si.replace(/<rPh\b[\s\S]*?<\/rPh>/g, "");
     const parts = si.match(/<r>[\s\S]*?<\/r>/g);
     if (!parts) return esc(unxml([...si.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((m) => m[1]).join("")));
     return parts.map((r) => { const c = color(/<color\b[^>]*\/>/.exec(r)?.[0]), t = esc(unxml([...r.matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((m) => m[1]).join(""))); return `<span style="${c ? `color:#${c};` : ""}${/<b\s*\/>/.test(r) ? "font-weight:700" : ""}">${t}</span>`; }).join("");
   };
   const shared = (read("xl/sharedStrings.xml").match(/<si>[\s\S]*?<\/si>|<si\s*\/>/g) ?? []).map(runs);
-  const sheetNames = [...read("xl/workbook.xml").matchAll(/<sheet\b[^>]*\bname="([^"]*)"/g)].map((m) => unxml(m[1]));
+  // the sheets in the order of their tabs; tabs that hold only a chart have no cells
+  const rels = new Map([...read("xl/_rels/workbook.xml.rels").matchAll(/<Relationship\b[^>]*>/g)].map(([r]) => [attr(r, "Id") ?? "", new URL(attr(r, "Target") ?? "", "file:///xl/workbook.xml").pathname.slice(1)]));
+  let sheets = [...read("xl/workbook.xml").matchAll(/<sheet\b[^>]*>/g)].map(([el]) => ({ title: unxml(attr(el, "name") ?? ""), name: rels.get(/\b[\w.-]+:id="([^"]*)"/.exec(el)?.[1] ?? "") ?? "" })).filter((x) => /^xl\/worksheets\//.test(x.name) && files[x.name]);
+  if (!sheets.length) sheets = numbered(names, /^xl\/worksheets\/[^/]+\.xml$/).map((name, k) => ({ title: `Sheet ${k + 1}`, name }));
   const base = xfs[0] ?? { font: fonts[0], fill: null, align: undefined };
   const paper = base.fill ?? "FFFFFF", ink = base.font?.color ?? "000000";
   const colNo = (ref: string) => [...(/^[A-Z]+/.exec(ref)?.[0] ?? "A")].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
   const colName = (n: number) => { let s = ""; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
   let body = "";
-  numbered(names, /^xl\/worksheets\/[^/]+\.xml$/).forEach((name, k) => {
-    const rows = read(name).match(/<row\b[\s\S]*?<\/row>/g) ?? [];
+  sheets.forEach(({ name, title }) => {
+    const rows = read(name).match(/<row\b[^>]*?\/>|<row\b[\s\S]*?<\/row>/g) ?? [];
     let maxCol = 1, html = "", cut = rows.length > MAX_ROWS;
     const data = rows.slice(0, MAX_ROWS).map((row) => {
       const cells = new Map<number, string>();
@@ -56,7 +61,7 @@ export function xlsxToHtml(bytes: Uint8Array): string {
     });
     for (const { r, cells } of data) { html += `<tr><th>${r}</th>`; for (let c = 1; c <= maxCol; c++) html += cells.get(c) ?? `<td style="background:#${paper}"></td>`; html += "</tr>"; }
     const head = `<tr><th></th>${[...Array(maxCol).keys()].map((c) => `<th>${colName(c + 1)}</th>`).join("")}</tr>`;
-    body += `<h2>${esc(sheetNames[k] ?? `Sheet ${k + 1}`)}</h2><div class="wrap"><table>${head}${html || `<tr><th>1</th><td style="background:#${paper}">&nbsp;</td></tr>`}</table></div>${cut ? `<p>Only the first ${MAX_ROWS} rows and ${MAX_COLS} columns are shown.</p>` : ""}`;
+    body += `<h2>${esc(title)}</h2><div class="wrap"><table>${head}${html || `<tr><th>1</th><td style="background:#${paper}">&nbsp;</td></tr>`}</table></div>${cut ? `<p>Only the first ${MAX_ROWS} rows and ${MAX_COLS} columns are shown.</p>` : ""}`;
   });
   return page(body || "<p>This workbook has no sheets.</p>", `body{padding:12px;color:#a1a1aa}h2{font-size:13px;margin:14px 0 6px;color:#d4d4d8}p{font-size:12px}.wrap{overflow:auto;max-width:100%}
 table{border-collapse:collapse;font-size:13px}td,th{border:1px solid #8885;padding:3px 8px;white-space:nowrap;max-width:28rem;overflow:hidden;text-overflow:ellipsis}th{background:#1c1d21;color:#a1a1aa;font-weight:500;text-align:center;min-width:1.5rem}`);
@@ -79,7 +84,10 @@ export function pptxToHtml(bytes: Uint8Array): string {
     return `data:${type};base64,${btoa(s)}`;
   };
   let body = "";
-  numbered(names, /^ppt\/slides\/[^/]+\.xml$/).forEach((name, k) => {
+  // in the order in which they are shown
+  const ids = new Map([...relsOf("ppt/presentation.xml").matchAll(/<Relationship\b[^>]*>/g)].map(([r]) => [attr(r, "Id") ?? "", resolve("ppt/presentation.xml", attr(r, "Target") ?? "")]));
+  const shown = [...read("ppt/presentation.xml").matchAll(/<p:sldId\b[^>]*>/g)].map(([el]) => ids.get(attr(el, "r:id") ?? "") ?? "").filter((n) => files[n]);
+  (shown.length ? shown : numbered(names, /^ppt\/slides\/[^/]+\.xml$/)).forEach((name, k) => {
     const layout = related(name, "slideLayout"), master = layout ? related(layout, "slideMaster") : null;
     const theme = themeColors(read(master ? related(master, "theme") : null));
     const fill = (xml: string | undefined): string | null => {

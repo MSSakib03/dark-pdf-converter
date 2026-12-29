@@ -28,6 +28,8 @@ export const MIME: Record<FileKind, string> = {
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   epub: "application/epub+zip", png: "image/png", jpg: "image/jpeg", html: "text/html",
 };
+/** File name ending for a type, for files that come without one. */
+export const extensionOf = (type: string) => { const k = (Object.keys(MIME) as FileKind[]).find((x) => MIME[x] === type.split(";")[0]); return k ? "." + k : type.startsWith("text/plain") ? ".txt" : type.startsWith("text/markdown") ? ".md" : /^image\/(webp|avif|gif|bmp|heic|heif)$/.exec(type)?.[1].replace(/^/, ".") ?? ""; };
 const EXTENSION = /\.(pdf|docx|pptx|xlsx|epub|png|jpe?g|txt|text|md|markdown|html?|xhtml)$/i;
 /** Pictures the browser can open but the engine cannot: they are turned into PNG when they are added. */
 export const OTHER_PICTURE = /\.(webp|avif|gif|bmp|heic|heif)$/i;
