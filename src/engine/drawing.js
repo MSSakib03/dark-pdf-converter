@@ -66,7 +66,7 @@ function applyModifiers(hex, inner) {
 }
 
 const COLOR = /<a:(srgbClr|schemeClr|sysClr|prstClr)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/a:\1>)/g;
-const DONE = "done-";
+const DONE = "\u0003"; // marks a colour that is new already: a character that cannot occur in an XML file
 
 /** @param env { mapper, theme (parseTheme), clrMap ({bg1: "lt1", ...}) } */
 export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
@@ -138,12 +138,13 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
     const f = fillOf(fillXml, styleXml), plain = fontColor(styleXml);
     if (frozen) return paint(f ? text(xml, { fill: f.fill, now: f.fill }, plain ?? original("schemeClr", 'val="tx1"')) : xml, asIs);
     if (!f) return text(xml, under, under.now ? plain : null);
-    // a dark or strong fill with light text was designed that way
-    const keep = lightText(xml, plain) && lightness(f.fill) < 0.75;
-    const now = keep ? f.fill : f.grad ? mean(f.grad.map(asPaint)) : asPaint(f.fill);
+    const { keep, now } = groundOf(f, lightText(xml, plain));
     const out = text(xml, { fill: f.fill, now }, plain);
     return keep ? paint(out, asIs) : out;
   }
+
+  /** The new colour of a fill: a dark or strong one with light text was designed that way. */
+  const groundOf = (f, light) => { const keep = light && lightness(f.fill) < 0.75; return { keep, now: keep ? f.fill : f.grad ? mean(f.grad.map(asPaint)) : asPaint(f.fill) }; };
 
   const NS = "p|xdr|dsp|wps|cdr";
   /** Shapes in drawing order: one without a fill goes by the filled shape it lies on (a text box over a bar). */
@@ -158,7 +159,7 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
       const part = (tag) => new RegExp(`<${ns}:${tag}\\b[\\s\\S]*?</${ns}:${tag}>`).exec(b)?.[0] ?? "", sp = part("spPr"), style = part("style"), f = fillOf(sp, style);
       const x = at && at[0] + at[2] / 2, y = at && at[1] + at[3] / 2, below = !f && at ? placed.findLast((q) => x >= q.at[0] && x <= q.at[0] + q.at[2] && y >= q.at[1] && y <= q.at[1] + q.at[3]) : null;
       const out = container(b, sp, style, below?.on ?? page, frozen);
-      if (f && at) { const c = new RegExp(`<${ns}:spPr\\b[\\s\\S]*?</${ns}:spPr>`).exec(out)?.[0].replace(LINE, ""), own = [...(c ?? "").matchAll(/srgbClr val="(?:done-)?(\w{6})"/g)].map((m) => m[1]); placed.push({ at, on: { fill: f.fill, now: own.length ? mean(own) : asPaint(f.fill) } }); }
+      if (f && at) placed.push({ at, on: { fill: f.fill, now: frozen ? f.fill : groundOf(f, lightText(b, fontColor(style))).now } });
       return out;
     });
   }
@@ -169,14 +170,32 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
    */
   const NO_FILL = ["{2D5ABB26-0587-4C30-8999-92F81FD0307C}", "{5940675A-B579-460E-94D1-54222C63F5DA}"];
   const ACCENT = { "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}": 2, "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}": 3, "{00A15C55-8517-42AA-B614-E9B94910E393}": 4, "{7DF18680-E054-41AD-8BC1-D1AEF772440D}": 5, "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}": 6 };
+  const TBL_PART = /<a:(wholeTbl|band[12][HV]|lastCol|firstCol|lastRow|[sn][ew]Cell|firstRow)>[\s\S]*?<\/a:\1>/g;
+  /** A part of a table style: { g (its fill), own (its text colour), now (the new fill), keep } */
+  const tablePart = (b, base) => {
+    const t = /<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/.exec(b)?.[0], own = t ? firstColor(t) : null, g = fillOf(/<a:tcStyle>[\s\S]*?<\/a:tcStyle>/.exec(b)?.[0].replace(/<a:tcBdr>[\s\S]*?<\/a:tcBdr>/, "") ?? "");
+    return { own, g, ...(g ? groundOf(g, lightness(own ?? base ?? "000000") > 0.8) : { keep: false, now: null }) };
+  };
+  const styleParts = new Map();
+  const partsOf = (known, id) => {
+    if (!styleParts.has(id)) {
+      const xml = known.slice(known.indexOf(`styleId="${id}"`)), end = xml.indexOf("</a:tblStyle>"), parts = {};
+      let base = null;
+      for (const m of (end < 0 ? xml : xml.slice(0, end)).matchAll(TBL_PART)) { parts[m[1]] = tablePart(m[0], base); if (m[1] === "wholeTbl") base = parts.wholeTbl.own; }
+      styleParts.set(id, parts);
+    }
+    return styleParts.get(id);
+  };
   function tables(xml, known, page, frozen) {
     return xml.replace(/<a:tbl>[\s\S]*?<\/a:tbl>/g, (tbl) => {
       const pr = /<a:tblPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:tblPr>)/.exec(tbl)?.[0] ?? "", id = /<a:tableStyleId>\s*([^<\s]*)/.exec(pr)?.[1], on = (k) => new RegExp(`\\b${k}="(?:1|true)"`).test(pr);
       const accent = "accent" + (ACCENT[id] ?? 1), builtIn = !!id && !known.includes(`styleId="${id}"`) && !NO_FILL.includes(id);
+      const parts = !builtIn && id && !frozen && known.includes(`styleId="${id}"`) ? partsOf(known, id) : null, rows = (tbl.match(/<a:tr\b/g) ?? []).length;
       let r = -1;
       return tbl.replace(/<a:tr\b[\s\S]*?<\/a:tr>/g, (row) => {
         r++;
         let c = -1;
+        const cols = parts ? (row.match(/<a:tc\b/g) ?? []).length : 0;
         return row.replace(/<a:tc\b[\s\S]*?<\/a:tc>/g, (cell) => {
           c++;
           let props = /<a:tcPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:tcPr>)/.exec(cell)?.[0] ?? "", style = "";
@@ -188,7 +207,17 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
             cell = props ? cell.replace(props, () => now) : cell.replace("</a:tc>", () => now + "</a:tc>");
             props = now; style = `<a:fontRef idx="minor"><a:schemeClr val="${head ? "lt1" : "dk1"}"/></a:fontRef>`;
           }
-          return container(cell, props, style, page, frozen);
+          let under = page;
+          if (parts) { // what the style of the table gives this cell
+            const odd = (n, first) => (n - (on(first) ? 1 : 0)) % 2;
+            let color = null;
+            for (const k of ["wholeTbl", on("bandCol") && (odd(c, "firstCol") ? "band2V" : "band1V"), on("bandRow") && (odd(r, "firstRow") ? "band2H" : "band1H"), on("lastCol") && c === cols - 1 && "lastCol", on("firstCol") && c === 0 && "firstCol", on("lastRow") && r === rows - 1 && "lastRow", on("firstRow") && r === 0 && "firstRow"]) {
+              const q = k && parts[k];
+              if (q) { if (q.g) under = { fill: q.g.fill, now: q.now }; color = q.own ?? color; }
+            }
+            if (color) style = `<a:fontRef idx="minor"><a:srgbClr val="${color}"/></a:fontRef>`;
+          }
+          return container(cell, props, style, under, frozen);
         });
       });
     });
@@ -222,16 +251,18 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
       // table styles: the text of each part goes by the fill of that part
       xml = xml.replace(/<a:tblStyle\b[\s\S]*?<\/a:tblStyle>/g, (style) => {
         const whole = /<a:wholeTbl>[\s\S]*?<\/a:wholeTbl>/.exec(style)?.[0] ?? "", colorOf = (b) => { const t = /<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/.exec(b)?.[0]; return t ? firstColor(t) : null; }, base = colorOf(whole);
-        return style.replace(/<a:(wholeTbl|band[12][HV]|lastCol|firstCol|lastRow|[sn][ew]Cell|firstRow)>[\s\S]*?<\/a:\1>/g, (b) => {
-          const cell = /<a:tcStyle>[\s\S]*?<\/a:tcStyle>/.exec(b)?.[0].replace(/<a:tcBdr>[\s\S]*?<\/a:tcBdr>/, "") ?? "", g = fillOf(cell), own = colorOf(b);
-          const keep = g && lightness(g.fill) < 0.75 && lightness(own ?? base ?? "000000") > 0.8, now = g && (keep ? g.fill : asPaint(g.fill));
+        return style.replace(TBL_PART, (b) => {
+          const { own, g, now, keep } = tablePart(b, base);
           let out = b.replace(/<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/, (t) => paint(t, (c) => ink(c, g?.fill ?? null, now)));
           const want = g && !own ? ink(base, g.fill, now) : null;
           if (want && !readable(ink(base, null), now)) out = out.replace(/<a:tcTxStyle\b([^>]*?)(?:\/>|>([\s\S]*?)<\/a:tcTxStyle>)/, (_, a, i = "") => `<a:tcTxStyle${a}>${i}<a:srgbClr val="${DONE}${want}"/></a:tcTxStyle>`);
           return keep ? out.replace(/<a:tcStyle>[\s\S]*?<\/a:tcStyle>/, (t) => paint(t, asIs)) : out;
         });
       });
-      xml = text(xml, page);
+      // text outside of shapes and tables: charts, and the text styles of a master
+      let rest = "", at = 0;
+      for (const m of xml.matchAll(new RegExp(`<(${NS}):(sp|cxnSp|wsp)(?=[\\s>])[\\s\\S]*?</\\1:\\2>|<a:tbl>[\\s\\S]*?</a:tbl>|<a:tblStyle\\b[\\s\\S]*?</a:tblStyle>`, "g"))) { rest += text(xml.slice(at, m.index), page) + m[0]; at = m.index + m[0].length; }
+      xml = rest + text(xml.slice(at), page);
       return paint(xml, asPaint).replaceAll(DONE, "");
     },
     /** The theme part itself: for everything that uses theme colours without naming them. */

@@ -7,7 +7,7 @@ const NAMED = Object.fromEntries("aliceblue:f0f8ff,antiquewhite:faebd7,aqua:00ff
 Object.assign(NAMED, { window: "ffffff", canvas: "ffffff", field: "ffffff", windowtext: "000000", canvastext: "000000", fieldtext: "000000", text: "000000" });
 delete NAMED.text; // too common a word outside colours
 const hslToRgb = (h, s, l) => { const a = s * Math.min(l, 1 - l), f = (n) => { const k = (n + h / 30) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); }; return [f(0), f(8), f(4)]; };
-const COLOR = new RegExp(`#[0-9a-f]{8}\\b|#[0-9a-f]{6}\\b|#[0-9a-f]{3,4}\\b|\\b(?:rgb|hsl)a?\\([^)]*\\)|\\b(?:hwb|lab|lch|oklab|oklch)\\([^)]*\\)|\\b(?:${Object.keys(NAMED).join("|")})\\b(?![-\\w(])`, "gi");
+const COLOR = new RegExp(`#[0-9a-f]{8}\\b|#[0-9a-f]{6}\\b|#[0-9a-f]{3,4}\\b|\\b(?:rgb|hsl)a?\\((?:[^()]|\\([^()]*\\))*\\)|\\b(?:hwb|lab|lch|oklab|oklch)\\((?:[^()]|\\([^()]*\\))*\\)|\\b(?:${Object.keys(NAMED).join("|")})\\b(?![-\\w(])`, "gi");
 
 /** CIE Lab (D50) -> sRGB. */
 function labToRgb(L, a, b) {
@@ -15,7 +15,7 @@ function labToRgb(L, a, b) {
   return [3.1339 * X - 1.6169 * Y - 0.4906 * Z, -0.9788 * X + 1.9161 * Y + 0.0335 * Z, 0.0719 * X - 0.229 * Y + 1.4052 * Z].map((v) => { v = Math.min(1, Math.max(0, v)); return v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055; });
 }
 
-/** A CSS colour -> { rgb, a }, or null (also when a part of it is a variable). */
+/** A CSS colour -> { rgb, a, alpha (its opacity, when that is a variable) }, or null (also when another part is a variable). */
 export function cssColor(c) {
   c = c.toLowerCase();
   if (NAMED[c]) return { rgb: hexToRgb("#" + NAMED[c]), a: 1 };
@@ -23,7 +23,9 @@ export function cssColor(c) {
     const h = c.length <= 5 ? c.slice(1).replace(/./g, "$&$&") : c.slice(1);
     return /^[0-9a-f]{6,8}$/.test(h) ? { rgb: hexToRgb("#" + h.slice(0, 6)), a: h.length === 8 ? parseInt(h.slice(6), 16) / 255 : 1 } : null;
   }
-  const fn = /^([a-z]+)\(([^)]*)\)$/.exec(c), v = fn?.[2].match(/none|[\d.+-]+(?:e-?\d+)?(?:%|deg|turn|rad|grad)?/g);
+  const faded = /^([^,/]*(?:,[^,/]*){2}|[^,/]*)\s*[,/]\s*(var\([^()]*\))\s*\)$/.exec(c);
+  if (faded) { const q = cssColor(faded[1] + ")"); return q && { ...q, alpha: faded[2] }; }
+  const fn = /^([a-z]+)\(([^()]*)\)$/.exec(c), v = fn?.[2].match(/none|[\d.+-]+(?:e-?\d+)?(?:%|deg|turn|rad|grad)?/g);
   if (!v || v.length < 3) return null;
   const unit = (x, full) => (x === "none" ? 0 : x.endsWith("%") ? (parseFloat(x) / 100) * full : parseFloat(x)), clamp = (x) => Math.min(1, Math.max(0, x));
   const turn = (x) => (x === "none" ? 0 : parseFloat(x) * (x.endsWith("turn") ? 360 : x.endsWith("grad") ? 0.9 : x.endsWith("rad") ? 180 / Math.PI : 1)), hue = (x) => ((turn(x) % 360) + 360) % 360, rad = (x) => (turn(x) * Math.PI) / 180;
@@ -71,7 +73,7 @@ const TAG = /<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?\]\]>|<(script|style|texta
 /** Recolouring of web pages and style sheets (also used for text files, see text.js). */
 export function htmlRecolorer(theme) {
   const mapper = createMapper(theme), bg = rgbToHex(mapper.bg), text = rgbToHex(mapper.text), link = theme.link ?? "#6CA9F5";
-  const recolor = (value, map) => value.replace(COLOR, (m) => { const c = cssColor(m); if (!c) return m; const o = map(c.rgb); return c.a < 1 ? `rgba(${o.map((v) => Math.round(v * 255)).join(",")},${+c.a.toFixed(3)})` : rgbToHex(o); });
+  const recolor = (value, map) => value.replace(COLOR, (m) => { const c = cssColor(m); if (!c) return m; const o = map(c.rgb); return c.a < 1 || c.alpha ? `rgba(${o.map((v) => Math.round(v * 255)).join(",")},${c.alpha ?? +c.a.toFixed(3)})` : rgbToHex(o); });
   const asText = (rgb) => (rgbToOklab(rgb)[0] > 0.8 ? rgb : mapper.mapText(rgb));
   /** Text on a box whose new colour is known. */
   const inkOn = (rgb, back) => { const m = rgbToOklab(rgb)[0] > 0.8 ? rgb : mapper.mapText(rgb, back); return contrast(m, back) >= 4.5 ? m : contrast(rgb, back) >= 4.5 ? rgb : mapper.ensureContrast(m, back); };
@@ -88,6 +90,8 @@ export function htmlRecolorer(theme) {
     return /gradient\(/i.test(value) ? [0, 1, 2].map((i) => list.reduce((s, x) => s + x[i], 0) / list.length) : list[list.length - 1];
   };
 
+  // When some bright box got dark text, a dark box inside it needs light text of its own (see page()).
+  let darkText = false, lightToo = false;
   // A variable may be used for text and for boxes, which need different colours: each one with a colour gets two
   // more versions, and a property takes the one for its role. "255, 0, 0" is for rgb(var(--x)).
   const ROLE = { text: "-dkt", box: "-dks", paint: "" };
@@ -125,6 +129,8 @@ export function htmlRecolorer(theme) {
       else if (/^background(-color|-image)?$/.test(p ?? "")) back = boxColor(m[4]) ?? (p === "background" ? null : back);
     }
     if (root) back = null;
+    /** Two variables for one thing ("--btn-color", "--btn-bg"): the text goes by the box. */
+    const partner = (p) => { const stem = /^(--[\w-]*?)-?(?:color|text|fg)$/.exec(p)?.[1]; const b = stem && parsed.find((m) => m && new RegExp(`^${stem}-?(?:bg|background)(?:-color)?$`).test(m[2].toLowerCase())); return b ? boxColor(b[4]) : null; };
     const on = back ?? over, color = on ? (rgb) => inkOn(rgb, on) : root ? (rgb) => inkOn(rgb, mapper.bg) : asText;
     const out = parsed.map((m, k) => {
       if (!m) return list[k];
@@ -136,16 +142,19 @@ export function htmlRecolorer(theme) {
           return `${pre}${prop}${sep}${as(mapper.mapPaint)};${prop}-dkt:${as(asText)};${prop}-dks:${as(mapper.mapSurface)}`;
         }
         if (!has && !/var\(/.test(value)) return list[k];
-        return `${pre}${prop}${sep}${mapValue(value, mapper.mapPaint, "paint")};${prop}-dkt:${mapValue(value, asText, "text")};${prop}-dks:${mapValue(value, mapper.mapSurface, "box")}`;
+        const pair = partner(p);
+        return `${pre}${prop}${sep}${mapValue(value, mapper.mapPaint, "paint")};${prop}-dkt:${mapValue(value, pair ? (rgb) => inkOn(rgb, pair) : asText, "text")};${prop}-dks:${mapValue(value, mapper.mapSurface, "box")}`;
       }
       const role = p === "color" || p === "-webkit-text-fill-color" ? "text" : /^background(-color|-image)?$/.test(p) ? "box" : /^(border|outline|column-rule|text-decoration)|^(fill|stroke|caret-color|stop-color)$/.test(p) ? "paint" : null;
       return role ? pre + prop + sep + mapValue(value, role === "text" ? color : role === "box" ? mapper.mapSurface : mapper.mapPaint, role) : list[k];
     });
     // a bright box without a text colour: the light default text would not be readable on it
-    if (back && !ink && contrast(mapper.text, back) < 4.5) {
+    const bright = back && contrast(mapper.text, back) < 4.5;
+    if (back && !ink && (bright || lightToo)) {
+      darkText ||= bright;
       let at = out.length - 1;
       while (at > 0 && !parsed[at]) at--;
-      out[at] = `${out[at].trimEnd()};color:${rgbToHex(inkOn([0, 0, 0], back))}`;
+      out[at] = `${out[at].trimEnd()};color:${rgbToHex(bright ? inkOn([0, 0, 0], back) : mapper.text)}`;
     }
     return { out, back };
   }
@@ -186,11 +195,14 @@ export function htmlRecolorer(theme) {
   const legacy = (v) => (/^\s*[0-9a-f]{6}\s*$/i.test(v) ? "#" + v.trim() : v);
   /** The tags of a page or an SVG picture. The text between them is left alone. */
   function tags(s) {
+    let masks = 0; // inside an SVG mask light and dark mean something else
     const open = []; // elements around, with the new colour of the nearest box
     return s.replace(TAG, (m, raw, end, name, attrs) => {
       if (raw) return raw.toLowerCase() === "style" ? m.replace(/^(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)?$/i, (_, a, body, z = "") => a + css(body) + z) : m;
       if (!name) return m;
       const tag = name.toLowerCase();
+      if (tag === "mask" && !/\/\s*$/.test(attrs)) masks += end ? -1 : 1;
+      if (masks > 0 && tag !== "mask") return m;
       if (end) { const k = open.findLastIndex((o) => o.tag === tag); if (k >= 0) open.length = k; return m; }
       const over = open.at(-1)?.back ?? null;
       let back = null, ink = false;
@@ -206,9 +218,11 @@ export function htmlRecolorer(theme) {
         edit("bordercolor", (v) => recolor(legacy(v), mapper.mapPaint));
         if (tag === "font" || tag === "basefont") edit("color", (v) => recolor(legacy(v), text)); else if (tag === "hr") edit("color", (v) => recolor(legacy(v), mapper.mapPaint));
         // <td bgcolor="yellow">: the text on it, too
-        if (back && !ink && tag !== "body" && contrast(mapper.text, back) < 4.5 && !/(?:^|;)\s*color\s*:/i.test(/\sstyle\s*=\s*"([^"]*)"/i.exec(attrs)?.[1] ?? "")) {
-          const color = `color:${rgbToHex(inkOn([0, 0, 0], back))}`;
-          attrs = /\sstyle\s*=\s*"/i.test(attrs) ? attrs.replace(/(\sstyle\s*=\s*")/i, `$1${color};`) : ` style="${color}"${attrs}`;
+        const bright = back && contrast(mapper.text, back) < 4.5, own = new RegExp(`\\sstyle${VALUE}`, "i").exec(attrs)?.[1].replace(/^["']|["']$/g, "");
+        if (back && !ink && tag !== "body" && (bright || lightToo) && !/(?:^|;)\s*color\s*:/i.test(own ?? "")) {
+          darkText ||= bright;
+          const color = `color:${rgbToHex(bright ? inkOn([0, 0, 0], back) : mapper.text)}`;
+          if (own === undefined) attrs = ` style="${color}"${attrs}`; else edit("style", (v) => `${color};${v}`);
         }
       }
       if (tag === "body") { edit("(?:text|a?link|vlink)", (v) => recolor(legacy(v), asText)); back = null; }
@@ -218,9 +232,11 @@ export function htmlRecolorer(theme) {
     });
   }
   const collectFrom = (s) => { for (const m of s.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style/gi)) collect(m[1].replace(/\/\*[\s\S]*?\*\//g, "")); };
+  /** Once more, when it turns out that a box got dark text: the dark boxes in it then need light text. */
+  const twice = (s, run) => { const out = run(s); if (!darkText || lightToo) return out; lightToo = true; return run(s); };
   const page = (s) => {
     collectFrom(s);
-    s = tags(sayUtf8(s));
+    s = twice(sayUtf8(s), tags);
     // first in the head
     if (/<head\b[^>]*\/>/i.test(s)) return s.replace(/<head\b([^>]*)\/>/i, (_, a) => `<head${a}>${base}</head>`);
     for (const re of [/<head\b[^>]*>/i, /<html\b[^>]*>/i, /^\s*(?:<\?xml[^>]*>\s*)?<!doctype[^>]*>/i]) if (re.test(s)) return s.replace(re, (m) => (/^<html/i.test(m) ? `${m}<head>${base}</head>` : m + base));
@@ -228,5 +244,5 @@ export function htmlRecolorer(theme) {
   };
   /** A picture made of shapes. Shapes without a colour are black. */
   const svg = (s) => { collectFrom(s); return tags(sayUtf8(s)).replace(/<svg\b(?![^>]*\sfill\s*=)/i, `$& fill="${text}"`); };
-  return { mapper, css: (s) => css(sayUtf8(s)), page, svg, base, collect: (s) => collect(s.replace(/\/\*[\s\S]*?\*\//g, "")) };
+  return { mapper, css: (s) => twice(sayUtf8(s), css), page, svg, base, collect: (s) => collect(s.replace(/\/\*[\s\S]*?\*\//g, "")) };
 }

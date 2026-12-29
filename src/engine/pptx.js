@@ -25,7 +25,16 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
   const masterOf = (n) => { const l = related(n, "slideLayout"); return related(l ?? n, "slideMaster") ?? related(n, "notesMaster") ?? (masters[n] ? n : null); };
   const slides = pick(/^ppt\/slides\/[^/]+\.xml$/), out = {}, darkParts = new Set(), tableStyles = read("ppt/tableStyles.xml");
   const parts = [...slides, ...pick(/^ppt\/(slideLayouts|slideMasters|notesSlides|notesMasters|handoutMasters)\/[^/]+\.xml$/)];
-  const drawOf = (n) => masters[masterOf(n)]?.draw ?? fallback, { surface } = officeColors(mapper);
+  // a slide or a layout can swap the light and dark colours of its master
+  const swapped = new Map();
+  const drawOf = (n) => {
+    const master = masters[masterOf(n)], own = [n, related(n, "slideLayout")].map((q) => q && /<a:overrideClrMapping\b[^>]*>/.exec(read(q))?.[0]).find(Boolean);
+    if (!master || !own) return master?.draw ?? fallback;
+    const key = master.themeName + own;
+    if (!swapped.has(key)) swapped.set(key, drawingRecolorer({ mapper, theme: parseTheme(read(master.themeName ?? "")), clrMap: Object.fromEntries([...own.matchAll(/(\w+)="(\w+)"/g)].map((m) => [m[1], m[2]])) }));
+    return swapped.get(key);
+  };
+  const { surface } = officeColors(mapper);
   /** The background a slide shows: its own, its layout's or its master's. */
   const backdrops = new Map(), shown = new Map();
   for (const n of parts) for (const part of [n, related(n, "slideLayout"), masterOf(n)]) {
@@ -46,7 +55,7 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
     out[n] = dark ? draw.freeze(read(n), tableStyles) : draw.recolor(read(n), page, tableStyles);
   });
   const darkSlides = slides.filter((n) => darkParts.has(n)).length;
-  for (const n of pick(/^ppt\/(charts\/chart[^/]*|diagrams\/[^/]+|drawings\/[^/]+|tableStyles)\.xml$/)) out[n] = fallback.recolor(read(n));
+  for (const n of pick(/^ppt\/(charts\/chart[^/]*|diagrams\/[^/]+|drawings\/[^/]+|tableStyles)\.xml$/)) out[n] = fallback.recolor(read(n)); // charts and diagrams
   for (const { themeName, draw } of Object.values(masters)) if (themeName && files[themeName]) out[themeName] ??= draw.theme(read(themeName));
   const allDark = slides.length > 0 && darkSlides === slides.length;
   if (allDark) warnings.push("This presentation is already dark, so it was left as it is.");

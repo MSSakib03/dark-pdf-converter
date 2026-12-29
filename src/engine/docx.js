@@ -54,7 +54,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   const dec = new TextDecoder(), enc = new TextEncoder();
 
   // a colour that was worked out from what is around it: recolor() leaves it alone
-  const KEEP = "keep-";
+  const KEEP = "\u0002"; // a character that cannot occur in an XML file
 
   /** <w:styles .../> without content -> with an end tag, so that something can be put into it. */
   const openRoot = (xml) => xml.replace(/<(w:(?:styles|settings|numbering))\b([^>]*?)\s*\/>\s*$/, "<$1$2></$1>");
@@ -91,7 +91,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   /** A property of a style, or of the styles it is based on. */
   const styled = (type, id, get) => { for (let s = styles.get(type + ":" + id), k = 0; s && k < 20; s = styles.get(type + ":" + s.base), k++) { const v = get(s); if (v !== undefined && v !== null) return v; } return null; };
   /** The new colour of a style's text, for text that takes it over. */
-  const newColor = (color, fill) => (color ? ink(color, fill) : textHex);
+  const newColor = (color, fill) => (color ? ink(color, fill) : fill && !readable(textHex, surface(fill)) ? ink(null, fill) : textHex);
 
   const COLOR_EL = /<w:color\b[^>]*?\/>/;
   /**
@@ -155,18 +155,21 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
    */
   function fitText(xml) {
     const sizes = tableSizes(xml), tables = [], paras = [], boxes = [];
+    const around = []; // the open tables and text boxes together, outermost first
+    const enter = (list, x) => { list.push(x); around.push(x); }, leave = (list) => { const k = around.lastIndexOf(list.pop()); if (k >= 0) around.splice(k, 1); };
     let tableNo = 0;
     const TOKEN = new RegExp([
       "<w:tbl(?=[\\s>])[^>]*>|</w:tbl>|<w:tr(?=[\\s>])[^>]*>|<w:tc(?=[\\s>])[^>]*>|</w:tc>|<w:p(?=[\\s>/])[^>]*>|</w:p>",
       "<w:(?:tblPr|tcPr|pPr)>[\\s\\S]*?</w:(?:tblPr|tcPr|pPr)>",
       "(<w:r(?=[\\s>])[^>]*>\\s*|<m:r(?=[\\s>])[^>]*>\\s*(?:<m:rPr>[\\s\\S]*?</m:rPr>\\s*|<m:rPr\\s*/>\\s*)?)(?:<w:rPr>([\\s\\S]*?)</w:rPr>|<w:rPr\\s*/>)?",
       "<wps:wsp(?=[\\s>])[\\s\\S]*?(?=<wps:txbx\\b|</wps:wsp>)|</wps:wsp>",
+      "<v:fill(?=[\\s>/])[^>]*>",
       "<v:(?:rect|roundrect|shape|oval|line|polyline)(?=[\\s>])[^>]*>|</v:(?:rect|roundrect|shape|oval|line|polyline)>",
     ].join("|"), "g");
     const where = () => {
-      const p = paras.at(-1), t = tables.at(-1), box = boxes.at(-1);
-      const cell = t?.look ? cellStyle(t) : { fill: null, color: undefined }, pStyle = p?.style ?? defaults.para;
-      const fill = p?.fill ?? styled("paragraph", pStyle, (s) => s.fill) ?? t?.fill ?? cell.fill ?? box?.fill ?? null;
+      const p = paras.at(-1), t = around.at(-1), box = boxes.at(-1), pStyle = p?.style ?? defaults.para, styleOf = (x) => (x?.look ? cellStyle(x) : { fill: null, color: undefined }), cell = styleOf(t);
+      let fill = p?.fill ?? styled("paragraph", pStyle, (s) => s.fill);
+      for (let k = around.length - 1; k >= 0 && !fill; k--) fill = around[k].fill ?? styleOf(around[k]).fill; // a table in a cell, a box in a cell, a table in a box
       return { fill, color: styled("paragraph", pStyle, (s) => s.color) ?? cell.color ?? defaults.color, from: styled("paragraph", pStyle, (s) => s.fill) ?? cell.fill, auto: box?.auto ?? null };
     };
     const inRun = (inner) => {
@@ -181,7 +184,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
       }
       const tag = /^<\/?([\w:]+)/.exec(m)[1], end = m[1] === "/";
       switch (tag) {
-        case "w:tbl": if (end) tables.pop(); else tables.push({ size: sizes[tableNo++] ?? { rows: 0, cells: [] }, row: -1, cell: -1, fill: null, style: null, look: null }); return m;
+        case "w:tbl": if (end) leave(tables); else enter(tables, { size: sizes[tableNo++] ?? { rows: 0, cells: [] }, row: -1, cell: -1, fill: null, style: null, look: null }); return m;
         case "w:tblPr": { const t = tables.at(-1); if (t) { t.style = attr(element(m, "tblStyle"), "w:val") ?? null; t.look = tableLook(m); } return m; }
         case "w:tr": { const t = tables.at(-1); if (t) { t.row++; t.cell = -1; t.fill = null; } return m; }
         case "w:tc": { const t = tables.at(-1); if (t) { if (!end) t.cell++; t.fill = null; } return m; }
@@ -197,23 +200,24 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
           return mark ? m.replace(mark, () => `<w:rPr>${out}</w:rPr>`) : m.replace(/<w:(?:sectPr|pPrChange)\b|<\/w:pPr>$/, (x) => `<w:rPr>${out}</w:rPr>${x}`);
         }
         case "wps:wsp": {
-          if (end) { boxes.pop(); return m; }
+          if (end) { leave(boxes); return m; }
           // a text box with its fill: the text goes by it. Without text it is a drawing like any other
           const next = xml.startsWith("<wps:txbx", at + m.length), sp = /<wps:spPr\b[\s\S]*?<\/wps:spPr>/.exec(m)?.[0] ?? "", style = /<wps:style>[\s\S]*?<\/wps:style>/.exec(m)?.[0] ?? "";
           const f = draw.fillOf(sp, style), color = draw.fontColor(style);
-          boxes.push({ fill: next ? f?.fill ?? null : null, auto: f ? color : null });
+          enter(boxes, { fill: next ? f?.fill ?? null : null, auto: f ? color : null });
           stats.drawing++;
           const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = next && f ? surface : paint;
           let out = sp ? m.replace(sp, () => (line ? sp.split(line).map((x) => drawn(x, map)).join(drawn(line, paint)) : drawn(sp, map))) : m;
           if (style) out = out.replace(style, () => style.replace(/<a:fillRef\b[\s\S]*?<\/a:fillRef>/, (b) => drawn(b, map)).replace(/<a:(lnRef|effectRef)\b[\s\S]*?<\/a:\1>/g, (b) => drawn(b, paint)).replace(/<a:fontRef\b[\s\S]*?<\/a:fontRef>/, (b) => drawn(b, (c) => ink(c, f?.fill ?? null))));
           return out;
         }
+        case "v:fill": return m.replace(/\b(color2?)="([^"]*)"/g, (x, name, v) => { const c = vmlColor(v); return c ? `${name}="#${KEEP}${boxes.at(-1)?.fill ? surface(c) : paint(c)}"` : x; });
         default: { // VML shapes of older documents: without a fill colour they are white, without a line colour black
-          if (end) { boxes.pop(); return m; }
+          if (end) { leave(boxes); return m; }
           if (m.endsWith("/>")) return vmlShape(m, false).tag;
           const body = xml.slice(at + m.length, at + m.length + 100000), stop = body.indexOf(`</${tag}>`), content = stop < 0 ? body : body.slice(0, stop);
           const r = vmlShape(m, /<v:textbox\b/.test(content), /<v:imagedata\b/.test(content));
-          boxes.push({ fill: r.fill, auto: null });
+          enter(boxes, { fill: r.fill, auto: null, vml: true });
           return r.tag;
         }
       }
@@ -236,7 +240,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
       const props = rPr.replace(/^<w:rPr\b[^>]*>|<\/w:rPr>$/g, ""), out = fitRun(props, { fill, color: inherited, from: null, auto: null });
       if (!out || out === props) return block;
       if (rPr) return body.replace(rPr, () => `<w:rPr>${out}</w:rPr>`).replace("\u0001", () => pPr);
-      const at = /<w:(?:tblPr|trPr|tcPr|tblStylePr)\b|<\/w:tblStylePr>|<\/w:style>/.exec(block).index; // schema order: before the table properties
+      const at = 1 + /<w:(?:tblPr|trPr|tcPr|tblStylePr)\b|<\/w:tblStylePr>|<\/w:style>/.exec(block.slice(1)).index; // schema order: before the table properties
       return `${block.slice(0, at)}<w:rPr>${out}</w:rPr>${block.slice(at)}`;
     };
     return xml.replace(/<w:style\b[\s\S]*?<\/w:style>/g, (block) => {
@@ -284,7 +288,7 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     xml = recolor(STYLES.test(name) ? fitStyles(xml) : fitText(xml)).replaceAll(KEEP, "");
     if (name === MAIN) {
       // the page colour: set it, or replace an existing one (usually white)
-      if (/<w:background\b/.test(xml)) xml = xml.replace(/(<w:background\b[^>]*?\bw:color=")[^"]*"/, `$1${hex(mapper.bg)}"`);
+      if (/<w:background\b/.test(xml)) xml = xml.replace(/<w:background\b[^>]*?(?:\/>|>[\s\S]*?<\/w:background>)/, `<w:background w:color="${hex(mapper.bg)}"/>`); // also in place of a gradient or a texture
       else xml = xml.replace(/(<w:document\b[^>]*>)/, `$1<w:background w:color="${hex(mapper.bg)}"/>`);
     }
     if (STYLES.test(name)) {

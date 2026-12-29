@@ -8,15 +8,18 @@ import { ConversionError } from "./errors.js";
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 /** Markdown inside one line: code, links, images, bold, italic, strike-through. */
-function inline(text) {
+function inline(text, refs = new Map()) {
   const keep = [];
   const hold = (html) => `\u0001${keep.push(html) - 1}\u0001`;
   const quoted = (v) => v.replace(/"/g, "&quot;"), URL = '((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:"[^"]*"|\'[^\']*\'))?';
   let s = text.replace(/(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (_, _q, code) => hold(`<code>${esc(/^ .* $/.test(code) && code.trim() ? code.slice(1, -1) : code)}</code>`)).replace(/\\([!-/:-@[-`{-~])/g, (_, c) => hold(esc(c)));
+  // [text][name] and [name], with the address given elsewhere: "[name]: https://..."
+  if (refs.size) s = s.replace(/(!?)\[([^\[\]]+)\](?:\[([^\[\]]*)\])?(?![(:])/g, (m, bang, label, name) => { const url = refs.get((name || label).trim().toLowerCase()); return url ? `${bang}[${label}](${url})` : m; });
   s = esc(s)
     .replace(new RegExp(`!\\[([^\\]]*)\\]\\(${URL}\\)`, "g"), (_, alt, url) => hold(`<img alt="${quoted(alt)}" src="${url.replace(/"/g, "%22")}"/>`))
     .replace(new RegExp(`\\[([^\\]]+)\\]\\(${URL}\\)`, "g"), (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? hold(`<a href="${url.replace(/"/g, "%22")}">`) + label + hold("</a>") : label))
     .replace(/&lt;(https?:\/\/(?:[^\s&]|&amp;)+)&gt;/g, (_, url) => hold(`<a href="${url}">${url}</a>`))
+    .replace(/\*\*\*(?=\S)([^*]*?\S)\*\*\*/g, "<strong><em>$1</em></strong>")
     .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "<strong>$2</strong>")
     .replace(/(^|[^\w*])(\*|_)(?=\S)([^*_]*?\S)\2(?![\w*])/g, "$1<em>$3</em>")
     .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>");
@@ -28,9 +31,20 @@ function inline(text) {
 /** Columns of white space at the start of a line (a tab goes to the next multiple of four). */
 const indentOf = (line) => { let n = 0; for (const c of line) { if (c === " ") n++; else if (c === "\t") n += 4 - (n % 4); else break; } return n; };
 
+/** Cells of a table row, without the outer bars. */
+const parts = (l) => l.trim().replace(/^\||(?<!\\)\|$/g, "").split(/(?<!\\)\|/);
 /** A small Markdown reader: headings, paragraphs, lists, quotes, code blocks, tables, rules. */
-export function markdownToHtml(md) {
-  const lines = md.replace(/\r\n?|[\u2028\u2029]/g, "\n").split("\n"), out = [];
+export function markdownToHtml(md, refs = new Map()) {
+  const out = [];
+  let code = null; // definitions inside a code block are code
+  const lines = md.replace(/\r\n?|[\u2028\u2029]/g, "\n").split("\n").filter((l) => {
+    const fence = /^\s*(`{3,}|~{3,})/.exec(l)?.[1];
+    if (fence && !code) code = fence; else if (fence && fence[0] === code[0] && fence.length >= code.length) code = null;
+    const d = code ? null : /^ {0,3}\[(?!\^)([^\[\]]+)\]:\s+<?([^\s<>]+)>?(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*$/.exec(l);
+    if (d && !refs.has(d[1].trim().toLowerCase())) refs.set(d[1].trim().toLowerCase(), d[2]);
+    return !d;
+  });
+  const line1 = (t) => inline(t, refs);
   let i = 0;
   const list = (indent) => { // consecutive items of one list, nested ones by indentation
     const ordered = /^\s*\d+[.)]\s/.test(lines[i]);
@@ -42,9 +56,9 @@ export function markdownToHtml(md) {
       if (deep <= indent + 1 && /^\s*\d/.test(lines[i]) !== ordered) break; // another kind of list starts
       if (deep > indent + 1) { html = html.replace(/<\/li>$/, "") + list(deep) + "</li>"; continue; }
       const item = m[2] ?? "", task = /^\[([ xX])\]\s+(.*)$/.exec(item);
-      html += `<li>${task ? (task[1] === " " ? "\u2610 " : "\u2611 ") + inline(task[2]) : inline(item)}`;
+      html += `<li>${task ? (task[1] === " " ? "\u2610 " : "\u2611 ") + line1(task[2]) : line1(item)}`;
       i++;
-      while (i < lines.length && lines[i].trim() && !/^\s*(?:[-*+]|\d+[.)])\s/.test(lines[i]) && /^\s+/.test(lines[i])) html += " " + inline(lines[i++].trim());
+      while (i < lines.length && lines[i].trim() && !/^\s*(?:[-*+]|\d+[.)])\s/.test(lines[i]) && /^\s+/.test(lines[i])) html += " " + line1(lines[i++].trim());
       html += "</li>";
     }
     return html + (ordered ? "</ol>" : "</ul>");
@@ -58,7 +72,7 @@ export function markdownToHtml(md) {
       for (i++; i < lines.length && !close.test(lines[i]); i++) code.push(lines[i]);
       i++;
       out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
-    } else if ((m = /^\s{0,3}(#{1,6})(?:\s+(.*))?$/.exec(line))) { out.push(`<h${m[1].length}>${inline((m[2] ?? "").trimEnd().replace(/(?:^|\s)#+$/, "").trim())}</h${m[1].length}>`); i++; }
+    } else if ((m = /^\s{0,3}(#{1,6})(?:\s+(.*))?$/.exec(line))) { out.push(`<h${m[1].length}>${line1((m[2] ?? "").trimEnd().replace(/(?:^|\s)#+$/, "").trim())}</h${m[1].length}>`); i++; }
     else if (indentOf(line) >= 4) { // code by indentation
       const code = [];
       for (; i < lines.length && (indentOf(lines[i]) >= 4 || !lines[i].trim()); i++) code.push(lines[i].replace(/^(?: {4}| {0,3}\t)/, ""));
@@ -68,17 +82,19 @@ export function markdownToHtml(md) {
     else if (/^\s*>/.test(line)) {
       const quote = [];
       for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ""));
-      out.push(`<blockquote>${markdownToHtml(quote.join("\n"))}</blockquote>`);
+      // a paragraph in it can go on without the sign
+      if (quote.at(-1).trim() && !/^\s*(?:[#>|`~]|[-*+]\s|\d+[.)]\s)/.test(quote.at(-1))) while (i < lines.length && lines[i].trim() && !/^\s*(?:[#>|`~<]|[-*_+]{1,3}(?:\s|$)|\d+[.)]\s)/.test(lines[i])) quote.push(lines[i++]);
+      out.push(`<blockquote>${markdownToHtml(quote.join("\n"), refs)}</blockquote>`);
     } else if (/^\s*(?:[-*+]|\d+[.)])\s/.test(line)) out.push(list(indentOf(line)));
-    else if (line.includes("|") && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1] ?? "")) {
-      const cells = (l) => l.trim().replace(/^\||(?<!\\)\|$/g, "").split(/(?<!\\)\|/).map((c) => inline(c.trim().replace(/\\\|/g, "|")));
+    else if (line.includes("|") && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1] ?? "") && parts(line).length === parts(lines[i + 1]).length) {
+      const cells = (l) => parts(l).map((c) => line1(c.trim().replace(/\\\|/g, "|")));
       let html = `<table><thead><tr>${cells(line).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
       for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) html += `<tr>${cells(lines[i]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
       out.push(html + "</tbody></table>");
-    } else if (/^(=+|-+)\s*$/.test(lines[i + 1] ?? "") && line.trim()) { const h = lines[i + 1][0] === "=" ? 1 : 2; out.push(`<h${h}>${inline(line.trim())}</h${h}>`); i += 2; }
+    } else if (/^(=+|-+)\s*$/.test(lines[i + 1] ?? "") && line.trim()) { const h = lines[i + 1][0] === "=" ? 1 : 2; out.push(`<h${h}>${line1(line.trim())}</h${h}>`); i += 2; }
     else {
       const para = [];
-      do para.push(inline(lines[i].trim().replace(/\\$/, "")) + (/ {2,}$|\\$/.test(lines[i]) ? "<br/>" : "")); while (++i < lines.length && lines[i].trim() && !/^\s{0,3}(#{1,6}\s|>|```|~~~|(?:[-*+]|\d+[.)])\s)/.test(lines[i]));
+      do para.push(line1(lines[i].trim().replace(/\\$/, "")) + (/ {2,}$|\\$/.test(lines[i]) ? "<br/>" : "")); while (++i < lines.length && lines[i].trim() && !/^\s{0,3}(#{1,6}\s|>|```|~~~|(?:[-*+]|\d+[.)])\s)/.test(lines[i]));
       out.push(`<p>${para.join("\n")}</p>`);
     }
   }

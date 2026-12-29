@@ -6,6 +6,7 @@ import { drawingRecolorer, lightness, officeColors, parseTheme, tinted } from ".
 import { htmlRecolorer } from "./css.js";
 import { recolorMedia } from "./media.js";
 import { withoutPrefix } from "./xml.js";
+import { writeTableStyles } from "./tables.js";
 
 // the classic 56-colour palette (indexes 8-63; 0-7 repeat the first eight)
 const PALETTE = "000000 FFFFFF FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF 800000 008000 000080 808000 800080 008080 C0C0C0 808080 9999FF 993366 FFFFCC CCFFFF 660066 FF8080 0066CC CCCCFF 000080 FF00FF FFFF00 00FFFF 800080 800000 008080 0000FF 00CCFF CCFFFF CCFFCC FFFF99 99CCFF FF99CC CC99FF FFCC99 3366FF 33CCCC 99CC00 FFCC00 FF9900 FF6600 666699 969696 003366 339966 003300 333300 993300 993366 333399 333333".split(" ");
@@ -71,6 +72,7 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     const rels = read("xl/_rels/workbook.xml.rels") || '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
     files["xl/_rels/workbook.xml.rels"] = enc.encode(rels.replace("</Relationships>", rel + "</Relationships>"));
   }
+  writeTableStyles({ files, read, enc, colors, resolve });
   /** One conditional format: its text has to be readable on its fill. */
   const format = (d) => {
     const fill = /<fill>[\s\S]*?<\/fill>/.exec(d)?.[0], font = /<font\b[^>]*?(?:\/>|>[\s\S]*?<\/font>)/.exec(d)?.[0], tag = fill && !/<gradientFill\b/.test(fill) && (/<bgColor\b[^>]*\/>/.exec(fill)?.[0] ?? /<fgColor\b[^>]*\/>/.exec(fill)?.[0]);
@@ -93,6 +95,7 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     // the colour text stands on: a gradient or a pattern counts as the mean of its colours
     const meanOf = (f) => { const c = [...f.matchAll(/\brgb="FF(\w{6})"/g)].map((m) => rgbOf(m[1])); return c.length ? hex6([0, 1, 2].map((i) => c.reduce((a, q) => a + q[i], 0) / c.length)) : null; };
     const newFills = fills.map((f) => recolorFill(f)), solid = newFills.map((f) => (/patternType="solid"/.test(f) ? /<fgColor rgb="FF(\w{6})"/.exec(f)?.[1] ?? null : meanOf(f)));
+    const origFill = fills.map((f) => { const el = /patternType="solid"/.test(f) && /<fgColor\b[^>]*\/>/.exec(f)?.[0]; return el ? resolve(el) : null; });
     // fills 0 and 1 are reserved ("none" and "gray125"): the background is a new one
     const bgFill = newFills.push(`<fill><patternFill patternType="solid"><fgColor rgb="FF${bg}"/><bgColor indexed="64"/></patternFill></fill>`) - 1;
     solid.push(bg);
@@ -106,6 +109,7 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
       const id = (k) => Number(new RegExp(`\\b${k}="(\\d+)"`).exec(xf)?.[1] ?? 0);
       const set = (k, v) => { xf = new RegExp(`\\b${k}="`).test(xf) ? xf.replace(new RegExp(`\\b${k}="[^"]*"`), `${k}="${v}"`) : xf.replace(/<xf\b/, `<xf ${k}="${v}"`); };
       let font = id("fontId"), fill = id("fillId");
+      const own = origFill[fill] ?? null; // what the author chose
       const none = !fills[fill] || !/patternType="(?!none)/.test(fills[fill]) && !/<gradientFill\b/.test(fills[fill]);
       if (none) { fill = bgFill; set("fillId", fill); }
       else if (fill === 1 && /patternType="gray125"/.test(fills[1])) { // Excel draws fill 1 in its own colours, whatever is written there
@@ -116,8 +120,8 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
       set("applyFill", 1); set("applyFont", 1);
       const back = solid[fill], c = newColor[font];
       if (back && c && contrast(rgbOf(c), rgbOf(back)) < 4.5) {
-        const key = font + "|" + back;
-        if (!pairs.has(key)) { const col = ink(origFont[font], null, back); pairs.set(key, newFonts.push(withColor(fonts[font], col)) - 1); newColor.push(col); }
+        const key = font + "|" + own + "|" + back;
+        if (!pairs.has(key)) { const col = ink(origFont[font], own, back); pairs.set(key, newFonts.push(withColor(fonts[font], col)) - 1); newColor.push(col); }
         font = pairs.get(key);
       }
       set("fontId", font);
