@@ -1,7 +1,10 @@
+/** Bangla digits as typed on phones -> 0-9 */
+export const latinDigits = (s: string) => s.replace(/[০-৯]/g, (d) => String(d.charCodeAt(0) - 0x09e6));
+
 /** "1-5, 10, 20-" -> page numbers within 1..count, or null when the text is not a page list. */
 export function parsePages(text: string, count: number): number[] | null {
-  // Bangla digits, dashes and commas as typed on phones
-  const s = text.replace(/[০-৯]/g, (d) => String(d.charCodeAt(0) - 0x09e6)).replace(/[–—]/g, "-").replace(/[;،।]/g, ",").trim();
+  // digits, dashes and commas as typed on phones
+  const s = latinDigits(text).replace(/[–—]/g, "-").replace(/[;،।]/g, ",").trim();
   if (!s) return null;
   const pages = new Set<number>();
   for (const part of s.split(/,|\s+(?=\d)(?<!-\s*)/).map((p) => p.replace(/\s+/g, "")).filter(Boolean)) {

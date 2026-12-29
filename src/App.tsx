@@ -3,9 +3,9 @@ import { zip } from "fflate";
 import { ConvertClient, RenderClient } from "./lib/workers";
 import { OcrClient } from "./lib/ocr";
 import { largeFileLimit } from "./lib/device";
-import { download, fmtSize, isSupported, kindOf, MIME, newId, OTHER_PICTURE, outName, toPng, type Job } from "./lib/jobs";
+import { absentPages, isOtherPicture, download, extensionOf, fmtSize, isSupported, kindOf, MIME, newId, OTHER_PICTURE, outName, toPng, type Job } from "./lib/jobs";
 import { lookKey, optionsFor, resultKey, usesMemorySaver, useSettings, type Settings } from "./lib/settings";
-import { deleteAll, deleteJob, loadJobs, saveJob } from "./lib/store";
+import { deleteAll, deleteJob, loadJobs, onNews, saveJob, tellTabs } from "./lib/store";
 import { DropZone } from "./components/DropZone";
 import { FileRow } from "./components/FileRow";
 import { Icon } from "./components/Icon";
@@ -37,9 +37,11 @@ const zipAsync = (files: Record<string, Uint8Array>) =>
 const reduceMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [settings, setSettings] = useSettings();
+  const [settings, setSettings, adoptSettings] = useSettings();
   const [newPassword, setNewPassword] = useState(""); // for the dark PDFs; only in memory
-  const [passwordRev, setPasswordRev] = useState(0); // counts changes, so that keys never hold the password
+  // changes with every new password, so that keys never hold the password; not from 0, since results of an
+  // earlier visit are kept with their keys
+  const [passwordRev, setPasswordRev] = useState(() => Date.now());
   const [selected, setSelected] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -50,10 +52,13 @@ export default function App() {
   const [finishedAway, setFinishedAway] = useState(false); // a run ended while the tab was in the background
   const [renderGen, setRenderGen] = useState(0); // bumps when the preview worker restarted after a crash
   const [appUpdate, setAppUpdate] = useState<ServiceWorker | null>(null); // a new version is ready (see main.tsx)
+  const [replaced, setReplaced] = useState(false); // the new version was started in another tab: a reload is all it takes
   useEffect(() => {
     const on = (e: Event) => setAppUpdate((e as CustomEvent<ServiceWorker>).detail);
+    const swapped = () => { if (leaving.current || !jobsRef.current.length) { leaving.current = true; location.reload(); } else setReplaced(true); };
     window.addEventListener("app-update", on);
-    return () => window.removeEventListener("app-update", on);
+    window.addEventListener("app-replaced", swapped);
+    return () => { window.removeEventListener("app-update", on); window.removeEventListener("app-replaced", swapped); };
   }, []);
   const convert = useRef<ConvertClient>(null as unknown as ConvertClient);
   const render = useRef<RenderClient | null>(null);
@@ -66,10 +71,10 @@ export default function App() {
   if (!ocr.current) ocr.current = new OcrClient();
   const jobsRef = useRef(jobs);
   jobsRef.current = jobs;
-  const [autoRun, setAutoRun] = useState<string | null>(null); // job to convert as soon as possible
+  const [autoRun, setAutoRun] = useState<string[]>([]); // jobs to convert as soon as possible
   // the running batch: files finished in it and the settings it uses (for "converting 2 of 3")
   const [runDone, setRunDone] = useState(0);
-  const runSettings = useRef<{ settings: Settings; passwordRev: number; only?: string; tried: Set<string> } | null>(null);
+  const runSettings = useRef<{ settings: Settings; passwordRev: number; only?: string[]; tried: Set<string> } | null>(null);
 
   /** Settings fingerprint of a job: a finished job is outdated when this changes. */
   const jobKey = (j: Job, s = settings, rev = passwordRev) => resultKey(s, j, rev);
@@ -80,17 +85,18 @@ export default function App() {
 
   // ---- files and results kept across reloads ----
   const storeOff = useRef(false); // storage is full or unavailable: stop trying
+  const emptied = useRef(0); // how often the storage was emptied or a file taken out of it: what was being written then is gone, too
   const store = (id: string) => {
     if (!latest.current.settings.remember || storeOff.current) return;
     // after the state update that this call follows
     setTimeout(async () => {
-      const j = jobsRef.current.find((x) => x.id === id);
+      const j = jobsRef.current.find((x) => x.id === id), round = emptied.current;
       if (!j) return;
       try {
         await saveJob(j);
         const now = jobsRef.current.find((x) => x.id === id);
         if (!now) await deleteJob(id); // removed meanwhile
-        else if (now.result && now.result === j.result && !j.password) update(id, { stored: true });
+        else if (now.result && now.result === j.result && !j.password && round === emptied.current) update(id, { stored: true });
       } catch {
         if (storeOff.current) return;
         storeOff.current = true;
@@ -99,29 +105,53 @@ export default function App() {
     });
   };
   const loaded = useRef(false);
+  const listLoaded = useRef<Promise<void> | null>(null); // files that are opened with the app wait for the stored list
   useEffect(() => {
     if (loaded.current || !latest.current.settings.remember) return;
     loaded.current = true;
-    loadJobs().then((old) => {
+    listLoaded.current = loadJobs().then((old) => {
       if (!old.length) return;
       setJobs((js) => [...old.filter((o) => !js.some((j) => j.id === o.id)), ...js]);
-      setSelected((s) => s ?? old[0].id);
+      // a file that made the browser give up while it was being opened is not opened again by itself
+      let trouble: string | null = null;
+      try { trouble = sessionStorage.getItem("opening"); sessionStorage.removeItem("opening"); } catch { /* no storage */ }
+      setSelected((s) => s ?? old.find((o) => o.id !== trouble)?.id ?? null);
     }).catch(() => { /* private window or no storage */ });
   }, []);
+  // a page that is left or reloaded did not make the browser give up (see above)
+  useEffect(() => {
+    const on = () => { try { sessionStorage.removeItem("opening"); } catch { /* no storage */ } };
+    window.addEventListener("pagehide", on);
+    return () => window.removeEventListener("pagehide", on);
+  }, []);
+  // the list is shared with other tabs of the app
+  useEffect(() => onNews((news) => {
+    if ("remember" in news) {
+      adoptSettings({ remember: news.remember });
+      latest.current.settings = { ...latest.current.settings, remember: news.remember };
+      if (news.remember) for (const j of jobsRef.current) store(j.id);
+    }
+    if ("removed" in news || "cleared" in news || !news.remember) emptied.current++;
+    if ("removed" in news || "cleared" in news || !news.remember) setJobs((js) => js.map((j) => (!("removed" in news) || j.id === news.removed ? { ...j, stored: false } : j)));
+  }), []);
   const setSetting = (patch: Partial<Settings>) => {
+    const switched = patch.remember !== undefined && patch.remember !== latest.current.settings.remember;
     setSettings(patch);
-    if (patch.remember === false) { void deleteAll().catch(() => {}); setJobs((js) => js.map((j) => ({ ...j, stored: false }))); }
-    if (patch.remember === true) { latest.current.settings = { ...latest.current.settings, remember: true }; for (const j of jobsRef.current) store(j.id); }
+    if (switched) tellTabs({ remember: patch.remember! });
+    if (patch.remember === false) { emptied.current++; void deleteAll().catch(() => {}); setJobs((js) => js.map((j) => ({ ...j, stored: false }))); }
+    if (switched && patch.remember) { latest.current.settings = { ...latest.current.settings, remember: true }; for (const j of jobsRef.current) store(j.id); }
   };
 
-  const addFiles = useCallback(async (given: File[]) => {
+  /** opened: files that were opened with the app or shared with it: the first one is shown, also when it is in the list already. */
+  const addFiles = useCallback(async (given: File[], opened = false) => {
     if (!given.length) return; // e.g. a drop of text or of an empty folder
+    if (opened) await listLoaded.current;
     const accepted: Job[] = [];
     const rejected: string[] = [];
     // pictures the engine cannot read (WebP, AVIF, GIF, BMP, HEIC) are decoded by the browser, if it can
     const files: File[] = [];
     for (const f of given) {
-      if (!OTHER_PICTURE.test(f.name)) { files.push(f); continue; }
+      if (!OTHER_PICTURE.test(f.name) && !(await isOtherPicture(f))) { files.push(f); continue; }
       try { files.push(await toPng(f)); }
       catch { rejected.push(`${f.name}: this browser cannot open this kind of picture${/\.hei[cf]$/i.test(f.name) ? " (HEIC opens in Safari; elsewhere, save it as JPG first)" : ""}.`); }
     }
@@ -136,9 +166,9 @@ export default function App() {
     if (accepted.length) {
       convert.current.warmUp();
       setJobs((js) => [...js, ...accepted]);
-      setSelected((s) => s ?? accepted[0].id);
+      setSelected((s) => (opened ? accepted[0].id : s ?? accepted[0].id));
       for (const j of accepted) store(j.id);
-    }
+    } else if (opened) { const there = jobsRef.current.find((j) => files.some((f) => same(j.file, f))); if (there) setSelected(there.id); }
   }, []);
 
   // Files dropped anywhere on the page are added (instead of the browser opening them and leaving the app).
@@ -178,15 +208,17 @@ export default function App() {
           const cache = await caches.open("darkpdf-shared"), files: File[] = [];
           for (const key of await cache.keys()) {
             const res = await cache.match(key);
-            if (res) files.push(new File([await res.blob()], decodeURIComponent(res.headers.get("X-Name") ?? "shared"), { type: res.headers.get("Content-Type") ?? "" }));
+            if (!res) continue;
+            const name = decodeURIComponent(res.headers.get("X-Name") ?? "shared"), type = res.headers.get("Content-Type") ?? "", ext = isSupported(name) ? "" : extensionOf(type); // some apps share files without one
+            files.push(new File([await res.blob()], name + ext, { type }));
           }
           await caches.delete("darkpdf-shared");
-          void addFiles(files);
+          void addFiles(files, true);
         } catch { /* nothing shared */ }
       })();
     }
     const lq = (window as unknown as { launchQueue?: { setConsumer: (f: (p: { files?: { getFile: () => Promise<File> }[] }) => void) => void } }).launchQueue;
-    lq?.setConsumer(async (params) => { if (params.files?.length) addFiles(await Promise.all(params.files.map((h) => h.getFile()))); });
+    lq?.setConsumer(async (params) => { if (params.files?.length) addFiles(await Promise.all(params.files.map((h) => h.getFile())), true); });
   }, [addFiles]);
 
   /** Adds searchable text to the scanned pages; without it the converted file is still good. */
@@ -194,15 +226,22 @@ export default function App() {
     const pages = report.unsearchable!, t0 = Date.now(), images = new RenderClient(), key = "ocr:" + j.id;
     try {
       const { pageCount } = await images.open(key, () => j.file.arrayBuffer(), j.password);
+      if (cancelRequested.current) throw Object.assign(new Error("Conversion cancelled."), { code: "cancelled" }); // pressed while the file was opened
       if (!pageCount) return output;
       // about 300 dpi for A4, enough for small print
-      const layers = await ocr.current.run(pages, language, async (p) => (await images.render(key, p - 1, 2400)).png,
+      const layers = await ocr.current.run(pages, language, async (p) => (await images.open(key, () => j.file.arrayBuffer(), j.password), await images.render(key, p - 1, 2400, j.pageEdits?.[p]?.rotate)).png,
         (done) => update(j.id, { progress: { page: done + 1 > pages.length ? pages.length : done + 1, total: pages.length, stage: "Reading text on page" } }));
-      if (!layers.length) { report.warnings.push("No readable text was found on the scanned pages."); return output; }
-      return await convert.current.addText(j.id, output.slice(0), layers, options);
+      report.ocrFailed = ocr.current.failed > 0;
+      if (ocr.current.failed) report.warnings.push(`${ocr.current.failed} of ${pages.length} scanned pages could not be read, so they are not searchable.`);
+      if (!layers.length) { if (!ocr.current.failed) report.warnings.push("No readable text was found on the scanned pages."); return output; }
+      // the converted file has no removed pages: later pages have moved up
+      const removed = absentPages(j.pageEdits, report);
+      const placed = layers.map((l) => ({ ...l, page: l.page - removed.filter((n) => n < l.page).length }));
+      return await convert.current.addText(j.id, output.slice(0), placed, options);
     } catch (e) {
       const err = e as Error & { code?: string };
       if (err.code === "cancelled") throw e;
+      report.ocrFailed = true;
       report.warnings.push(`The scanned pages are not searchable. ${err.message}`);
       return output;
     } finally { images.dispose(); report.ms += Date.now() - t0; }
@@ -212,14 +251,15 @@ export default function App() {
    * Converts every job that needs it, one at a time. Settings are fixed when the run starts;
    * files added (or unlocked) during the run are picked up, removed files are skipped.
    */
-  const runQueue = async (only?: string) => {
+  const runQueue = async (only?: string[]) => {
     if (running.current) return;
     const { settings: runSettingsNow, newPassword: runPassword, passwordRev: runRev } = latest.current;
-    if (runSettingsNow.passwordMode === "new" && jobsRef.current.some((j) => kindOf(j.file) === "pdf")) {
-      const problem = !runPassword ? "Enter the password for the dark PDF first, or choose None." : runPassword.includes(",") ? "The password for the dark PDF cannot contain a comma." : null;
-      if (problem) { setNotice(problem); return; }
-    }
+    const problem = runSettingsNow.passwordMode !== "new" ? null : !runPassword ? "Enter the password for the dark PDF first, or choose None."
+      : runPassword.includes(",") ? "The password for the dark PDF cannot contain a comma." : null;
+    const blocked = (x: Job) => !!problem && kindOf(x.file) === "pdf"; // never saved without the password that was asked for
+    if (jobsRef.current.some((x) => (!only || only.includes(x.id)) && blocked(x) && needsWork(x, jobKey(x, runSettingsNow, runRev)))) { setNotice(problem); return; }
     running.current = true;
+    startedAt.current = Date.now();
     setBusy(true);
     cancelRequested.current = false;
     const tried = new Set<string>();
@@ -229,12 +269,12 @@ export default function App() {
       while (!cancelRequested.current) {
         // a job is tried once per run and settings (a newly entered password counts as new settings)
         const attempt = (x: Job) => `${x.id}|${jobKey(x, runSettingsNow, runRev)}|${x.password ?? ""}`;
-        const j = jobsRef.current.find((x) => (!only || x.id === only) && needsWork(x, jobKey(x, runSettingsNow, runRev)) && !tried.has(attempt(x)));
+        const j = jobsRef.current.find((x) => (!only || only.includes(x.id)) && !blocked(x) && needsWork(x, jobKey(x, runSettingsNow, runRev)) && !tried.has(attempt(x)));
         if (!j) break;
         const key = jobKey(j, runSettingsNow, runRev);
         tried.add(attempt(j));
         runSettings.current.tried.add(j.id);
-        setAutoRun((a) => (a === j.id ? null : a)); // picked up by this run: no second run for it
+        setAutoRun((a) => (a.includes(j.id) ? a.filter((id) => id !== j.id) : a)); // picked up by this run: no second run for it
         // a cancelled job goes back to its previous state (a converted file keeps its last result, a
         // failed one its error)
         const restore = { status: j.status, error: j.error, progress: undefined };
@@ -246,7 +286,7 @@ export default function App() {
           const { kind, output, report } = await convert.current.convert(j.id, bytes, options, (p) => update(j.id, { progress: p }));
           const data = runSettingsNow.ocr !== "off" && report.unsearchable?.length && !cancelRequested.current ? await recognise(j, output, report, options, runSettingsNow.ocr) : output;
           if (cancelRequested.current) { update(j.id, restore); break; }
-          update(j.id, { status: "done", result: { kind, output: new Blob([data]), report }, resultKey: key, progress: undefined, downloaded: false, stored: false });
+          update(j.id, { status: "done", result: { kind, output: new Blob([data]), report }, resultKey: key, resultAt: Date.now(), progress: undefined, downloaded: false, stored: false });
           store(j.id);
           setAnnounce(`${j.file.name} converted.`);
         } catch (e) {
@@ -265,14 +305,20 @@ export default function App() {
   };
 
   // after a password is entered, convert that file right away
-  useEffect(() => { if (autoRun && !busy) { setAutoRun(null); void runQueue(autoRun); } });
+  useEffect(() => { if (autoRun.length && !busy && !merging) { setAutoRun([]); void runQueue(autoRun); } });
 
-  const cancel = () => { cancelRequested.current = true; ocr.current.cancel(); convert.current.cancel(); };
+  const startedAt = useRef(0), cancelledAt = useRef(0);
+  const cancel = () => {
+    if (Date.now() - startedAt.current < 500) return; // the second click of a double click on Convert, which was in this place
+    setAutoRun([]);
+    cancelledAt.current = Date.now();
+    cancelRequested.current = true; ocr.current.cancel(); convert.current.cancel();
+  };
   const remove = (id: string) => {
     const i = jobs.findIndex((j) => j.id === id);
     const rest = jobs.filter((j) => j.id !== id);
     setJobs((js) => js.filter((j) => j.id !== id));
-    void deleteJob(id).catch(() => {});
+    void deleteJob(id).catch(() => {}); tellTabs({ removed: id });
     // keep a file selected: the next one, else the previous one
     setSelected((s) => (s === id ? (rest[Math.min(i, rest.length - 1)]?.id ?? null) : s));
   };
@@ -282,6 +328,8 @@ export default function App() {
     download(j.result.output, outName(j.file, j.result.kind, j.result.report.light), MIME[j.result.kind]);
     update(j.id, { downloaded: true }); store(j.id);
   };
+  /** What the files are, for the name of a file made of them. */
+  const tone = (list: Job[]) => { const light = list.filter((j) => j.result?.report.light).length; return !light ? "dark" : light === list.length ? "light" : "converted"; };
   /** ZIP of the up-to-date results (built in a worker by fflate, so the page stays responsive). */
   const downloadAll = async () => {
     const done = jobs.filter(current);
@@ -292,16 +340,17 @@ export default function App() {
     try {
       const data: Record<string, Uint8Array> = {};
       for (const [name, blob] of Object.entries(files)) data[name] = new Uint8Array(await blob.arrayBuffer());
-      download(await zipAsync(data), "dark-documents.zip", "application/zip");
+      download(await zipAsync(data), `${tone(done)}-documents.zip`, "application/zip");
       const ids = new Set(done.map((j) => j.id));
       setJobs((js) => js.map((j) => (ids.has(j.id) ? { ...j, downloaded: true } : j)));
+      for (const id of ids) store(id);
     } catch { setNotice("The ZIP file could not be created. Download the files one by one."); }
     finally { setZipping(false); }
   };
   const clearAll = () => {
     if (jobs.some((j) => j.result && !j.downloaded) && !window.confirm("Remove all files? Converted files that were not downloaded will be lost.")) return;
     setJobs([]); setSelected(null); setNotice(null);
-    void deleteAll().catch(() => {});
+    void deleteAll().catch(() => {}); tellTabs({ cleared: true });
   };
 
   const pendingCount = jobs.filter((j) => needsWork(j, jobKey(j))).length;
@@ -311,32 +360,43 @@ export default function App() {
   const mergeCount = jobs.filter(mergeable).length;
   /** The converted PDFs and pictures as one PDF, in the order of the list. */
   const mergeAll = async () => {
-    const list = jobs.filter(mergeable);
-    setMerging(true);
+    if (running.current) return;
+    const wanted = settings.passwordMode === "new" ? newPassword : undefined;
+    if (wanted === "" || wanted?.includes(",")) { setNotice(wanted ? "The password for the dark PDF cannot contain a comma." : "Enter the password for the dark PDF first, or choose None."); return; }
+    const list = jobs.filter(mergeable), passwords = new Set<string>();
+    running.current = true; // the converter does one thing at a time
+    cancelRequested.current = false;
+    setMerging(true); setNotice(null);
     try {
       const parts = await Promise.all(list.map(async (j) => ({ bytes: await j.result!.output.arrayBuffer(), kind: j.result!.kind as "pdf" | "png" | "jpg", name: j.file.name, password: optionsFor(settings, j, newPassword).outputPassword })));
-      const out = await convert.current.merge(`merge-${Date.now()}`, parts, { compress: settings.compress, outputPassword: settings.passwordMode === "new" ? newPassword : undefined }, () => {});
-      download(new Uint8Array(out), "merged-dark.pdf", "application/pdf");
+      if (cancelRequested.current) return;
+      for (const p of parts) if (p.password) passwords.add(p.password);
+      // one password for all protected files: the merged PDF gets it, too
+      const out = await convert.current.merge(`merge-${Date.now()}`, parts, { compress: settings.compress, outputPassword: wanted ?? (passwords.size === 1 ? [...passwords][0] : undefined) }, () => {});
+      if (cancelRequested.current) return;
+      download(new Uint8Array(out), `merged-${tone(list)}.pdf`, "application/pdf");
       const skipped = doneCount - list.length;
-      setNotice(skipped ? `${skipped} converted ${skipped === 1 ? "file is" : "files are"} not in the merged PDF: only PDFs and pictures can be merged.` : null);
-    } catch (e) { setNotice((e as Error).message || "The files could not be merged."); }
-    finally { setMerging(false); }
+      const notes = [skipped ? `${skipped} converted ${skipped === 1 ? "file is" : "files are"} not in the merged PDF: only PDFs and pictures can be merged.` : "",
+        passwords.size > 1 ? "The files have different passwords, so the merged PDF has none." : ""].filter(Boolean);
+      setNotice(notes.length ? notes.join(" ") : null);
+    } catch (e) { if ((e as { code?: string }).code !== "cancelled") setNotice((e as Error).message || "The files could not be merged."); }
+    finally { running.current = false; setMerging(false); }
   };
   const outdatedCount = jobs.filter((j) => j.status === "done" && !current(j)).length;
   const unsaved = jobs.some((j) => j.result && !j.downloaded && !j.stored); // lost when the page is left
   const runningJob = jobs.find((j) => j.status === "converting") ?? null;
   // files of this batch: the finished ones, the one converting and those still waiting for it
   const rs = runSettings.current;
-  const runWaiting = rs ? jobs.filter((j) => (!rs.only || j.id === rs.only) && !rs.tried.has(j.id) && needsWork(j, jobKey(j, rs.settings, rs.passwordRev))).length : 0;
+  const runWaiting = rs ? jobs.filter((j) => (!rs.only || rs.only.includes(j.id)) && !rs.tried.has(j.id) && needsWork(j, jobKey(j, rs.settings, rs.passwordRev))).length : 0;
   const runPct = runningJob?.progress?.total ? Math.max(0, Math.round(((runningJob.progress.page - 1) / runningJob.progress.total) * 100)) : 0;
 
   // leaving the page during a conversion, or with results that were never saved, loses them
   useEffect(() => {
-    if (!busy && !unsaved) return;
+    if (!busy && !merging && !unsaved) return;
     const onLeave = (e: BeforeUnloadEvent) => { if (leaving.current) return; e.preventDefault(); e.returnValue = ""; };
     window.addEventListener("beforeunload", onLeave);
     return () => window.removeEventListener("beforeunload", onLeave);
-  }, [busy, unsaved]);
+  }, [busy, merging, unsaved]);
   // progress in the tab title, for when the tab is in the background
   useEffect(() => {
     document.title = runningJob ? `${runPct}% · ${runningJob.file.name} — Dark PDF Converter` : finishedAway ? "✓ Finished — Dark PDF Converter" : "Dark PDF Converter";
@@ -352,15 +412,16 @@ export default function App() {
   const options = useMemo(() => (selectedJob ? optionsFor(settings, selectedJob, newPassword) : null), [settings, selectedJob, newPassword]);
 
   // the one thing to do next: convert, cancel, or save what is converted
-  const mainAction = busy ? (
+  const press = (act: () => void) => () => { if (Date.now() - cancelledAt.current >= 500) act(); }; // not the second click of a double click on Cancel, which was in this place
+  const mainAction = busy || merging ? (
     <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
   ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
     // everything is converted: the next step is to save it
-    <button onClick={() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll())} disabled={zipping} className="btn-primary flex-1">
+    <button onClick={press(() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll()))} disabled={zipping} className="btn-primary flex-1">
       <Icon name="download" className="size-4" /> {zipping ? "Zipping…" : doneCount === 1 ? "Download" : `Download all (ZIP, ${doneCount})`}
     </button>
   ) : (
-    <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
+    <button onClick={press(() => void runQueue())} disabled={pendingCount === 0} className="btn-primary flex-1">
       <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
         : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "Nothing to convert"}
     </button>
@@ -393,15 +454,15 @@ export default function App() {
         </div>
       </header>
 
-      {appUpdate && (
+      {(appUpdate || replaced) && (
         <div className="bg-amber-300/10 text-amber-200 text-sm" role="status">
           <div className="mx-auto max-w-[96rem] px-[max(1rem,env(safe-area-inset-left))] py-2 flex items-center gap-3">
             <p className="flex-1">A new version of Dark PDF Converter is ready.</p>
-            <button className="btn-ghost text-amber-200 font-medium" disabled={busy} title={busy ? "Available when the conversion has finished" : undefined}
-              onClick={() => { if (!unsaved || window.confirm("Reload now? Converted files that were not downloaded will be lost.")) { leaving.current = true; appUpdate.postMessage("skip-waiting"); } }}>
+            <button className="btn-ghost text-amber-200 font-medium" disabled={busy || merging} title={busy || merging ? "Available when the conversion has finished" : undefined}
+              onClick={() => { if (!unsaved || window.confirm("Reload now? Converted files that were not downloaded will be lost.")) { leaving.current = true; if (replaced || !appUpdate) location.reload(); else appUpdate.postMessage("skip-waiting"); } }}>
               Update
             </button>
-            <button className="btn-icon size-8" onClick={() => setAppUpdate(null)} aria-label="Later"><Icon name="x" className="size-4" /></button>
+            <button className="btn-icon size-8" onClick={() => { setAppUpdate(null); setReplaced(false); }} aria-label="Later"><Icon name="x" className="size-4" /></button>
           </div>
         </div>
       )}
@@ -439,20 +500,20 @@ export default function App() {
                           <Icon name="merge" className="size-3.5" /> {merging ? "Merging…" : `Merge (${mergeCount})`}
                         </button>
                       )}
-                      {!busy && <button onClick={clearAll} className="btn-ghost text-xs">Clear</button>}
+                      {!busy && !merging && <button onClick={clearAll} className="btn-ghost text-xs">Clear</button>}
                     </div>
                   </div>
                   {/* a long list scrolls by itself, so that the Convert button stays near */}
                   <ul className={`flex flex-col gap-0.5 p-2 ${jobs.length > 6 ? "max-h-[24rem] overflow-y-auto overscroll-contain" : ""}`}>
                     {jobs.map((j) => (
-                      <FileRow key={j.id} job={j} active={j.id === selected} outdated={j.status === "done" && j.resultKey !== jobKey(j)} large={j.file.size > largeFileLimit()} saver={kindOf(j.file) === "pdf" && usesMemorySaver(settings, j)}
+                      <FileRow key={j.id} job={j} active={j.id === selected} outdated={!!j.result && !current(j)} large={j.file.size > largeFileLimit()} saver={kindOf(j.file) === "pdf" && usesMemorySaver(settings, j)}
                         onSelect={() => {
                           setSelected(j.id);
                           // on narrow screens the preview sits below the file list: bring it into view
                           if (!window.matchMedia("(min-width: 768px)").matches) previewRef.current?.scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
                         }} onRemove={() => remove(j.id)} onDownloaded={() => { update(j.id, { downloaded: true }); store(j.id); }}
-                        onRetry={() => { update(j.id, { status: "queued", error: undefined, errorKey: undefined }); setAutoRun(j.id); }}
-                        onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun(j.id); }} />
+                        onRetry={() => { update(j.id, { status: "queued", error: undefined, errorKey: undefined }); setAutoRun((a) => [...a, j.id]); }}
+                        onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun((a) => [...a, j.id]); }} />
                     ))}
                   </ul>
                 </div>
@@ -500,7 +561,7 @@ export default function App() {
         </div>
       )}
 
-      <footer className={`md:hidden border-t border-line text-xs leading-relaxed text-zinc-500 px-[max(1rem,env(safe-area-inset-left))] pt-4 ${jobs.length > 0 ? "pb-24" : "pb-[max(1rem,env(safe-area-inset-bottom))]"}`}>
+      <footer className={`md:hidden border-t border-line text-xs leading-relaxed text-zinc-500 px-[max(1rem,env(safe-area-inset-left))] pt-4 ${jobs.length > 0 ? "pb-[calc(8.5rem+env(safe-area-inset-bottom))]" : "pb-[max(1rem,env(safe-area-inset-bottom))]"}`}>
         <p>{credits}</p>
       </footer>
     </div>

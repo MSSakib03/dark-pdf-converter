@@ -15,7 +15,7 @@ const starts = (b, ...v) => v.every((x, i) => b[i] === x);
 export function convertFile(mupdf, fflate, input, options) {
   // text files have no signature: the name decides
   const text = /\.(txt|text|md|markdown|html?|xhtml)$/i.exec(options.fileName ?? "")?.[1].toLowerCase();
-  if (text && !starts(input, 0x25, 0x50, 0x44, 0x46) && !starts(input, 0x50, 0x4b)) {
+  if (text && !starts(input, 0x25, 0x50, 0x44, 0x46) && !starts(input, 0x50, 0x4b, 0x03, 0x04)) {
     const t0 = Date.now(), { bytes, warnings } = convertText(input, /^(md|markdown)$/.test(text) ? "md" : /htm/.test(text) ? "html" : "txt", options);
     return { kind: "html", bytes, report: { ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings } };
   }

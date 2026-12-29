@@ -9,7 +9,7 @@
   --color-zinc-200: #e6e0d6;
   --color-zinc-300: #cfc8bc;
   --color-zinc-400: #a59e92;
-  --color-zinc-500: #7f786d;
+  --color-zinc-500: #948d81;
   --color-zinc-600: #5b554d;
   --color-amber-200: #f6d087;
   --color-amber-300: #efb64c;
@@ -27,6 +27,11 @@
      preview's two toolbars, its padding and the margin below (the toolbars were not counted before,
      so the bottom of the page or the page controls were cut off) */
   --fit-h: max(16rem, calc(100dvh - 17rem));
+  --zoom-h: max(20rem, calc(100dvh - 15rem));
+}
+/* beside the settings the page does not scroll: search, thumbnails and page tools take their height from the page */
+@media (min-width: 48rem) {
+  .page-card { --fit-h: max(16rem, calc(100dvh - 10.4rem - var(--bars))); --zoom-h: max(20rem, calc(100dvh - 8.4rem - var(--bars))); }
 }
 html, body { background: var(--color-desk); color: #ece7df; }
 body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Bengali", sans-serif; -webkit-tap-highlight-color: transparent; -webkit-font-smoothing: antialiased; }

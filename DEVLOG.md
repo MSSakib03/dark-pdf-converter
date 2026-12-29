@@ -487,7 +487,7 @@ Fixed:
 
 ## Handoff — how to continue
 
-Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 15 themes + custom, per-page
+Status: feature-complete v1 (digital PDF, scanned PDF, DOCX -> dark DOCX, 18 themes + custom, per-page
 Auto/Keep/Invert, preview, batch/ZIP, offline PWA). All code is in this repository; `main` is the deploy branch.
 
 Setup and checks:
@@ -504,7 +504,7 @@ node tools/e2e.mjs               # browser test against `npx vite preview` (need
 (the e2e test uses every PDF/DOCX there and previews the first PDF).
 
 Code map: engine `src/engine/` (pdf.js, docx.js, rewrite.js, tokenizer.js, color.js, images.js, scan.js,
-themes.js), workers `src/worker/`, UI `src/App.tsx` + `src/components/`, offline `public/sw.js`,
+themes.js), workers `src/worker/`, UI `src/App.tsx` + `src/components/`, offline `sw/sw.js`,
 deploy `.github/workflows/deploy.yml`, tools `tools/`.
 
 Possible next steps: transparency groups/blend modes in page content, Type3 glyph
@@ -533,3 +533,44 @@ memory reduction for very large scanned books on phones.
 - So helpers are used only from 12 threads and 8 GB up, never on touch devices, with the memory saver, when
   making a PDF light, or for files under 1 MB or over 300 MB. **Not measured on such a computer**: whether it
   is faster there is unknown. Everything else converts on one core exactly as before.
+
+## Fifth audit (2026-12-30)
+
+Six rounds over the whole code, each with a fresh look at the fixes of the rounds before. Issues found per round: 34,
+about 95, 34, 31, 18, 21. All were fixed except those under "Left open". The audit was closed by the owner after round 6;
+no round came back empty.
+
+**PDF**
+- Text is judged by what it really stands on: outlined letters, icons, white discs and panels on dark banners, forms that
+  paint with the caller's colours, marks and signs on bright panels. One colour of a chart stays one colour, whatever
+  the size of the bar.
+- Scans: text next to a large photo is no longer kept as a photo (up to half of such a page stayed bright: 16 of 18
+  combinations of size and spacing before, none now), and the black edges of photocopies become part of the page.
+- Annotations without an appearance, damaged files with missing pages (reported, and the preview, search and OCR text
+  stay on the right page), maps with many shapes (40,800 polygons: 25 s before, 6 s now).
+
+**Office files and web pages**
+- Slides, Word and Excel: text goes by the shape, photo, group, table style, layout or master it lies on; cover pages,
+  letterheads and side bars; slides that keep their background; slides of LibreOffice without a background; faint
+  pictures; text shadows and hidden fills of old files; Hancom workbooks; EMF/WMF pictures on white paper.
+- Web pages and e-books: text on a bright box that another rule of the style sheet gives, CSS variables, `@layer`.
+
+**App**
+- Failed text recognition can be tried again; files that are opened with or shared to the app are shown and not listed
+  twice; WebP and HEIC pictures under a .jpg name; tables in the PowerPoint preview; results of several tabs, stored
+  results, cancelling and previews that fail.
+
+**Checks:** type check, build, `tools/smoke.mjs` (with new checks for the above), 904 random texts in the Word theme (0
+unreadable, 125 on the version before), rendered before/after pictures in LibreOffice and MuPDF. In round 6, before its
+fixes: about 660 real Office files, 227 e-mail templates and 15 e-books. The app was run in a simulated browser.
+
+**Not checked:** the interface in a real browser or on a phone, Microsoft Office, Acrobat, `tools/e2e.mjs` and
+`tools/regress.mjs` with the owner's samples, links in the text preview on Safari, helper workers in a browser.
+
+**Left open**
+- Scatter plots made of thousands of overlapping marker forms: the picture is right, but the file grows (15,000 markers:
+  128 KB to 3.6 MB).
+- A bordered table inside a picture of a whole document page stays white.
+- Word: black text typed over a bright shape behind the text. Bootstrap 5 alerts reach a contrast of 3.2 to 4.3 only.
+- A 3 MB web page takes about 3 s (0.2 s before), because its style rules are now followed.
+- On purpose: white text on a white page of a PDF becomes visible.

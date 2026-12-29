@@ -10,7 +10,7 @@ import { printHtml, PRINT_CSS } from "../lib/print";
 const MAX = 25 * 1024 * 1024; // the page draws the whole document at once
 
 /** Word document drawn by docx-preview: close to Word, but not exact (fonts, page breaks). */
-export function DocxView({ job, renderer, options, optionsKey, current }: { job: Job; renderer: RenderClient; options: ConvertOptions; optionsKey: string; current: boolean }) {
+export function DocxView({ job, renderer, options, optionsKey, current, renderGen }: { job: Job; renderer: RenderClient; options: ConvertOptions; optionsKey: string; current: boolean; renderGen: number }) {
   const [side, setSide] = useState<"dark" | "original">("dark");
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const host = useRef<HTMLDivElement>(null);
@@ -18,6 +18,9 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
   const result = current ? job.result?.output : undefined;
   const opts = useRef(options);
   opts.current = options;
+  // when the preview worker is back after it could not be started: once more, unless this file was what ended it
+  const [again, setAgain] = useState(0), retry = useRef(false);
+  useEffect(() => { if (retry.current) { retry.current = false; setAgain((n) => n + 1); } }, [renderGen]);
 
   useEffect(() => {
     let alive = true, watch: ResizeObserver | null = null;
@@ -30,12 +33,13 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
       const { renderAsync } = await import("docx-preview");
       if (!alive) return;
       const body = document.createElement("div"), styles = document.createElement("div");
-      await renderAsync(data, body, styles, { inWrapper: false, renderAltChunks: false, renderComments: false, className: "docx" });
+      // pictures as data: addresses, which go away with the page (the library never frees blob: ones)
+      await renderAsync(data, body, styles, { inWrapper: false, renderAltChunks: false, renderComments: false, className: "docx", useBase64URL: true });
       if (!alive || !host.current) return;
-      const bg = side === "dark" ? (adjustTheme(opts.current.theme) as { bg: string }).bg : "#fff";
+      const { bg, text } = side === "dark" ? (adjustTheme(opts.current.theme) as { bg: string; text: string }) : { bg: "#fff", text: "#000" };
       const own = document.createElement("style");
       // the library does not draw the page colour
-      own.textContent = `:host{display:block;overflow:hidden} section.docx{background:${bg} !important;color:${side === "dark" ? opts.current.theme.text : "#000"};margin:0 auto 12px;box-shadow:0 2px 12px #0008;overflow:hidden}`;
+      own.textContent = `:host{display:block;overflow:hidden} section.docx{background:${bg} !important;color:${text};margin:0 auto 12px;box-shadow:0 2px 12px #0008;overflow:hidden}`;
       // a shadow root: the document's styles and the app's do not affect each other
       const root = host.current.shadowRoot ?? host.current.attachShadow({ mode: "open" });
       root.replaceChildren(styles, own, body);
@@ -58,9 +62,9 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
       watch = new ResizeObserver(fit); // also runs once now, when the host has been laid out
       watch.observe(host.current);
     };
-    run().catch(() => { if (alive) setState("error"); });
+    run().catch((e) => { if (alive) { retry.current = !(e as { fatal?: boolean }).fatal; setState("error"); } });
     return () => { alive = false; watch?.disconnect(); if (host.current) host.current.style.height = ""; };
-  }, [job.id, side, result, result ? "" : optionsKey, tooLarge, job.status === "converting"]);
+  }, [job.id, side, result, result ? "" : optionsKey, tooLarge, job.status === "converting", again]);
 
   return (
     <div className="card p-0 overflow-hidden">

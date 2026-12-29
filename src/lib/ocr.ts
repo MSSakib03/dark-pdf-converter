@@ -10,6 +10,8 @@ export class OcrClient {
   private workers: Tesseract[] = [];
   private stopped = false;
   private abort: (() => void) | null = null;
+  /** Pages of the last run that could not be read because of an error. */
+  failed = 0;
 
   /**
    * @param image the page as a picture (dark text on light paper reads best: the original page)
@@ -19,6 +21,8 @@ export class OcrClient {
     this.stopped = false;
     const cancelled = new Promise<never>((_, reject) => { this.abort = () => reject(Object.assign(new Error("Conversion cancelled."), { code: "cancelled" })); });
     cancelled.catch(() => {});
+    let started = false;
+    this.failed = 0;
     const work = (async () => {
       const { createWorker } = await import("tesseract.js");
       const base = new URL(`${import.meta.env.BASE_URL}ocr/${__OCR_VERSION__}`, location.href).href;
@@ -31,13 +35,16 @@ export class OcrClient {
         const w = await createWorker(language, 1, { workerPath: `${base}/worker.min.js`, corePath: base, langPath: base, workerBlobURL: false, cacheMethod: "none", errorHandler: () => {} });
         if (this.stopped) { void w.terminate(); return; }
         this.workers.push(w);
+        started = true;
         while (next < pages.length && !this.stopped) {
           const page = pages[next++];
-          const png = await image(page);
-          if (this.stopped) return;
-          const { data } = await w.recognize(new Blob([png], { type: "image/png" }), { pdfTextOnly: true }, { text: true, pdf: true });
-          // a plate without text gives random letters with a low confidence: better no text than wrong text
-          if (data.text.trim() && data.confidence >= 40 && data.pdf) layers.push({ page, pdf: new Uint8Array(data.pdf) });
+          try { // a page that fails does not cost the text of the others
+            const png = await image(page);
+            if (this.stopped) return;
+            const { data } = await w.recognize(new Blob([png], { type: "image/png" }), { pdfTextOnly: true }, { text: true, pdf: true });
+            // a plate without text gives random letters with a low confidence: better no text than wrong text
+            if (data.text.trim() && data.confidence >= 40 && data.pdf) layers.push({ page, pdf: new Uint8Array(data.pdf) });
+          } catch (e) { if (this.stopped) return; this.failed++; console.warn("Text recognition failed on page", page, e); }
           onProgress(++done);
         }
       }));
@@ -47,7 +54,7 @@ export class OcrClient {
     try { return await Promise.race([work, cancelled]); }
     catch (e) {
       if ((e as { code?: string }).code) throw e;
-      throw new Error("Text recognition could not be started. The first use needs an internet connection.");
+      throw new Error(started ? "Text recognition stopped unexpectedly." : "Text recognition could not be started. The first use needs an internet connection.");
     } finally { this.stop(); }
   }
 

@@ -95,6 +95,39 @@ function remapMesh(doc, sh, type, cs, color) {
   return doc.addStream(Uint8Array.from(out), d);
 }
 
+/**
+ * Colour of an axial or radial shading (types 2 and 3) at a point of its own space, as a function
+ * (x, y) -> rgb, or null where it paints nothing. Null for other types and for what cannot be evaluated.
+ */
+export function shadingColor(sh, cs) {
+  if (cs.unknown || cs.approx || cs.indexed || !(cs.n >= 1)) return null;
+  const type = sh.get("ShadingType").asNumber(), c = numbers(sh.get("Coords"));
+  if (!((type === 2 && c?.length === 4) || (type === 3 && c?.length === 6))) return null;
+  const f = makeFunction(sh.get("Function")), [t0, t1] = numbers(sh.get("Domain")) ?? [0, 1];
+  if (!f) return null;
+  const eo = sh.get("Extend"), [before, after] = eo.isArray() && eo.length === 2 ? [0, 1].map((k) => eo.get(k).isBoolean() && eo.get(k).asBoolean()) : [false, false];
+  const memo = new Map(); // the same few colours are asked for again and again
+  const color = (s) => {
+    if (s < 0 ? !before : s > 1 && !after) return null;
+    const k = Math.round(Math.min(1, Math.max(0, s)) * 255);
+    if (!memo.has(k)) { const rgb = cs.conv(f([t0 + (k / 255) * (t1 - t0)])); memo.set(k, rgb && rgb.every(Number.isFinite) ? rgb.map((v) => Math.min(1, Math.max(0, v))) : null); }
+    return memo.get(k);
+  };
+  if (type === 2) {
+    const [x0, y0, x1, y1] = c, d = (x1 - x0) ** 2 + (y1 - y0) ** 2;
+    return d ? (x, y) => color(((x - x0) * (x1 - x0) + (y - y0) * (y1 - y0)) / d) : null;
+  }
+  const [x0, y0, r0, x1, y1, r1] = c, dx = x1 - x0, dy = y1 - y0, dr = r1 - r0, a = dx * dx + dy * dy - dr * dr;
+  return (x, y) => { // the largest s whose circle passes through the point
+    const px = x - x0, py = y - y0, b = px * dx + py * dy + r0 * dr, q = px * px + py * py - r0 * r0;
+    let roots;
+    if (Math.abs(a) < 1e-9) roots = b ? [q / (2 * b)] : [];
+    else { const disc = b * b - a * q; if (disc < 0) return null; const w = Math.sqrt(disc); roots = [(b + w) / a, (b - w) / a].sort((p, r) => r - p); }
+    for (const s of roots) if (r0 + s * dr >= 0) { const v = color(s); if (v) return v; }
+    return null;
+  };
+}
+
 /** Colour-remapped copy of a shading (new indirect object), or null. cs: its colour space, fn: rgb -> rgb. */
 export function remapShading(doc, sh, cs, fn) {
   if (cs.unknown || cs.approx || cs.indexed || !(cs.n >= 1)) return null;

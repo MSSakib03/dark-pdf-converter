@@ -3,7 +3,8 @@
 //
 // - install: every app file is cached up front, so conversion works offline even if nothing was
 //   converted during the first visit. The new version waits until the page lets it take over.
-// - activate: caches of older versions are deleted (no growth across deploys).
+// - activate: caches of older versions are deleted (no growth across deploys), except the one of the version
+//   that was active until now, when other tabs are open: they still run it, and its files are no longer on the server.
 // - fetch: the page is network-first (3 s timeout, then the cached copy); hashed files are
 //   cache-first; other files (manifest, icons) are served from cache and refreshed in the background.
 // - share: files sent from the share menu of a phone arrive here as a POST. They are put in a cache
@@ -34,7 +35,13 @@ self.addEventListener("message", (event) => { if (event.data === "skip-waiting")
 
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
-    for (const key of await caches.keys()) if (key.startsWith("dark-pdf-") && key !== CACHE || key.startsWith("darkpdf-ocr-") && key !== OCR_CACHE) await caches.delete(key);
+    const state = await caches.open("darkpdf-state"), mark = new URL("./active-version", self.location).href;
+    const before = await (await state.match(mark))?.json().catch(() => null), tabs = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const keys = await caches.keys(), of = (start, now) => keys.filter((key) => key.startsWith(start) && key !== now);
+    // versions from before this was written down: the newest one
+    const keep = tabs.length < 2 ? [] : [before?.cache ?? of("dark-pdf-", CACHE).at(-1), before?.ocr ?? of("darkpdf-ocr-", OCR_CACHE).at(-1)];
+    for (const key of [...of("dark-pdf-", CACHE), ...of("darkpdf-ocr-", OCR_CACHE)]) if (!keep.includes(key)) await caches.delete(key);
+    await state.put(mark, new Response(JSON.stringify({ cache: CACHE, ocr: OCR_CACHE })));
     await self.clients.claim();
   })());
 });
@@ -75,7 +82,9 @@ self.addEventListener("fetch", (event) => {
         // network page needs files of the new version, and would not start offline
         return res;
       } catch {
-        return (await caches.match(PAGE, { ignoreVary: true })) || Response.error();
+        // the file itself (the licences), otherwise the app
+        const cache = await caches.open(CACHE);
+        return (await cache.match(req, { ignoreVary: true, ignoreSearch: true })) || (await cache.match(PAGE, { ignoreVary: true })) || Response.error();
       }
     })());
     return;
@@ -84,7 +93,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith((async () => {
     // ignoreVary: there is one copy of each file. Some servers send "Vary: Origin", and modules loaded
     // on demand are requested with an Origin header that the request at install time did not have
-    const hit = await caches.match(req, { ignoreVary: true });
+    const hit = (await (await caches.open(CACHE)).match(req, { ignoreVary: true })) || (await caches.match(req, { ignoreVary: true })); // the files of this version first
     if (hit && (HASHED.test(url.pathname) || OCR.test(url.pathname))) return hit;
     const network = fetch(req).then((res) => { store(event, req, res); return res; });
     if (hit) { event.waitUntil(network.catch(() => {})); return hit; } // refresh in the background

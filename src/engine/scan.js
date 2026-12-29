@@ -68,8 +68,9 @@ function medianPaper({ map, W, H }) {
  */
 export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
   const B = Math.max(24, Math.round(Math.max(w, h) / 90));
-  const pm = paperMap(px, w, h, nc, B);
-  const paper = medianPaper(pm);
+  const first = medianPaper(paperMap(px, w, h, nc, B));
+  const edged = clearEdges(px, w, h, nc, first), pm = paperMap(px, w, h, nc, B);
+  const paper = edged ? medianPaper(pm) : first;
   const [pL, pa, pb] = rgbToOklab(paper);
   const paperChroma = Math.hypot(pa, pb);
 
@@ -240,6 +241,26 @@ export function processScan(px, w, h, nc, mapper, lut, lutApply, opts = {}) {
 }
 
 /**
+ * Black edges of a photocopy or a book scan (the open lid, the gutter) become paper, so that they are neither taken for
+ * a photo nor turned bright. Only along sides that are mostly black, less than a fifth of the page deep, and only on pages
+ * that are paper otherwise. Returns whether there were any.
+ */
+function clearEdges(px, w, h, nc, paper) {
+  const limit = (0.2126 * paper[0] + 0.7152 * paper[1] + 0.0722 * paper[2]) * 255, isDark = (k) => { const i = k * nc; return 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2] < limit * 0.35; };
+  const deepX = Math.round(w * 0.18), deepY = Math.round(h * 0.18), out = Math.max(2, Math.round(Math.max(w, h) / 500));
+  const sides = [[h, (a, d) => a * w + d, deepX], [h, (a, d) => a * w + w - 1 - d, deepX], [w, (a, d) => d * w + a, deepY], [w, (a, d) => (h - 1 - d) * w + a, deepY]];
+  const black = sides.filter(([len, at]) => { let n = 0; for (let a = 0; a < len; a += 2) if (isDark(at(a, 1)) && isDark(at(a, 3))) n++; return n > (len / 2) * 0.6; });
+  if (!black.length) return false;
+  let light = 0, seen = 0;
+  for (let y = deepY; y < h - deepY; y += 5) for (let x = deepX; x < w - deepX; x += 5, seen++) { const i = (y * w + x) * nc; if (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2] > limit * 0.75) light++; }
+  if (light < seen * 0.5) return false;
+  // first all of them are measured, then painted: two sides meet in a corner
+  const runs = black.map(([len, at, deep]) => Array.from({ length: len }, (_, a) => { let d = 0, gap = 0; for (let k = 0; k < deep && gap <= 2; k++) if (isDark(at(a, k))) { d = k + 1; gap = 0; } else gap++; return d ? Math.min(deep + out, d + out) : 0; }));
+  black.forEach(([len, at], s) => { for (let a = 0; a < len; a++) for (let d = 0; d < runs[s][a]; d++) { const i = at(a, d) * nc; for (let c = 0; c < 3; c++) px[i + c] = paper[c] * 255; } });
+  return true;
+}
+
+/**
  * Remove faint specks (bleed-through, paper noise): connected ink components that are both small and
  * pale. Small but dark components (Bangla diacritic dots, full stops) are real ink and are kept.
  * Works in place on the alpha map; returns the number of components removed.
@@ -355,6 +376,20 @@ function platePhotos(px, w, h, nc, pm) {
   const calm = Math.max(1.6, 2.5 * tex.slice().sort()[Math.floor(W * H * 0.1)]);
   const printed = new Uint8Array(W * H);
   for (let j = 0; j < W * H; j++) printed[j] = mean[j] < paperY * 0.84 || tex[j] > calm ? 1 : 0;
+  // text is no photo: blocks with ink and with plenty of blank paper between the strokes
+  const tB = Math.max(16, Math.round(Math.max(w, h) / 80)), tW = Math.ceil(w / tB), tH = Math.ceil(h / tB), texty = new Uint8Array(tW * tH);
+  for (let by = 0; by < tH; by++) for (let bx = 0; bx < tW; bx++) {
+    const hist = new Uint32Array(256); let n = 0;
+    for (let y = by * tB; y < Math.min(h, (by + 1) * tB); y += 2) for (let x = bx * tB; x < Math.min(w, (bx + 1) * tB); x += 2) { hist[Y[y * w + x] >> 8]++; n++; }
+    let acc = 0, bright = 255; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= n * 0.08) { bright = v; break; } }
+    let ink = 0, ground = 0; for (let v = 0; v < bright * 0.6; v++) ink += hist[v]; for (let v = Math.floor(bright * 0.88); v < 256; v++) ground += hist[v];
+    texty[by * tW + bx] = bright * 256 > paperY * 0.85 && ink > n * 0.03 && ink < n * 0.5 && ground > n * 0.3 ? 1 : 0;
+  }
+  // (a line can fall between two blocks: blank paper next to text counts as text)
+  const bare = new Uint8Array(tW * tH); for (let by = 0; by < tH; by++) for (let bx = 0; bx < tW; bx++) { let n = 0, light = 0; for (let y = by * tB; y < Math.min(h, (by + 1) * tB); y += 3) for (let x = bx * tB; x < Math.min(w, (bx + 1) * tB); x += 3) { n++; if (Y[y * w + x] > paperY * 0.8) light++; } bare[by * tW + bx] = light > n * 0.5 ? 1 : 0; }
+  const near = I.morph(texty, tW, tH, 1, "max"), both = texty.map((v, j) => (v || (near[j] && bare[j]) ? 1 : 0));
+  const isText = I.morph(I.morph(both, tW, tH, 1, "min"), tW, tH, 1, "max"); // lines of text, not the edge of a photo
+  for (let j = 0; j < W * H; j++) if (isText[Math.min(tH - 1, Math.floor((((j / W) | 0) + 0.5) * g / tB)) * tW + Math.min(tW - 1, Math.floor(((j % W) + 0.5) * g / tB))]) printed[j] = 0;
   const joined = I.morph(I.morph(printed, W, H, 2, "max"), W, H, 2, "min");
   // captions, stamps, scratches and the dark edge of the scan are thin: without them the photos come apart
   const tight = I.morph(I.morph(printed, W, H, 1, "max"), W, H, 1, "min");

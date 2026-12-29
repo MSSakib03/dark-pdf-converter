@@ -8,9 +8,9 @@
 //   - "already-dark": > 50% dark pixels -> left untouched
 //   - "digital": vector content-stream rewrite + per-image policies
 
-import { createMapper } from "./color.js";
+import { createLightMapper, createMapper } from "./color.js";
 import { ConversionError } from "./errors.js";
-import { CMYK_STEPS, rewriteStream, setCmykTable } from "./rewrite.js";
+import { CMYK_STEPS, copyDict, rewriteStream, setCmykTable } from "./rewrite.js";
 import { convertAnnotations } from "./annots.js";
 import { bytesToLatin1, latin1ToBytes } from "./tokenizer.js";
 import { buildLut, shrink, classify, classifyMasked, transform, sampler, _internal as IMG } from "./images.js";
@@ -70,6 +70,46 @@ export function withoutBrokenTail(input) {
   return end > 0 && end + 6 < input.length ? input.subarray(0, end + 6) : null;
 }
 
+/**
+ * A page tree may list one page object several times (the same sheet repeated). Each place gets an object of
+ * its own: otherwise the page would be converted twice, and a turn or a mode of one would change the others.
+ */
+function separateRepeatedPages(doc) {
+  const seen = new Set();
+  const walk = (node, depth) => {
+    const kids = node.get("Kids");
+    if (!kids.isArray() || depth > 40) return;
+    for (let k = 0; k < kids.length; k++) {
+      const kid = kids.get(k);
+      if (!kid.isIndirect() || !kid.isDictionary()) continue;
+      const num = kid.asIndirect();
+      if (kid.get("Kids").isArray()) { if (!seen.has(num)) { seen.add(num); walk(kid, depth + 1); } continue; }
+      if (!seen.has(num)) { seen.add(num); continue; }
+      const copy = copyDict(doc, kid, ["Annots"]), annots = kid.get("Annots");
+      copy.put("Parent", node);
+      if (annots.isArray()) {
+        const list = doc.newArray();
+        for (let i = 0; i < annots.length; i++) if (annots.get(i).isDictionary()) list.push(doc.addObject(copyDict(doc, annots.get(i))));
+        copy.put("Annots", list);
+      }
+      kids.put(k, doc.addObject(copy));
+    }
+  };
+  const root = doc.getTrailer().get("Root").get("Pages");
+  if (root.isDictionary()) walk(root, 0);
+}
+
+const isTrue = (o) => o.isBoolean() && o.asBoolean(); // also through a reference
+/**
+ * doc.loadImage() of MuPDF.js 1.28.6 counts the image once too often, so destroy() alone never frees it (the
+ * constructor takes a reference of its own). The same goes for image.getMask().
+ */
+function loadImage(doc, ref) {
+  const img = doc.loadImage(ref);
+  img.constructor._drop(img.pointer);
+  return img;
+}
+
 export function convertPdf(mupdf, input, options) {
   const steps = convertPdfSteps(mupdf, input, options);
   for (;;) { const r = steps.next(); if (r.done) return r.value; }
@@ -123,6 +163,8 @@ function* convert(mupdf, input, options, owned) {
     }
   }
 
+  const pagesOf = doc.getTrailer().get("Root");
+  if (!pagesOf.isDictionary() || !pagesOf.get("Pages").isDictionary()) throw new ConversionError("corrupt", "No pages were found in this PDF. It may be damaged.");
   const warnings = [];
   const acro = doc.getTrailer().get("Root").get("AcroForm");
   if (!acro.isNull() && (acro.get("SigFlags").isNumber() ? acro.get("SigFlags").asNumber() : 0) & 1) {
@@ -148,18 +190,20 @@ function* convert(mupdf, input, options, owned) {
     g.put("CS", doc.newName("DeviceRGB"));
     stats.groupsToRgb = (stats.groupsToRgb ?? 0) + 1;
   };
-  // Overprint (OP/op) only means something for CMYK and spot inks. Every colour we write is RGB, and a
-  // viewer that simulates overprint in a CMYK group lets the black of the dark background show
-  // through light text. Turn it off in the graphics states of converted content.
-  const noOverprint = (res) => {
-    const eg = res?.isDictionary?.() ? res.get("ExtGState") : null;
-    if (!eg || !eg.isDictionary()) return;
-    eg.forEach((g) => {
-      if (!g.isDictionary()) return;
-      for (const k of ["OP", "op"]) if (g.get(k).toString() === "true") { g.put(k, false); stats.overprintOff = (stats.overprintOff ?? 0) + 1; }
-    });
+  // optional content (layers) that is switched off when the file is opened: nothing drawn on it is seen
+  const ocp = doc.getTrailer().get("Root").get("OCProperties"), config = ocp.isDictionary() ? ocp.get("D") : null, refs = (a) => new Set(a?.isArray() ? [...Array(a.length).keys()].map((k) => a.get(k).asIndirect()) : []);
+  const allOff = !!config?.isDictionary() && config.get("BaseState").isName() && config.get("BaseState").asName() === "OFF";
+  const layersOff = refs(config?.isDictionary() ? config.get("OFF") : null), layersOn = refs(config?.isDictionary() ? config.get("ON") : null);
+  const hiddenLayer = (oc) => {
+    if (!config || !oc?.isDictionary()) return false;
+    const groups = oc.get("OCGs");
+    if (groups.isNull()) { const k = oc.asIndirect(); return allOff ? !layersOn.has(k) : layersOff.has(k); }
+    const off = (groups.isArray() ? [...Array(groups.length).keys()].map((k) => groups.get(k)) : [groups]).filter((g) => g.isDictionary()).map((g) => hiddenLayer(g));
+    if (!off.length) return false;
+    const p = oc.get("P").isName() ? oc.get("P").asName() : "AnyOn"; // when it is visible
+    return p === "AllOn" ? off.includes(true) : p === "AnyOff" ? !off.includes(true) : p === "AllOff" ? off.includes(false) : !off.includes(false);
   };
-  const ctx = { mapper, doc, stats, formCache: new Map(), patternCache: new Map(), fontCache: new Map(), type3Cache: new Map(), standardWidth, regions: new Regions(), formPoints: new Map(), variant: "", readStream, toBytes: latin1ToBytes, rgbGroup, noOverprint, convertImage: (ref, size, letters) => convertImage(ref, size, letters), flatColor: (ref) => flatColor(ref) };
+  const ctx = { mapper, doc, stats, hiddenLayer, runs: new Map(), formCache: new Map(), patternCache: new Map(), fontCache: new Map(), type3Cache: new Map(), standardWidth, regions: new Regions(), formPoints: new Map(), variant: "", readStream, toBytes: latin1ToBytes, rgbGroup, convertImage: (ref, size, letters) => convertImage(ref, size, letters), flatColor: (ref) => flatColor(ref) };
   const replaced = new Map();
   /** Glyph width (in font sizes) of a standard font without /Widths. */
   const standardFonts = new Map();
@@ -198,9 +242,9 @@ function* convert(mupdf, input, options, owned) {
     if (flats.has(num)) return flats.get(num);
     let color = null;
     const w = ref.get("Width"), h = ref.get("Height");
-    if (w.isNumber() && h.isNumber() && w.asNumber() * h.asNumber() <= 16 && ref.get("ImageMask").toString() !== "true" && ref.get("SMask").isNull() && ref.get("Mask").isNull()) {
+    if (w.isNumber() && h.isNumber() && w.asNumber() * h.asNumber() <= 16 && !isTrue(ref.get("ImageMask")) && ref.get("SMask").isNull() && ref.get("Mask").isNull()) {
       try {
-        const img = doc.loadImage(ref), pix = img.toPixmap(), rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false), p = rgb.getPixels();
+        const img = loadImage(doc, ref), pix = img.toPixmap(), rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false), p = rgb.getPixels();
         if (p.every((v, i) => Math.abs(v - p[i % 3]) <= 2)) color = [p[0] / 255, p[1] / 255, p[2] / 255];
         free(img, pix, rgb);
       } catch (e) { if (isFatal(e)) throw e; } // damaged: handled by convertImage
@@ -210,7 +254,7 @@ function* convert(mupdf, input, options, owned) {
   }
 
   function convertImageOrThrow(ref, size = 0, letters = false) {
-    if (!ref.isIndirect() || ref.get("ImageMask").toString() === "true") return null;
+    if (!ref.isIndirect() || isTrue(ref.get("ImageMask"))) return null;
     const num = ref.asIndirect();
     // Layered scans (MRC: archive.org, Acrobat, ABBYY) draw the ink as a dark image through a mask on
     // top of a paper image: the ink layer is recoloured and keeps its mask, only the paper is a "scan".
@@ -218,29 +262,31 @@ function* convert(mupdf, input, options, owned) {
     const cls0 = layer ? (pictureScan ? "photo" : "layer") : scanMode ? "scan" : invertMode || (letters && imageMode !== "keep") ? "diagram" : imageMode === "keep" ? "photo" : "auto";
     const key = num + "|" + cls0;
     const hit = replaced.get(key);
-    if (hit) return hit;
+    // an image that was made smaller for a small drawing is made again when it is drawn larger later on
+    if (hit && !(hit.fitted && size > hit.fitted * 1.1)) { if (hit.pictureScan !== undefined) pictureScan = hit.pictureScan; return hit; }
     // what the result depends on besides the image itself: its class and, when the file is made smaller, its size
     const full = key + "|" + (compress ? Math.round(size * 100) : 0);
     const ahead = options.imageCache?.take(full);
-    if (ahead) return placeImage(ref, key, ahead, null);
+    if (ahead) return placeImage(ref, key, ahead, null, size);
     const { e, live } = prepareImage(ref, cls0, size);
     options.collect?.(full, e);
-    return placeImage(ref, key, e, live);
+    return placeImage(ref, key, e, live, size);
   }
 
   /** The first half: decode the image, decide what it is and work out its new pixels. Changes nothing in the document. */
   function prepareImage(ref, cls0, size) {
-    const img = doc.loadImage(ref);
-    let pix = img.toPixmap();
+    const img = loadImage(doc, ref);
+    let pix = img.toPixmap(), borrowed = true; // these pixels belong to MuPDF's cache: other drawings of the image use them
     const maskImg = img.getMask();
+    if (maskImg) maskImg.constructor._drop(maskImg.pointer); // see loadImage()
     const maskPix = maskImg ? maskImg.toPixmap() : null;
     free(maskImg, img);
     if (pix.getColorSpace()?.getName?.() !== "DeviceRGB" || pix.getNumberOfComponents() !== 3) {
       const rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true);
       free(pix);
-      pix = rgb;
+      pix = rgb; borrowed = false;
     }
-    let w = pix.getWidth(), h = pix.getHeight(), reduced = false;
+    let w = pix.getWidth(), h = pix.getHeight(), reduced = false, fitted = false;
     const nc = pix.getStride() / w;
     // visibility of every pixel (soft mask, stencil mask or colour-key mask), at the image's size
     let alpha = null;
@@ -251,7 +297,8 @@ function* convert(mupdf, input, options, owned) {
       free(maskPix);
     }
     // compression / memory saver: fewer pixels, for the resolution the image is drawn at
-    const target = Math.min(compress && size > 0 ? (size / 72) * compress.dpi / Math.max(w, h) : 1, Math.sqrt(Math.min(options.saveMemory ? SAVER_PIXELS : Infinity, options.maxImagePixels ?? Infinity) / (w * h)));
+    const fit = compress && size > 0 ? (size / 72) * compress.dpi / Math.max(w, h) : 1;
+    const target = Math.min(fit, Math.sqrt(Math.min(options.saveMemory ? SAVER_PIXELS : Infinity, options.maxImagePixels ?? Infinity) / (w * h)));
     if (target < 0.9 && Math.min(w, h) * target >= 16) {
       const W = Math.round(w * target), H = Math.round(h * target);
       const small = shrink(pix.getPixels(), w, h, nc, W, H);
@@ -259,7 +306,13 @@ function* convert(mupdf, input, options, owned) {
       free(pix);
       pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], nc === 4);
       pix.getPixels().set(small);
-      w = W; h = H; reduced = true;
+      w = W; h = H; reduced = true; fitted = fit <= target; borrowed = false;
+    }
+    if (borrowed) {
+      const own = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], nc === 4);
+      own.getPixels().set(pix.getPixels());
+      free(pix);
+      pix = own;
     }
     const px = pix.getPixels();
     if (!alpha && nc === 4) { // colour key: transparent pixels are (0,0,0,0)
@@ -270,7 +323,8 @@ function* convert(mupdf, input, options, owned) {
     const judged = cls0 === "auto" ? masked ?? classify(px, w, h, nc) : null;
     const small = judged && !masked ? judged.down : undefined; // the small copy classify() made of these pixels
     let cls = judged ? judged.cls : cls0 === "layer" ? "diagram" : cls0;
-    const e = { made: null, masks: false, scan: false, before: null, after: null, alpha: null, w: 0, h: 0 };
+    const e = { made: null, masks: false, scan: false, fitted, // fitted: made smaller for the size it is drawn at
+       before: null, after: null, alpha: null, w: 0, h: 0 };
     let live = null;
     if (cls === "scan") {
       e.pictureScan = !!processScan(px, w, h, nc, mapper, lut, IMG.lutApply, { photoDim: 0.9 * photoDim, pictureDim: 0.85 * photoDim }).picturePage;
@@ -302,11 +356,36 @@ function* convert(mupdf, input, options, owned) {
     return { e, live };
   }
 
+  // MuPDF stores equal pixels once, whatever mask belongs to them: an image that needs another mask (or layer) than
+  // the stored one gets an object of its own
+  const stored = new Map(), firstOwn = doc.countObjects(), plainMasks = new Map();
+  const EXTRAS = ["OC", "StructParent", "Interpolate", "Intent", "Metadata", "Name", "ID"];
+  function ownImage(ref, extras) {
+    const num = ref.asIndirect(), id = Object.entries(extras).map(([k, v]) => k + (v.isIndirect() ? v.asIndirect() + "R" : v.toString())).join(" "), key = num + "|" + id;
+    if (stored.has(key)) return stored.get(key);
+    let own = ref;
+    if (stored.has(num) || num < firstOwn) {
+      const raw = ref.readRawStream();
+      own = doc.addRawStream(raw, copyDict(doc, ref, ["Length", "Mask", ...EXTRAS, ...(extras.SMask || stored.get(num)?.smask ? ["SMask"] : [])]));
+      free(raw);
+    } else stored.set(num, { smask: !!extras.SMask });
+    for (const [k, v] of Object.entries(extras)) own.put(k, v);
+    stored.set(key, own);
+    return own;
+  }
+  /** A soft mask without /Matte: the colours of the new image are not mixed with a background colour any more. */
+  function plainMask(smask) {
+    if (!smask.isIndirect() || smask.get("Matte").isNull()) return smask;
+    const num = smask.asIndirect();
+    if (!plainMasks.has(num)) { const raw = smask.readRawStream(); plainMasks.set(num, doc.addRawStream(raw, copyDict(doc, smask, ["Length", "Matte"]))); free(raw); }
+    return plainMasks.get(num);
+  }
+
   /**
    * The second half: put the prepared image into the document. The entry comes from prepareImage() just
    * now, or from a helper worker that prepared it ahead (options.imageCache); both give the same file.
    */
-  function placeImage(ref, key, e, live) {
+  function placeImage(ref, key, e, live, size) {
     const obj = ref; // never resolve(): it breaks stream objects on save (see rewrite.js)
     let newRef = null;
     if (e.pictureScan !== undefined) pictureScan = e.pictureScan;
@@ -322,24 +401,24 @@ function* convert(mupdf, input, options, owned) {
       }
       newRef = doc.addImage(ni);
       free(ni);
+      const extras = {};
       if (e.masks) {
-        const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
+        const smask = obj.get("SMask"); if (!smask.isNull()) extras.SMask = plainMask(smask);
         // an explicit stencil mask (a stream) still fits the new image; a colour-key mask (an array of
         // sample ranges) does not, because the colours have changed
-        const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
+        const mask = obj.get("Mask"); if (mask.isIndirect()) extras.Mask = mask;
       }
+      // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
+      // smoothing and rendering intent
+      for (const k of EXTRAS) { const v = obj.get(k); if (!v.isNull()) extras[k] = v; }
+      newRef = ownImage(newRef, extras);
     }
     let sample = e.scan ? () => ({ color: mapper.bg, changed: true }) : sampler(e.before, e.after);
     if (e.alpha) { // text over a see-through part has what lies below the image behind it
       const inner = sample, { alpha, w, h } = e;
       sample = (u, v) => (alpha[Math.min(h - 1, Math.max(0, Math.floor(v * h))) * w + Math.min(w - 1, Math.max(0, Math.floor(u * w)))] < 128 ? null : inner(u, v));
     }
-    // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
-    // smoothing and rendering intent
-    if (newRef) for (const k of ["OC", "StructParent", "Interpolate", "Intent", "Metadata", "Name", "ID"]) {
-      const v = obj.get(k); if (!v.isNull()) newRef.put(k, v);
-    }
-    const r = { newRef, sample };
+    const r = { newRef, sample, fitted: e.fitted ? size : 0, pictureScan: e.pictureScan };
     replaced.set(key, r);
     return r;
   }
@@ -358,7 +437,10 @@ function* convert(mupdf, input, options, owned) {
     return { darkFraction: dark / tot, p90: p90 / 255, median: median / 255 };
   }
 
-  const n = doc.countPages();
+  separateRepeatedPages(doc);
+  let n = 0;
+  try { n = doc.countPages(); } catch (e) { if (isFatal(e)) throw e; }
+  if (n < 1) throw new ConversionError("corrupt", "No pages were found in this PDF. It may be damaged.");
   // Changes to single pages: { remove, rotate (90, 180, 270), keep: areas left as in the original }.
   // An area is [x0, y0, x1, y1] in fractions of the page as it is shown before any rotation.
   const pageEdits = options.pageEdits ?? {};
@@ -369,13 +451,23 @@ function* convert(mupdf, input, options, owned) {
     const pobj = doc.findPage(i), cur = pobj.getInheritable("Rotate");
     pobj.put("Rotate", ((((cur.isNumber() ? cur.asNumber() : 0) + deg) % 360) + 360) % 360);
   };
-  /** Draw the original page again inside the kept areas, on top of the converted page. */
-  function keepAreas(i, page, pobj, res, src, bounds, body) {
+  /** The kept areas of a page as closed paths (PDF user space). */
+  function areaPaths(i, page, bounds) {
     const areas = (pageEdits[i + 1]?.keep ?? []).filter((a) => Array.isArray(a) && a.length === 4 && a.every(Number.isFinite));
-    if (!areas.length) return body;
     // page space of the viewer (top left origin) -> PDF user space
     const [a, b, c, d, e, f] = page.getTransform(), det = a * d - b * c || 1;
     const toPdf = (x, y) => { const u = x - e, v = y - f; return [(d * u - c * v) / det, (a * v - b * u) / det]; };
+    const n4 = (v) => (Math.round(v * 1000) / 1000).toString();
+    return areas.map(([ax0, ay0, ax1, ay1]) => {
+      const X = (t) => bounds[0] + Math.min(1, Math.max(0, t)) * (bounds[2] - bounds[0]), Y = (t) => bounds[1] + Math.min(1, Math.max(0, t)) * (bounds[3] - bounds[1]);
+      const pts = [[X(ax0), Y(ay0)], [X(ax1), Y(ay0)], [X(ax1), Y(ay1)], [X(ax0), Y(ay1)]].map(([x, y]) => toPdf(x, y).map(n4).join(" "));
+      return `${pts[0]} m ${pts[1]} l ${pts[2]} l ${pts[3]} l h`;
+    });
+  }
+  /** Draw the original page again inside the kept areas, on top of the converted page. */
+  function keepAreas(i, page, pobj, res, src, bounds) {
+    const paths = areaPaths(i, page, bounds);
+    if (!paths.length) return "";
     const fm = doc.newDictionary();
     fm.put("Type", doc.newName("XObject")); fm.put("Subtype", doc.newName("Form"));
     const bb = doc.newArray(); [-32000, -32000, 32000, 32000].forEach((v) => bb.push(v)); fm.put("BBox", bb);
@@ -390,15 +482,8 @@ function* convert(mupdf, input, options, owned) {
     if (!xo.isDictionary()) { xo = doc.newDictionary(); r.put("XObject", xo); }
     const name = "DkOrig" + (i + 1);
     xo.put(name, form);
-    const n4 = (v) => (Math.round(v * 1000) / 1000).toString();
-    let out = body;
-    for (const [ax0, ay0, ax1, ay1] of areas) {
-      const X = (t) => bounds[0] + Math.min(1, Math.max(0, t)) * (bounds[2] - bounds[0]), Y = (t) => bounds[1] + Math.min(1, Math.max(0, t)) * (bounds[3] - bounds[1]);
-      const pts = [[X(ax0), Y(ay0)], [X(ax1), Y(ay0)], [X(ax1), Y(ay1)], [X(ax0), Y(ay1)]].map(([x, y]) => toPdf(x, y).map(n4).join(" "));
-      const path = `${pts[0]} m ${pts[1]} l ${pts[2]} l ${pts[3]} l h`;
-      out += `\nq ${path} W n 1 g ${path} f /${name} Do Q`; // white paper first: the original page has none of its own
-    }
-    return out;
+    // white paper first: the original page has none of its own
+    return paths.map((path) => `\nq ${path} W n 1 g ${path} f /${name} Do Q`).join("");
   }
   // covers are left unchanged on request; a mode chosen for that page itself still wins
   const coverPages = new Set();
@@ -430,7 +515,7 @@ function* convert(mupdf, input, options, owned) {
         const o = doc.newIndirect(k);
         if (!o.isDictionary() && !o.isStream()) continue;
         const res = o.get("Resources");
-        if (!res.isDictionary() || o.get("Type").toString() === "/Page" || o.get("Type").toString() === "/Pages") continue;
+        if (!res.isDictionary() || ["Page", "Pages"].includes(o.get("Type").isName() ? o.get("Type").asName() : "")) continue;
         const xo = res.get("XObject");
         for (const x of [res, xo]) if (x.isIndirect()) shared.delete(x.asIndirect());
       }
@@ -449,8 +534,11 @@ function* convert(mupdf, input, options, owned) {
    * keep their hue. Photos would turn into negatives: they are drawn once more, unchanged, on top.
    */
   function lightenPage(i, page) {
+    const mode = pageModes[i + 1] ?? "auto";
+    if (options.findUnsearchable) measurePage(i);
+    if (mode === "keep") return coverPages.has(i + 1) ? "kept (cover)" : "kept (manual)";
     const { darkFraction, median } = pageLuma(i);
-    if (darkFraction <= 0.5) return "already light (kept)";
+    if (darkFraction <= 0.5 && mode !== "invert") return "already light (kept)";
     onProgress({ page: i + 1, total: n, stage: "Making page light" });
     const pobj = page.getObject(), c = pobj.get("Contents");
     let src = "";
@@ -496,12 +584,42 @@ function* convert(mupdf, input, options, owned) {
       const pt = (x, y) => toPdf(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
       body += `\nq ${pt(0, 0)} m ${pt(1, 0)} l ${pt(1, 1)} l ${pt(0, 1)} l h W n /DkO Do Q`;
     }
+    for (const path of areaPaths(i, page, page.getBounds())) body += `\nq ${path} W n 1 g ${path} f /DkO Do Q`; // left as they are
     pobj.put("Resources", dict({ XObject: dict({ DkO: orig, DkInv: inverted }), ExtGState: dict({ DkLum: gs("Luminosity") }) }));
     pobj.put("Contents", doc.addStream(latin1ToBytes(body), {}));
     pobj.put("Group", dict({ S: "Transparency", CS: "DeviceRGB" }));
+    // comments and form fields are not part of the page content: their light text would vanish on the white page
+    lightCtx ??= { ...ctx, mapper: createLightMapper(), formCache: new Map(), patternCache: new Map(), type3Cache: new Map(), formPoints: new Map(), convertImage: null, flatColor: null, textPoints: null, links: null, keepBlend: true };
+    stats.annots = (stats.annots ?? 0) + convertAnnotations(pobj, { doc, mapper: lightCtx.mapper, ctx: lightCtx, readStream, acroDA, light: true });
     return "made light";
   }
+  let lightCtx = null; // for the annotations of pages made light
   const toLight = options.direction === "light";
+  /** What a page shows: how much of it large images cover, visible and hidden text. Notes the pages that need OCR. */
+  function measurePage(i) {
+    const opage = origDoc.loadPage(i), b = opage.getBounds().slice(), pageArea = (b[2] - b[0]) * (b[3] - b[1]);
+    // Image coverage: scanners and PDF tools often store one page as several strips, so large images
+    // are summed. Text: only painted text counts; the invisible OCR layer of a searchable scan
+    // (render mode 3) reaches the device as ignoreText and is not visible text.
+    let maxImg = 0, bigImg = 0, stencil = 0, visibleText = 0, hiddenText = 0, shapes = 0;
+    const dev = new mupdf.Device({
+      fillImage(img, m) {
+        const a = Math.abs(m[0] * m[3] - m[1] * m[2]);
+        maxImg = Math.max(maxImg, a);
+        if (a >= pageArea * 0.05) bigImg += a;
+      },
+      fillImageMask(img, m) { stencil = Math.max(stencil, Math.abs(m[0] * m[3] - m[1] * m[2])); }, // a black and white scan
+      fillPath() { shapes++; },
+      fillText() { visibleText++; },
+      strokeText() { visibleText++; },
+      ignoreText() { hiddenText++; },
+    });
+    try { opage.run(dev, mupdf.Matrix.identity); dev.close(); } finally { free(dev, opage); }
+    const imgCover = Math.min(1, maxImg >= pageArea * 0.2 ? bigImg / pageArea : maxImg / pageArea);
+    // a picture of a page without any text: worth reading with OCR
+    if (visibleText + hiddenText === 0 && Math.max(imgCover, stencil / pageArea) >= 0.4) unsearchable.push(i + 1);
+    return { b, imgCover, visibleText, shapes };
+  }
   let converted = null; // names used by the page that was just converted; null when it was left as it is
   /** Convert page i (0-based) in place; returns its type for the report. */
   function convertPage(i, page) {
@@ -511,34 +629,11 @@ function* convert(mupdf, input, options, owned) {
     const keep = mode === "keep";
     if (keep && !options.findUnsearchable) return coverPages.has(i + 1) ? "kept (cover)" : "kept (manual)";
 
-    const opage = origDoc.loadPage(i);
+    const { b, imgCover, visibleText, shapes } = measurePage(i);
+    if (keep) return coverPages.has(i + 1) ? "kept (cover)" : "kept (manual)";
     const { darkFraction, p90 } = pageLuma(i);
-    const b = opage.getBounds().slice();
-    const pageArea = (b[2] - b[0]) * (b[3] - b[1]);
-    // Image coverage: scanners and PDF tools often store one page as several strips, so large images
-    // are summed. Text: only painted text counts; the invisible OCR layer of a searchable scan
-    // (render mode 3) reaches the device as ignoreText and is not visible text.
-    let maxImg = 0, bigImg = 0, visibleText = 0, hiddenText = 0, shapes = 0;
-    const dev = new mupdf.Device({
-      fillImage(img, m) {
-        const a = Math.abs(m[0] * m[3] - m[1] * m[2]);
-        maxImg = Math.max(maxImg, a);
-        if (a >= pageArea * 0.05) bigImg += a;
-      },
-      fillPath() { shapes++; },
-      fillText() { visibleText++; },
-      strokeText() { visibleText++; },
-      ignoreText() { hiddenText++; },
-    });
-    opage.run(dev, mupdf.Matrix.identity);
-    dev.close(); free(dev, opage);
-
     pictureScan = false;
     invertMode = mode === "invert";
-    const imgCover = Math.min(1, maxImg >= pageArea * 0.2 ? bigImg / pageArea : maxImg / pageArea);
-    // a picture of a page without any text: worth reading with OCR
-    if (visibleText + hiddenText === 0 && imgCover >= 0.4) unsearchable.push(i + 1);
-    if (keep) return coverPages.has(i + 1) ? "kept (cover)" : "kept (manual)";
     scanMode = !invertMode && imgCover >= 0.85 && visibleText === 0 && shapes < 30 && p90 < 0.975; // many shapes: a designed page whose letters are outlines
     if (!scanMode && !invertMode && darkFraction > 0.5) return "already dark (kept)";
 
@@ -559,7 +654,7 @@ function* convert(mupdf, input, options, owned) {
     let body = rewriteStream(src, res, ctx);
     converted = ctx.used;
     if (pageEdits[i + 1]?.keep?.length) {
-      body = "q\n" + body + "\nQ" + keepAreas(i, page, pobj, res, src, b, "");
+      body = "q\n" + body + "\nQ" + keepAreas(i, page, pobj, res, src, b);
       converted = null; // the originals are drawn again: nothing of this page may be dropped
     }
     ctx.used = null; // annotations have resources of their own
@@ -568,7 +663,6 @@ function* convert(mupdf, input, options, owned) {
     const bgOp = `q ${mapper.bg.map((v) => v.toFixed(4)).join(" ")} rg ${x0} ${y0} ${x1 - x0} ${y1 - y0} re f Q\n`;
     pobj.put("Contents", doc.addStream(latin1ToBytes(bgOp + "q\n" + body + "\nQ\n"), {}));
     rgbGroup(pobj);
-    noOverprint(res);
     // comments, shapes, stamps, highlights and form fields are drawn from their own appearance streams
     stats.annots = (stats.annots ?? 0) + convertAnnotations(pobj, { doc, mapper, ctx, readStream, acroDA });
     return scanMode ? "scanned" : invertMode ? "inverted (manual)" : "digital";
@@ -578,7 +672,7 @@ function* convert(mupdf, input, options, owned) {
     const annots = pobj.get("Annots"), list = [];
     if (!mapper.link || !annots.isArray()) return null;
     for (let k = 0; k < annots.length; k++) {
-      const a = annots.get(k), q = a.isDictionary() && a.get("Subtype").toString() === "/Link" ? a.get("Rect") : null;
+      const a = annots.get(k), q = a.isDictionary() && a.get("Subtype").isName() && a.get("Subtype").asName() === "Link" ? a.get("Rect") : null;
       if (!q?.isArray() || q.length !== 4) continue;
       const v = [0, 1, 2, 3].map((j) => q.get(j).asNumber());
       list.push([Math.min(v[0], v[2]) - 1, Math.min(v[1], v[3]) - 1, Math.max(v[0], v[2]) + 1, Math.max(v[1], v[3]) + 1]);
@@ -595,6 +689,7 @@ function* convert(mupdf, input, options, owned) {
   }
   // a helper: only these pages (a list of page numbers, or a function that says yes or no)
   const listed = Array.isArray(options.pages) ? new Set(options.pages) : null;
+  const lost = new Set();
   const mine = listed ? (i) => listed.has(i) : options.pages ?? null;
   for (let i = 0; i < n; i++) {
     if (shouldCancel()) throw new ConversionError("cancelled", "Conversion cancelled.");
@@ -602,8 +697,13 @@ function* convert(mupdf, input, options, owned) {
     if (mine && !mine(i)) continue;
     yield i;
     onProgress({ page: i + 1, total: n, stage: "Analysing page" });
-    const page = doc.loadPage(i);
     converted = null;
+    let page;
+    try { page = doc.loadPage(i); if (!page.getObject().isDictionary()) { free(page); throw new Error("no page"); } } catch (e) { // damaged file: the list of pages names one that is not there
+      if (isFatal(e)) throw e;
+      lost.add(i); pageReports.push({ page: i + 1, type: "missing" });
+      continue;
+    }
     try {
       pageReports.push({ page: i + 1, type: toLight ? lightenPage(i, page) : convertPage(i, page) });
       noteXObjects(page.getObject(), toLight ? null : converted);
@@ -618,7 +718,8 @@ function* convert(mupdf, input, options, owned) {
     if (options.saveMemory || mine) mupdf.emptyStore();
   }
   if (mine) return { helper: true, pages: n };
-  const left = [...Array(n).keys()].filter((i) => !removed(i + 1));
+  const left = [...Array(n).keys()].filter((i) => !removed(i + 1) && !lost.has(i));
+  if (!left.length && lost.size) throw new ConversionError("corrupt", "None of the pages could be read. The PDF may be damaged.");
   if (!left.length) throw new ConversionError("no-pages", "Every page of this file is removed. Restore at least one page.");
   if (failedPages.length === left.length) throw new ConversionError("corrupt", "None of the pages could be converted. The PDF may be damaged.");
   if (failedPages.length) warnings.push(`${failedPages.length === 1 ? "Page" : "Pages"} ${failedPages.slice(0, 10).join(", ")}${failedPages.length > 10 ? "…" : ""} could not be converted (damaged) and stayed as in the original.`);
@@ -626,7 +727,8 @@ function* convert(mupdf, input, options, owned) {
 
   onProgress({ page: n, total: n, stage: "Saving" });
   dropUnused();
-  for (let i = 0; i < n; i++) turn(i);
+  if (lost.size) warnings.push(`${lost.size === 1 ? "1 page is" : `${lost.size} pages are`} missing in this damaged file.`);
+  for (const i of left) turn(i);
   if (left.length < n) doc.rearrangePages(left); // also drops the bookmarks and links that led to the removed pages
   const outBuf = doc.saveToBuffer(saveOptions({ compress: options.compress, outputPassword }));
   const bytes = outBuf.asUint8Array().slice();

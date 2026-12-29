@@ -12,8 +12,8 @@ const MAX = 25 * 1024 * 1024;
  * A file shown as a web page in a frame without scripts: text files, and simple views of Excel and
  * PowerPoint files. The dark side is the converted file, or a conversion made on the spot.
  */
-export function FrameView({ job, renderer, options, optionsKey, current, title, note, toHtml, print }: {
-  job: Job; renderer: RenderClient; options: ConvertOptions; optionsKey: string; current: boolean; title: string; note: string;
+export function FrameView({ job, renderer, options, optionsKey, current, renderGen, title, note, toHtml, print }: {
+  job: Job; renderer: RenderClient; options: ConvertOptions; optionsKey: string; current: boolean; renderGen: number; title: string; note: string;
   toHtml: (bytes: Uint8Array, side: "dark" | "original") => string; print?: boolean;
 }) {
   const [side, setSide] = useState<"dark" | "original">("dark");
@@ -24,6 +24,9 @@ export function FrameView({ job, renderer, options, optionsKey, current, title, 
   const result = current ? job.result?.output : undefined;
   const opts = useRef(options);
   opts.current = options;
+  // when the preview worker is back after it could not be started: once more, unless this file was what ended it
+  const [again, setAgain] = useState(0), retry = useRef(false);
+  useEffect(() => { if (retry.current) { retry.current = false; setAgain((n) => n + 1); } }, [renderGen]);
 
   useEffect(() => {
     let alive = true;
@@ -36,9 +39,9 @@ export function FrameView({ job, renderer, options, optionsKey, current, title, 
       if (!alive) return;
       setHtml(toHtml(new Uint8Array(data), side));
       setState("ready");
-    })().catch(() => { if (alive) setState("error"); });
+    })().catch((e) => { if (alive) { retry.current = !(e as { fatal?: boolean }).fatal; setState("error"); } });
     return () => { alive = false; };
-  }, [job.id, side, result, result ? "" : optionsKey, tooLarge, job.status === "converting"]);
+  }, [job.id, side, result, result ? "" : optionsKey, tooLarge, job.status === "converting", again]);
 
   return (
     <div className="card p-0 overflow-hidden">
@@ -59,7 +62,16 @@ export function FrameView({ job, renderer, options, optionsKey, current, title, 
             {state === "error" && <p className="p-4 text-sm text-rose-300">This file cannot be previewed.{job.status === "error" ? "" : " It can still be converted."}</p>}
             {state === "loading" && <div className="m-4 h-64 rounded bg-white/[0.03] motion-safe:animate-pulse" />}
             {/* no scripts run in the frame, and the page's rules keep it from loading anything from the internet */}
-            {state === "ready" && <iframe ref={frame} title={`${title}: ${side === "dark" ? "dark version" : "original"}`} sandbox="allow-same-origin allow-modals" srcDoc={html + `<style>${PRINT_CSS}@page{margin:0}</style>`}
+            {state === "ready" && <iframe ref={frame} title={`${title}: ${side === "dark" ? "dark version" : "original"}`} sandbox="allow-same-origin allow-modals" onLoad={(e) => {
+                // a link would replace the preview: only those to a place on the page work, and they scroll to it
+                const doc = e.currentTarget.contentDocument;
+                doc?.addEventListener("click", (ev) => {
+                  const href = (ev.target as Element | null)?.closest?.("a[href], area[href]")?.getAttribute("href");
+                  if (href === undefined || href === null) return;
+                  ev.preventDefault();
+                  if (href.startsWith("#")) { let id = href.slice(1); try { id = decodeURIComponent(id); } catch { /* as it is */ } (doc.getElementById(id) ?? doc.getElementsByName(id)[0])?.scrollIntoView(); }
+                });
+              }} srcDoc={html + `<style>${PRINT_CSS}@page{margin:0}</style>`}
               className="block w-full h-[max(20rem,calc(100dvh-16rem))] border-0 bg-white" />}
           </div>
           <p className="px-4 py-3 text-xs text-zinc-400 leading-relaxed border-t border-line">{note}</p>

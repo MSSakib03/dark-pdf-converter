@@ -2,7 +2,7 @@
   "name": "dark-pdf-converter",
   "version": "0.0.1",
   "private": true,
-  "description": "Privacy-first, in-browser converter that turns PDF and DOCX documents into readable Dark Mode.",
+  "description": "Privacy-first, in-browser converter that turns PDF, Word, PowerPoint, Excel, EPUB, text and image files into readable Dark Mode.",
   "type": "module",
   "license": "AGPL-3.0-or-later",
   "repository": {

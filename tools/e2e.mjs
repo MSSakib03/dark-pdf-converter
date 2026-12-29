@@ -23,6 +23,8 @@ const previewButton = new RegExp("Preview (PDF )?" + path.basename(firstPdf).rep
 
 const browser = await chromium.launch();
 const errors = [];
+// when everything is converted the main button saves the files: "Download" or "Download all (ZIP, 3)"
+const FINISHED = /^Download( all \(ZIP, \d+\))?$/;
 async function run(name, contextOpts) {
   const ctx = await browser.newContext({ ...contextOpts, acceptDownloads: true });
   const page = await ctx.newPage();
@@ -33,7 +35,7 @@ async function run(name, contextOpts) {
   await page.setInputFiles('input[type="file"]', files);
   await page.getByRole("button", { name: /^Convert/ }).click();
   const t0 = Date.now();
-  await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 180_000 });
+  await page.getByRole("button", { name: FINISHED }).waitFor({ timeout: 180_000 });
   console.log(`${name}: converted ${files.length} files in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   // preview of the first file (before/after)
   await page.getByRole("button", { name: previewButton }).click();
@@ -42,7 +44,7 @@ async function run(name, contextOpts) {
   await page.screenshot({ path: path.join(outDir, `${name}-done.png`), fullPage: false });
   // downloads
   const dl = [];
-  for (const btn of await page.getByRole("button", { name: "Download" }).all()) {
+  for (const btn of await page.getByRole("button", { name: /^Download/ }).all()) {
     const [d] = await Promise.all([page.waitForEvent("download"), btn.click()]);
     const p = path.join(outDir, `${name}-${d.suggestedFilename()}`);
     await d.saveAs(p);
@@ -55,7 +57,7 @@ async function run(name, contextOpts) {
   await page.getByRole("radio", { name: "Keep", exact: true }).click();
   await page.getByText("These settings are not in the converted file yet").waitFor({ timeout: 10_000 });
   await page.getByRole("button", { name: /^Convert/ }).click();
-  await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 120_000 });
+  await page.getByRole("button", { name: FINISHED }).waitFor({ timeout: 120_000 });
   await page.getByText("Detected: kept (manual)").waitFor({ timeout: 30_000 });
   console.log(`${name}: per-page "Keep" applied`);
 
@@ -66,10 +68,13 @@ async function run(name, contextOpts) {
     await page.waitForTimeout(1500);
     await ctx.setOffline(true);
     await page.reload();
+    // the files are still in the list after the reload: start again with an empty one
+    page.once("dialog", (d) => void d.accept());
+    await page.getByRole("button", { name: "Clear", exact: true }).click({ timeout: 15_000 });
     await page.getByText("Drop your files here").waitFor({ timeout: 15_000 });
-    await page.setInputFiles('input[type="file"]', [files.find((f) => /\.pdf$/i.test(f)) ?? files[0]]);
+    await page.setInputFiles('input[type="file"]', [firstPdf]);
     await page.getByRole("button", { name: /^Convert/ }).click();
-    await page.getByRole("button", { name: "All converted" }).waitFor({ timeout: 120_000 });
+    await page.getByRole("button", { name: FINISHED }).waitFor({ timeout: 120_000 });
     console.log(`${name}: offline reload + conversion OK`);
     await ctx.setOffline(false);
   }

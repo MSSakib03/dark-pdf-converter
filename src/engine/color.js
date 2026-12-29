@@ -115,11 +115,12 @@ export function createMapper(theme, opts = {}) {
     const vivid = smoothstep(0.06, 0.16, C);
     const keepL = Math.min(Math.max(L, 0.5), 0.82);
     const Lout = inv + (keepL - inv) * vivid;
-    const gain = Lout < L ? 1 + (chromaGain - 1) * (1 - vivid) : 1;
+    const gain = 1 + (chromaGain - 1) * (1 - vivid) * smoothstep(0, 0.12, L - Lout); // little by little: a gradient must not get a seam
     return oklchToRgb(Lout, C * gain, h);
   }
 
   /** Ensure foreground has at least `target` contrast against backdrop, moving only lightness. */
+  // a little more than the target: colours are written with 8 bits
   function ensureContrast(fg, backdrop, target = minTextContrast) {
     if (contrast(fg, backdrop) >= target) return fg;
     const [L, C, h] = rgbToOklch(fg);
@@ -129,7 +130,7 @@ export function createMapper(theme, opts = {}) {
       for (let i = 0; i < 20; i++) {
         const mid = (lo + hi) / 2;
         const c = oklchToRgb(mid, C, h);
-        if (contrast(c, backdrop) >= target) { best = c; hi = mid; } else lo = mid;
+        if (contrast(c, backdrop) >= target + 0.04) { best = c; hi = mid; } else lo = mid;
       }
       return best;
     };
@@ -145,7 +146,7 @@ export function createMapper(theme, opts = {}) {
     let r = cache.get(key);
     if (!r) {
       const base = mapPaint(rgb);
-const on = backdrop ?? bg;
+      const on = backdrop ?? bg;
       // on a box that keeps a bright colour (a yellow marker) the designed colour reads best: black stays black
       r = contrast(base, on) < minTextContrast && contrast(rgb, on) >= minTextContrast ? rgb : ensureContrast(base, on);
       cache.set(key, r);
@@ -169,11 +170,31 @@ const on = backdrop ?? bg;
 
   /**
    * Colour to paint with the Screen blend mode in place of a Multiply/Darken paint: the page background
-   * becomes a dimmed tint of the original colour, and light text underneath stays light.
+   * becomes a dimmed tint of the original colour, and light text underneath stays light. (See tintMode.)
    */
   function screenPaint(rgb) {
-    return bg.map((b, i) => clamp01(1 - (1 - (b + (rgb[i] - b) * 0.4)) / Math.max(0.05, 1 - b)));
+    if (bgL > 0.6) return rgb; // on light paper the designed blend mode works
+    // as strong as the text on it allows
+    let k = 0.4;
+    while (k > 0.16 && contrast(text, bg.map((b, i) => b + (rgb[i] - b) * k)) < 4.5) k -= 0.03;
+    return bg.map((b, i) => clamp01(1 - (1 - (b + (rgb[i] - b) * k)) / Math.max(0.05, 1 - b)));
   }
 
-  return { bg, text, link, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, isDeep, ensureContrast };
+  // blend modes in place of Multiply/Darken: for tints (with screenPaint), and for what has its new colours already
+  const tintMode = bgL > 0.6 ? "Multiply" : "Screen", mixMode = bgL > 0.6 ? "Darken" : "Lighten";
+
+  return { bg, text, link, tintMode, mixMode, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, isDeep, ensureContrast };
+}
+
+/**
+ * The mapper for the other direction (a dark page made light): colours that were chosen for a dark page, on white.
+ * The lightness is turned round, starting from the usual level of a dark background; hues stay.
+ */
+export function createLightMapper() {
+  const base = createMapper({ bg: "#FFFFFF", text: "#111111" });
+  const turn = (rgb) => { const [L, C, h] = rgbToOklch(rgb), l = clamp01((L - 0.27) / 0.73); return oklchToRgb(1 - l * 0.85, C, h); };
+  const mapText = (rgb, backdrop) => base.ensureContrast(turn(rgb), backdrop ?? base.bg);
+  /** For Multiply in place of Screen: the tint of a highlight, at full brightness. */
+  const multiplyPaint = (rgb) => { const mx = Math.max(...rgb, 0.05); return rgb.map((v) => clamp01(v / mx)); };
+  return { ...base, mapPaint: turn, mapSurface: turn, mapText, screenPaint: multiplyPaint };
 }

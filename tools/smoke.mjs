@@ -616,5 +616,123 @@ check("white inline image turns dark", luma(pixel(run(makePdf([{ content: "q 200
   check("helpers that prepare images give the same file", a.length === b.length && (first < 0 || a.length - first <= 80) && taken >= 10, `${taken} images taken, lengths ${a.length}/${b.length}`);
 }
 
+// ---- what stands on what: hand-made pages, and Office and web files ----
+/** A one-page PDF (300 x 300) from its source. res: entries of the resources; objects: further ones, from number 6. */
+function rawPdf(content, res = "", objects = {}, page = "", root = "") {
+  const all = { 1: `<</Type/Catalog/Pages 2 0 R${root}>>`, 2: "<</Type/Pages/Kids[3 0 R]/Count 1>>", 3: `<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>${res}>>${page}>>`,
+    4: ["", content], 5: "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>", ...objects };
+  let s = "%PDF-1.7\n";
+  const at = {}, last = Math.max(...Object.keys(all).map(Number));
+  for (const [n, o] of Object.entries(all)) { at[n] = s.length; s += `${n} 0 obj\n${Array.isArray(o) ? `<<${o[0]}/Length ${o[1].length}>>\nstream\n${o[1]}\nendstream` : o}\nendobj\n`; }
+  const x = s.length;
+  s += `xref\n0 ${last + 1}\n0000000000 65535 f \n`;
+  for (let n = 1; n <= last; n++) s += at[n] === undefined ? "0000000000 65535 f \n" : `${String(at[n]).padStart(10, "0")} 00000 n \n`;
+  return Uint8Array.from(`${s}trailer<</Size ${last + 1}/Root 1 0 R>>\nstartxref\n${x}\n%%EOF`, (c) => c.charCodeAt(0));
+}
+/** Colour of the letters of a page: { "text": [r, g, b] } by run of one colour, as 0..1. */
+function inks(bytes, page = 0) {
+  const out = {};
+  mupdf.Document.openDocument(bytes, "application/pdf").loadPage(page).toStructuredText().walk({ onChar(c, _o, _f, _s, _q, color) { const k = color.map((v) => v.toFixed(2)).join(); out[k] = (out[k] ?? "") + c; } });
+  return Object.fromEntries(Object.entries(out).map(([k, v]) => [v, k.split(",").map(Number)]));
+}
+const lightInk = (c) => !!c && Math.min(...c) > 0.7, darkInk = (c) => !!c && Math.max(...c) < 0.1;
+const words = (t, y = 140, x = 30) => `BT /F1 20 Tf ${x} ${y} Td (${t}) Tj ET`;
+const axial = (a, b) => `<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 300 0]/Extend[true true]/Function<</FunctionType 2/N 1/Domain[0 1]/C0[${a}]/C1[${b}]>>>>`;
+for (const [name, want, input] of [
+  ["on a faint grey panel", lightInk, rawPdf(`/G gs 0 g 20 100 260 100 re f /N gs ${words("ink")}`, "/ExtGState<</G<</ca 0.08>>/N<</ca 1>>>>")],
+  ["on a bright gradient", darkInk, rawPdf(`q 20 100 260 100 re W n /S sh Q 0 g ${words("ink")}`, `/Shading<</S ${axial("1 0.9 0.1", "1 0.6 0")}>>`)],
+  ["next to a header whose form is clipped", lightInk, rawPdf(`/F Do 0 g ${words("ink")}`, "/XObject<</F 6 0 R>>", { 6: ["/Type/XObject/Subtype/Form/BBox[0 250 300 300]", "0.1 0.15 0.4 rg 0 0 300 300 re f"] })],
+  ["inside a frame", lightInk, rawPdf(`1 0.8 0 rg 20 20 260 230 re 40 40 220 190 re f* 0 g ${words("ink", 140, 80)}`)],
+  ["on a turned yellow square", darkInk, rawPdf(`q 0.7071 0.7071 -0.7071 0.7071 150 60 cm 1 1 0 rg 0 0 120 120 re f Q 0 g ${words("ink", 140, 135)}`)],
+  ["over a layer that is switched off", lightInk, rawPdf(`/OC /L BDC 0.1 0.15 0.4 rg 20 100 260 100 re f EMC 0 g ${words("ink")}`, "/Properties<</L 6 0 R>>", { 6: "<</Type/OCG/Name(x)>>" }, "", "/OCProperties<</OCGs[6 0 R]/D<</OFF[6 0 R]>>>>")],
+  ["on a very thick yellow line", darkInk, rawPdf(`1 1 0 RG 40 w 20 147 m 280 147 l S 0 g ${words("ink")}`)],
+  ["below letters filled with a gradient", lightInk, rawPdf(`q BT /F1 40 Tf 7 Tr 30 220 Td (AB) Tj ET /S sh Q 0 g ${words("ink")}`, `/Shading<</S ${axial("1 0.6 0", "1 0.3 0")}>>`)],
+]) { const c = inks(run(input).bytes); check(`black text ${name} is readable`, want(c.ink ?? Object.entries(c).find(([k]) => k.endsWith("ink"))?.[1]), JSON.stringify(c)); }
+{
+  const oval = Array.from({ length: 60 }, (_, k) => `${(150 + 110 * Math.cos((k / 30) * Math.PI)).toFixed(2)} ${(147 + 40 * Math.sin((k / 30) * Math.PI)).toFixed(2)} ${k ? "l" : "m"}`).join(" ");
+  const b = run(rawPdf(`0.12 0.35 0.7 rg ${oval} h f 1 g ${words("white", 140, 120)}`)).bytes;
+  check("an oval drawn as a polygon keeps its colour under white text", contrast(pixel(b, 0, 60, 147).map((v) => v / 255), [1, 1, 1]) > 4.5, JSON.stringify(pixel(b, 0, 60, 147)));
+  const dark = "\x10".repeat(75), mask = (f) => ["/Type/XObject/Subtype/Image/Width 5/Height 5/BitsPerComponent 8/ColorSpace/DeviceGray", Array.from({ length: 25 }, (_, k) => (f(k % 5, Math.floor(k / 5)) ? "\xff" : "\0")).join("")];
+  const im = (m) => [`/Type/XObject/Subtype/Image/Width 5/Height 5/BitsPerComponent 8/ColorSpace/DeviceRGB/SMask ${m} 0 R`, dark];
+  const two = run(rawPdf("q 100 0 0 100 20 100 cm /A Do Q q 100 0 0 100 160 100 cm /B Do Q", "/XObject<</A 6 0 R/B 7 0 R>>", { 6: im(8), 7: im(9), 8: mask((x) => x < 2), 9: mask((x) => x > 2) })).bytes;
+  check("two images with the same pixels keep their own masks", luma(pixel(two, 0, 30, 150)) > 150 && luma(pixel(two, 0, 110, 150)) < 60 && luma(pixel(two, 0, 170, 150)) < 60 && luma(pixel(two, 0, 250, 150)) > 150);
+  const inline = inks(run(rawPdf(`q 20 0 0 20 200 200 cm BI /W 2 /H 2 /BPC 8 /CS /G ID \x20\x40\x60\x70EI Q 0 g ${words("one")} q 20 0 0 20 200 100 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x20 EI Q`)).bytes);
+  check("text after an inline image is kept", Object.keys(inline).join().includes("one"), JSON.stringify(inline));
+  const paper = THEMES.find((t) => t.id === "sepia"), mark = run(rawPdf(`${words("marked")} /M gs 1 1 0 rg 20 130 200 30 re f`, "/ExtGState<</M<</BM/Multiply>>>>"), { theme: paper }).bytes, y = pixel(mark, 0, 200, 135);
+  check("a highlight stays visible on a paper theme", y[0] - y[2] > 90, JSON.stringify(y));
+  const twice = rawPdf(`0 g ${words("page")} 0.9 g 50 50 50 50 re f`), src = new TextDecoder("latin1").decode(twice).replace("/Kids[3 0 R]/Count 1", "/Kids[3 0 R 3 0 R]/Count 2"), rep = run(Uint8Array.from(src, (c) => c.charCodeAt(0))).bytes;
+  check("a page that is listed twice is converted once", String(pixel(rep, 0, 70, 70)) === String(pixel(rep, 1, 70, 70)) && lightInk(inks(rep, 1).page), JSON.stringify(inks(rep, 1)));
+}
+{ // merging: links, bookmarks and what is written in comments
+  const one = rawPdf(words("text"), "", { 6: "<</Type/Annot/Subtype/Link/Rect[20 130 100 160]/Border[0 0 0]/A<</S/URI/URI(https://example.org/)>>>>", 7: "<</Type/Annot/Subtype/Link/Rect[120 130 200 160]/Border[0 0 0]/Dest[3 0 R/Fit]>>" }, "/Annots[6 0 R 7 0 R]");
+  const m = new mupdf.PDFDocument(mergeToPdf(mupdf, [{ bytes: one, kind: "pdf", name: "a" }, { bytes: one, kind: "pdf", name: "b" }]).bytes), links = m.loadPage(1).getLinks();
+  check("merged pages keep their links", links.length === 2 && links.some((l) => l.isExternal()) && links.some((l) => !l.isExternal() && m.resolveLink(l) === 1));
+}
+{
+  const enc8 = (v) => new TextEncoder().encode(v), dec8 = (v) => new TextDecoder().decode(v), W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  const word2 = (body, styles = "") => dec8(fflate.unzipSync(convertDocx(mupdf, fflate, fflate.zipSync({ "word/document.xml": enc8(`<w:document ${W}><w:body>${body}</w:body></w:document>`), "word/styles.xml": enc8(`<w:styles ${W}>${styles}</w:styles>`) }), { theme }).bytes)["word/document.xml"]);
+  const r = "<w:r><w:t>x</w:t></w:r>", shd = (c) => `<w:shd w:val="clear" w:color="auto" w:fill="${c}"/>`, black = /<w:color w:val="000000"\/>/;
+  check("docx: plain text in a yellow cell is black", black.test(word2(`<w:tbl><w:tr><w:tc><w:tcPr>${shd("FFFF00")}</w:tcPr><w:p>${r}</w:p></w:tc></w:tr></w:tbl>`)));
+  check("docx: text on a fill that a style gives is readable", black.test(word2(`<w:p><w:pPr><w:pStyle w:val="Y"/></w:pPr><w:r><w:rPr><w:color w:val="000000"/></w:rPr><w:t>x</w:t></w:r></w:p>`, `<w:style w:type="paragraph" w:styleId="Y"><w:pPr>${shd("FFFF00")}</w:pPr></w:style>`)));
+  check("docx: the shading of a paragraph mark is not the paragraph's", !black.test(word2(`<w:p><w:pPr><w:rPr>${shd("FFFF00")}</w:rPr></w:pPr>${r}</w:p>`).replace(/<w:pPr>[\s\S]*?<\/w:pPr>/, "")));
+  check("docx: highlighted text with a white shading is readable", black.test(word2(`<w:p><w:r><w:rPr><w:highlight w:val="yellow"/>${shd("FFFFFF")}</w:rPr><w:t>x</w:t></w:r></w:p>`)));
+  const web = (text, name = "a.html") => dec8(convertFile(mupdf, fflate, typeof text === "string" ? enc8(text) : text, { theme, fileName: name }).bytes);
+  check("html: black text on a yellow box stays black", /\.a\{background:#CDCD00;color:#000000\}/.test(web("<html><head><style>.a{background:#ffff00;color:#000}</style></head></html>")));
+  check("html: colours in variables", /--c-dkt:#F6F6F6/.test(web("<style>:root{--c:#000}p{color:var(--c)}</style>")) && /color:var\(--c-dkt,var\(--c\)\)/.test(web("<style>:root{--c:#000}p{color:var(--c)}</style>")));
+  check("html: an example of code in the text is left alone", web('<pre>&lt;p style="color:red"&gt;</pre>').includes('style="color:red"'));
+  check("html: Windows-1252 is read and written as UTF-8", web(Uint8Array.from('<meta charset="windows-1252"><p>caf\xe9', (c) => c.charCodeAt(0))).includes("café"));
+  check("markdown: indented lines with a # do not hang", /<pre><code># x/.test(web("a\n\n    # x\n", "a.md")) && /<h1>T<\/h1>/.test(web(" # T", "a.md")));
+  check("markdown: addresses with _ and lists that start at 3", /href="http:\/\/a\.b\/_c_\/d"/.test(web("[x](http://a.b/_c_/d)", "a.md")) && /<ol start="3">/.test(web("3. c\n4. d", "a.md")));
+}
+
+{ // forms that paint with the colours of the page, thick lines, drawings, highlighters
+  const F = "/Type/XObject/Subtype/Form/BBox[0 0 300 300]/Group<</S/Transparency>>", white = (y) => `1 g ${words("white", y)}`;
+  let b = run(rawPdf(`q /G gs 1 1 0 rg /A Do Q 0 g ${words("black", 220)} q /G gs 0 0 .4 rg /B Do Q ${white(120)}`, "/ExtGState<</G<</ca 0.8>>>>/XObject<</A 6 0 R/B 7 0 R>>", { 6: [F, "20 200 260 60 re f"], 7: [F, "20 100 260 60 re f"] })).bytes, c = inks(b);
+  check("text on boxes drawn by forms in the colour of the page", darkInk(c.black) && lightInk(c.white), JSON.stringify(c));
+  b = run(rawPdf(`0 .1 .3 rg 20 200 260 80 re f ${white(250)} 10 w 1 G 40 220 m 200 220 l S`)).bytes;
+  check("a thick white line on a dark banner stays white", luma(pixel(b, 0, 100, 220)) > 230, JSON.stringify(pixel(b, 0, 100, 220)));
+  const strips = Array.from({ length: 32 }, (_, k) => `${(0.12 + k * 0.0115).toFixed(3)} g ${20 + k * 8} 100 8.4 100 re f`).join(" ");
+  b = run(rawPdf(`${strips} ${white(140)}`)).bytes;
+  check("a gradient made of strips has no seam", Array.from({ length: 31 }, (_, k) => Math.abs(luma(pixel(b, 0, 28 + k * 8, 110)) - luma(pixel(b, 0, 20 + k * 8, 110)))).every((d) => d < 12));
+  b = run(rawPdf("0.1 0.2 0.45 rg 0 100 300 150 re f 1 g 40 120 m 60 120 l 60 200 l 40 200 l h f 100 120 m 160 120 l 160 135 l 118 135 l 118 200 l 100 200 l h f 200 120 m 200 180 l 250 150 l f")).bytes;
+  check("white letters and icons drawn as shapes stay white on a dark banner", [[50, 160], [108, 180], [215, 150]].every(([x, y]) => luma(pixel(b, 0, x, y)) > 230));
+  b = run(rawPdf(`0 g ${words("IIIIIIII", 200, 60)} /M gs 1 1 0 RG 22 w 50 207 m 200 207 l S`, "/ExtGState<</M<</BM/Multiply>>>>")).bytes;
+  const at = Array.from({ length: 80 }, (_, k) => luma(pixel(b, 0, 60 + k * 0.6, 207)));
+  check("text below a highlighter stroke is seen", Math.max(...at) - Math.min(...at) > 90, `${Math.min(...at) | 0} to ${Math.max(...at) | 0}`);
+  const two = new TextDecoder("latin1").decode(rawPdf(words("page"))).replace("/Kids[3 0 R]/Count 1", "/Kids[3 0 R null]/Count 2"), r = run(Uint8Array.from(two, (x) => x.charCodeAt(0)));
+  check("a page that is missing in a damaged file does not cost the others", r.report.pages === 1 && r.report.pageReports[1].type === "missing");
+}
+{ // Office files: what the text stands on
+  const enc8 = (v) => new TextEncoder().encode(v), dec8 = (v) => new TextDecoder().decode(v), W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"', A = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const word3 = (body, styles = "", part = "word/document.xml") => dec8(fflate.unzipSync(convertDocx(mupdf, fflate, fflate.zipSync({ "word/document.xml": enc8(`<w:document ${W}><w:body>${body}</w:body></w:document>`), "word/styles.xml": enc8(`<w:styles ${W}>${styles}</w:styles>`) }), { theme }).bytes)[part]);
+  const r = (t = "x") => `<w:r><w:t>${t}</w:t></w:r>`, shd = (c) => `<w:shd w:val="clear" w:color="auto" w:fill="${c}"/>`, black = /<w:color w:val="000000"\/>/;
+  check("docx: no letters are lost", word3(`<w:p>${r("keep-alive, done-for-you")}</w:p>`).includes("keep-alive, done-for-you"));
+  check("docx: a table inside a yellow cell", black.test(word3(`<w:tbl><w:tr><w:tc><w:tcPr>${shd("FFFF00")}</w:tcPr><w:tbl><w:tblPr/><w:tr><w:tc><w:p>${r()}</w:p></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>`)));
+  check("docx: properties of a part of a table style stay inside it", /<w:tblStylePr w:type="firstRow"><w:rPr>/.test(word3("", `<w:style w:type="table" w:styleId="T"><w:tblStylePr w:type="firstRow"><w:tcPr>${shd("FFFF00")}</w:tcPr></w:tblStylePr></w:style>`, "word/styles.xml")));
+  check("docx: shading that was switched off by hand", !black.test(word3(`<w:p><w:pPr><w:pStyle w:val="Y"/>${shd("auto")}</w:pPr><w:r><w:rPr><w:color w:val="000000"/></w:rPr><w:t>x</w:t></w:r></w:p>`, `<w:style w:type="paragraph" w:styleId="Y"><w:pPr>${shd("FFFF00")}</w:pPr></w:style>`)));
+  check("docx: one set of properties for a paragraph mark with a tracked change", (word3(`<w:tbl><w:tr><w:tc><w:tcPr>${shd("FFFF00")}</w:tcPr><w:p><w:pPr><w:numPr/><w:rPr><w:b/><w:rPrChange w:id="1"><w:rPr/></w:rPrChange></w:rPr></w:pPr>${r()}</w:p></w:tc></w:tr></w:tbl>`).match(/<w:pPr>[\s\S]*?<\/w:pPr>/)[0].match(/<w:rPr>/g) ?? []).length === 1);
+  const sp = (y, fill, text) => `<p:sp><p:spPr><a:xfrm><a:off x="100" y="${y}"/><a:ext cx="800" cy="100"/></a:xfrm>${fill}</p:spPr><p:txBody><a:bodyPr/><a:p>${text ? `<a:r><a:rPr><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:rPr><a:t>${text}</a:t></a:r>` : ""}</a:p></p:txBody></p:sp>`, fill = (c, alpha = "") => `<a:solidFill><a:srgbClr val="${c}">${alpha ? `<a:alpha val="${alpha}"/>` : ""}</a:srgbClr></a:solidFill>`;
+  const slide = (shapes) => dec8(fflate.unzipSync(convertFile(mupdf, fflate, fflate.zipSync({ "ppt/presentation.xml": enc8(`<p:presentation ${A}/>`), "ppt/slides/slide1.xml": enc8(`<p:sld ${A}><p:cSld><p:spTree>${shapes}</p:spTree></p:cSld></p:sld>`) }), { theme }).bytes)["ppt/slides/slide1.xml"]);
+  const inkOf = (x, t) => new RegExp(`srgbClr val="(\\w{6})"/></a:solidFill></a:rPr><a:t>${t}`).exec(x)?.[1];
+  check("pptx: a text box over a light rectangle", inkOf(slide(sp(0, fill("F2F2F2"), "") + sp(0, "<a:noFill/>", "over")), "over") === "F6F6F6");
+  check("pptx: text on a faint colour goes by the slide", inkOf(slide(sp(0, fill("FFC000", "20000"), "faint")), "faint") === "F6F6F6" && inkOf(slide(sp(0, fill("FFC000"), "full")), "full") === "000000");
+  const S = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"', rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const book = fflate.unzipSync(convertFile(mupdf, fflate, fflate.zipSync({ "xl/workbook.xml": enc8(`<workbook ${S}><sheets/></workbook>`), "[Content_Types].xml": enc8("<Types></Types>"), "xl/styles.xml": enc8(`<styleSheet ${S}><fonts><font><sz val="11"/><color theme="1"/></font></fonts><fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders><border/></borders><cellXfs><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs></styleSheet>`),
+    "xl/worksheets/sheet1.xml": enc8(`<worksheet ${S}><sheetData><row r="1"><c r="A1" t="str"><v>Head</v></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData><tableParts><tablePart/></tableParts></worksheet>`), "xl/worksheets/_rels/sheet1.xml.rels": enc8(`<Relationships><Relationship Id="r1" Type="${rel}/table" Target="../tables/table1.xml"/></Relationships>`), "xl/tables/table1.xml": enc8(`<table ${S} ref="A1:B2"><tableStyleInfo name="TableStyleMedium2" showRowStripes="1"/></table>`) }), { theme }).bytes);
+  check("xlsx: a table keeps the look of its style", /<c [^>]*r="B1"/.test(dec8(book["xl/worksheets/sheet1.xml"])) && /<fgColor rgb="FF4472C4"\/>/.test(dec8(book["xl/styles.xml"])));
+  const web = (text, name = "a.html") => dec8(convertFile(mupdf, fflate, enc8(text), { theme, fileName: name }).bytes);
+  check("html: a white card in a yellow box", /<div style="background:#262626;color:#F6F6F6">/.test(web('<div style="background:#ffeb3b">a<div style="background:#fff">b</div></div>')));
+  check("html: opacity from a variable", /background:rgba\(38,38,38,var\(--o\)\)/.test(web("<style>p{background:rgb(255 255 255/var(--o))}</style>").replace(/var\(--o-dks,var\(--o\)\)/, "var(--o)")));
+  check("html: cells without end tags", /<font color="#5387FF">/i.test(web("<table><tr><td bgcolor=yellow>a<tr><td><font color=navy>b</font></table>")));
+  const wsp = (y, h, fill, text = "") => `<w:p><w:r><w:drawing><wp:anchor behindDoc="0" relativeHeight="${y}"><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>${y}</wp:posOffset></wp:positionV><wp:extent cx="900000" cy="${h}"/><wps:wsp><wps:spPr>${fill}</wps:spPr>${text ? `<wps:txbx><w:txbxContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx>` : ""}</wps:wsp></wp:anchor></w:drawing></w:r></w:p>`;
+  check("docx: a text box over a bright shape, and one beside it", /w:val="000000"\/><\/w:rPr><w:t>on it/.test(word3(wsp(1000, 900000, fill("FFC000")) + wsp(200000, 300000, "<a:noFill/>", "on it"))) && !/w:val="000000"\/><\/w:rPr><w:t>beside/.test(word3(wsp(1000, 900000, fill("FFC000")) + wsp(2000000, 300000, "<a:noFill/>", "beside"))));
+  check("html: the text of a rule on a box of another rule", /color:#000000[^>]*><b>x/.test(web('<style>td.y{background:#ffc000}p.t{color:#000000}</style><table><tr><td class="y"><p class="t"><b>x</b></p></td></tr></table>')) && !/<p[^>]*style/.test(web('<style>td.y:hover{background:#ffc000}p.t{color:#000000}</style><table><tr><td class="y"><p class="t">x</p></td></tr></table>')));
+  check("pptx: a dark panel under light text stays dark", (() => { const x = slide(sp(0, fill("1F2A44"), "") + sp(0, "<a:noFill/>", "light").replace('val="000000"', 'val="FFFFFF"')); return x.includes('val="1F2A44"') && inkOf(x, "light") === "FFFFFF"; })());
+  check("pptx: a slide file without a background gets one", (() => { const f = fflate.unzipSync(convertFile(mupdf, fflate, fflate.zipSync({ "ppt/presentation.xml": enc8(`<p:presentation ${A}/>`), "ppt/slideMasters/slideMaster1.xml": enc8(`<p:sldMaster ${A}><p:cSld><p:spTree/></p:cSld><p:clrMap bg1="lt1" tx1="dk1"/></p:sldMaster>`), "ppt/slides/slide1.xml": enc8(`<p:sld ${A}><p:cSld><p:spTree/></p:cSld></p:sld>`) }), { theme }).bytes); return /<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="262626"/.test(dec8(f["ppt/slideMasters/slideMaster1.xml"])); })());
+  check("pptx: a note about a hidden fill is no fill", inkOf(slide(sp(0, `<a:noFill/><a:extLst><a:ext uri="x">${fill("FFFFFF")}</a:ext></a:extLst>`, "open")), "open") === "F6F6F6");
+  check("css: a variable that starts as transparent", /--b-dks:/.test(web("<style>.a{--b:transparent;background:var(--b)}.c{--b:#ffffff}</style>")) && /background:var\(--b-dks/.test(web("<style>.a{--b:transparent;background:var(--b)}.c{--b:#ffffff}</style>")));
+  check("markdown: a badge with its addresses at the end", web("[![B][i]][l]\n\n[i]: https://a.b/x.svg\n[l]: https://l.l\n", "a.md").includes('<a href="https://l.l"><img alt="B" src="https://a.b/x.svg"/></a>'));
+}
+
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 process.exit(failed ? 1 : 0);

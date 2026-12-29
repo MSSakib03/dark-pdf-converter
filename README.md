@@ -1,6 +1,6 @@
 # Dark PDF Converter
 
-Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB and image files to **Dark Mode** — free, private, and entirely in your browser.
+Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB, text and image files to **Dark Mode** — free, private, and entirely in your browser.
 
 **Live:** https://mssakib03.github.io/dark-pdf-converter/
 
@@ -18,6 +18,7 @@ Convert PDF, scanned PDF, Word, PowerPoint, Excel, EPUB and image files to **Dar
 - **Choose the pages.** Leave pages out, convert only some ("1-5, 10"), turn a page, or draw a box around a part
   that must stay as in the original (a photo, a chart, a stamp).
 - **Merge.** The converted PDFs and pictures as one PDF, in the order of the list, with a bookmark per file.
+  Links, comments and the bookmarks of the files stay; filled form fields become part of the page.
 - **Back to light.** A dark PDF can be made white again for printing; photos stay as they are.
 - **Save as PDF.** Word documents and text files can be printed to a dark PDF with the print dialog of the browser.
 - **Share menu.** Once installed on a phone, files can be sent to the app from the share menu of other apps.
@@ -62,7 +63,7 @@ node tools/cli.mjs input.pdf output-dark.pdf word
 ```
 
 Run it without arguments to see all options. Theme ids: `word`, `amoled`, `deep-black`, `dark-gray`, `standard-gray`, `charcoal`, `soft-dark`, `warm-dark`,
-`sepia-dark`, `cool-dark`, `blue-dark`, `midnight`, `green-dark`, `high-contrast`, `night-red`.
+`sepia-dark`, `cool-dark`, `blue-dark`, `midnight`, `green-dark`, `high-contrast`, `night-red`, and the light paper tones `sepia`, `soft-paper`, `green-tint`.
 
 ## How it works
 
@@ -84,7 +85,7 @@ Development notes and measurements are in [DEVLOG.md](DEVLOG.md); a complete pro
 - DOCX → dark PDF goes through the print dialog of the browser ("Save as PDF" in the preview): the pages are the
   approximate preview, not Word's own layout. For the exact layout, export a PDF from Word and convert that PDF.
 - Text, Markdown and HTML files become a dark HTML page, not a PDF (the PDF engine has no Bengali or Arabic font);
-  "Save as PDF" prints it. Markdown: headings, lists, quotes, code, links, bold and italic; no tables.
+  "Save as PDF" prints it. Markdown: headings, lists, quotes, code, links, tables, bold and italic.
 - A PDF made light again has its text twice in the file (searching finds each hit twice). Bright drawings on a dark
   page turn dark, as text does.
 - The share menu needs the installed app and a browser that supports it (Chrome and Edge on Android); it was

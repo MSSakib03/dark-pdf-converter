@@ -3,6 +3,7 @@
 import { buildLut, classify, classifyMasked, transform, _internal as IMG } from "./images.js";
 import { createMapper } from "./color.js";
 import { processScan } from "./scan.js";
+import { decodeText } from "./css.js";
 import { ConversionError } from "./errors.js";
 
 /** Decode to an RGB(A) pixmap owned by the caller. */
@@ -43,6 +44,13 @@ function convertPixels(pix, mapper, lut, { photoDim = 1, mode = "auto", document
   return cls;
 }
 
+function meanColor(pix) {
+  const w = pix.getWidth(), h = pix.getHeight(), row = pix.getStride(), nc = row / w, px = pix.getPixels(), sum = [0, 0, 0];
+  let n = 0;
+  for (let y = 0; y < 24; y++) for (let x = 0; x < 24; x++) { const i = Math.floor(((y + 0.5) / 24) * h) * row + Math.floor(((x + 0.5) / 24) * w) * nc; for (let c = 0; c < 3; c++) sum[c] += px[i + c]; n++; }
+  return sum.map((v) => Math.round(v / n).toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
 /** Tinted or grey paper with ink: most of the picture is one light, low-colour level. */
 function isPage(px, w, h, nc) {
   const hist = new Uint32Array(64);
@@ -60,19 +68,27 @@ function isPage(px, w, h, nc) {
   return p90 * 4 > 110 && p90 < 62 && near > n * 0.6 && dark > n * 0.005 && dark < n * 0.35 && colourful < n * 0.1;
 }
 
-/** Recolour the PNG/JPEG files whose names match in an unpacked archive; returns how many changed. */
-export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart", photoDim = 1 }) {
-  if (imageMode === "keep" && photoDim >= 1) return 0;
+/**
+ * Recolour the pictures whose names match in an unpacked archive; returns how many changed.
+ * svg: how SVG pictures are recoloured (as text). turn: phone photos are turned upright, where the program that shows
+ * the file goes by the note in the photo (it is lost when the picture is made again).
+ * photos: a Map that gets the pictures that keep their colours, with their mean colour as six hex digits.
+ */
+export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart", photoDim = 1, svg = null, turn = false, photos = null }) {
+  if (imageMode === "keep" && photoDim >= 1 && !photos) return 0;
   const lut = buildLut(mapper);
   let count = 0;
   for (const name of Object.keys(files)) {
+    if (svg && imageMode !== "keep" && match.test(name) && /\.svg$/i.test(name)) { files[name] = new TextEncoder().encode(svg(decodeText(files[name], true))); count++; continue; }
     if (!match.test(name) || !/\.(png|jpe?g)$/i.test(name)) continue;
     let pix = null;
     try {
       pix = decode(mupdf, files[name]);
+      if (turn && /jpe?g$/i.test(name)) pix = upright(mupdf, pix, exifOrientation(files[name]));
       let cls = "photo";
       if (imageMode === "keep") { const px = pix.getPixels(), nc = pix.getStride() / pix.getWidth(); for (let i = 0; i < px.length; i += nc) for (let c = 0; c < 3; c++) px[i + c] *= photoDim; }
       else cls = convertPixels(pix, mapper, lut, { photoDim });
+      if (cls === "photo") photos?.set(name, meanColor(pix));
       if (cls === "photo" && photoDim >= 1) continue;
       // the file name (and its content type) stays the same, so keep the format
       files[name] = (/png$/i.test(name) ? pix.asPNG() : pix.asJPEG(88)).slice();
@@ -83,7 +99,7 @@ export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart",
 }
 
 /** EXIF orientation (1-8) of a JPEG: phone photos are stored sideways and turned by the viewer. */
-function exifOrientation(b) {
+export function exifOrientation(b) {
   for (let i = 2; i + 4 < b.length && b[i] === 0xff;) {
     const marker = b[i + 1], len = b[i + 2] * 256 + b[i + 3];
     if (marker === 0xda || len < 2) break;
@@ -135,4 +151,18 @@ export function convertImageFile(mupdf, input, { theme, imageMode = "smart", pho
   } finally { pix.destroy(); }
   const warnings = type === "photo" && photoDim >= 1 ? ["This looks like a photo, so it was left as it is. Choose Invert in the preview to convert it anyway."] : [];
   return { bytes, report: { pages: 1, ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings, pageReports: [{ page: 1, type }] } };
+}
+
+/**
+ * Drawings in the old Windows formats (EMF, WMF: formulas, embedded tables) cannot be recoloured, and are mostly black
+ * on nothing: they get white paper behind them. xml: a part, rels: its relationships.
+ */
+export function onPaper(xml, rels) {
+  const ids = [...rels.matchAll(/<Relationship\b[^>]*>/g)].filter((m) => /\bTarget="[^"]*\.(?:emf|wmf)"/i.test(m[0])).map((m) => /\bId="([^"]*)"/.exec(m[0])?.[1]);
+  if (!ids.length) return xml;
+  const old = (b, re) => ids.includes(re.exec(b)?.[1]), white = '<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>';
+  return xml.replace(/<(pic|p|xdr):pic(?=[\s>])[\s\S]*?<\/\1:pic>/g, (b) => (!old(b, /\br:embed="([^"]+)"/) ? b : b.replace(/(<(?:pic|p|xdr):spPr\b[^>]*>)([\s\S]*?)(<\/(?:pic|p|xdr):spPr>)/, (m, a, inner, z) => {
+    if (/<a:(?:solid|grad|patt|blip)Fill\b/.test(inner.replace(/<a:extLst>[\s\S]*?<\/a:extLst>/g, "").replace(/<a:ln\b[\s\S]*?<\/a:ln>/g, ""))) return m;
+    return a + inner.replace(/(<\/a:prstGeom>|<a:prstGeom\b[^>]*\/>|<\/a:custGeom>)(\s*<a:noFill\s*\/>)?/, (_, g) => g + white) + z;
+  }))).replace(/<v:shape\b[^>]*>(?=(?:(?!<\/v:shape>)[\s\S])*?<v:imagedata\b[^>]*\br:id="([^"]+)")/g, (tag, id) => (ids.includes(id) ? tag.replace(/\s(?:filled|fillcolor)="[^"]*"/g, "").replace(/>$/, ' filled="t" fillcolor="white">') : tag));
 }

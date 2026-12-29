@@ -87,8 +87,37 @@ const csp = (): Plugin => ({
   transformIndexHtml: (html) => html.replace("<head>", `<head>\n    <meta http-equiv="Content-Security-Policy" content="${CSP}" />`),
 });
 
-/** licenses.txt: the licence of this app and of every library shipped in the page and workers. */
-const SHIPPED = ["mupdf", "fflate", "react", "react-dom", "scheduler", "docx-preview", "jszip", "tesseract.js", "tesseract.js-core"];
+/**
+ * licenses.txt: the licence of this app and of every library shipped in the page and workers: all runtime
+ * dependencies and theirs, except the ones that only run in Node or while installing.
+ */
+const NOT_SHIPPED = new Set(["node-fetch", "whatwg-url", "tr46", "webidl-conversions", "opencollective-postinstall", "loose-envify", "js-tokens"]);
+function shipped() {
+  const all = new Set(Object.keys(JSON.parse(readFileSync("package.json", "utf8")).dependencies).filter((n) => !n.startsWith("@tesseract.js-data/")));
+  for (const name of all) for (const n of Object.keys(JSON.parse(readFileSync(`node_modules/${name}/package.json`, "utf8")).dependencies ?? {})) if (!NOT_SHIPPED.has(n)) all.add(n);
+  return [...all].sort();
+}
+/** Compiled into tesseract.js/dist/worker.min.js, so they are not in node_modules. */
+const IN_OCR_WORKER = `buffer (part of tesseract.js) — MIT
+Copyright (c) Feross Aboukhadijeh, and other contributors.
+
+base64-js (part of tesseract.js) — MIT
+Copyright (c) 2014 Jameson Little
+
+The text of the MIT licence is included above, for example with react.
+
+ieee754 (part of tesseract.js) — BSD-3-Clause
+Copyright 2008 Fair Oaks Labs, Inc.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`;
 const licenses = (): Plugin => ({
   name: "dark-pdf-licenses",
   apply: "build",
@@ -100,11 +129,12 @@ const licenses = (): Plugin => ({
       "",
       "This app includes the following third-party software:",
     ];
-    for (const name of SHIPPED) {
+    for (const name of shipped()) {
       const pkg = JSON.parse(readFileSync(`node_modules/${name}/package.json`, "utf8"));
-      const file = readdirSync(`node_modules/${name}`).find((f) => /^LICENSE/i.test(f))!;
-      parts.push("", "=".repeat(72), `${name} ${pkg.version} — ${pkg.license}`, "=".repeat(72), readFileSync(`node_modules/${name}/${file}`, "utf8").trim());
+      const file = readdirSync(`node_modules/${name}`).find((f) => /^LICEN[CS]E/i.test(f)), author = typeof pkg.author === "string" ? pkg.author : pkg.author?.name;
+      parts.push("", "=".repeat(72), `${name} ${pkg.version} — ${pkg.license}`, "=".repeat(72), file ? readFileSync(`node_modules/${name}/${file}`, "utf8").trim() : `Copyright (c) ${author ?? "the authors"}. Released under the ${pkg.license} licence (text as for the other ${pkg.license} libraries here).`);
     }
+    parts.push("", "=".repeat(72), IN_OCR_WORKER);
     parts.push("", "=".repeat(72), "Tesseract language data (ben, eng) — Apache-2.0", "=".repeat(72),
       "From https://github.com/tesseract-ocr/tessdata_best, converted to integer models and packaged by @tesseract.js-data.",
       "Licensed under the Apache License, Version 2.0; its text is included above with tesseract.js-core.");
