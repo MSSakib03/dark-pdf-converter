@@ -103,16 +103,7 @@ export function tokenize(src) {
       // one whitespace byte after ID (CR LF counts as one end-of-line marker)
       i += code(i) === 0x0d && code(i + 1) === 0x0a ? 2 : 1;
       const dataStart = i;
-      // find EI preceded by whitespace (or the end of ASCII-hex / ASCII85 data) and followed by whitespace/EOF
-      let j = dataStart;
-      for (;;) {
-        j = src.indexOf("EI", j);
-        if (j < 0) { j = n; break; }
-        const before = code(j - 1), after = j + 2 < n ? code(j + 2) : 0x20;
-        // "EI" can also occur inside the binary data: real content (plain text) must follow it
-        if ((WS.has(before) || before === 0x3e) && (WS.has(after) || j + 2 >= n) && !/[^\t\n\f\r\x20-\x7e]/.test(src.slice(j + 2, j + 12))) break;
-        j += 2;
-      }
+      const j = inlineEnd(src, dictRaw, dataStart);
       out.push({ op: "BI", operands: [], inline: { dictRaw, data: src.slice(dataStart, j) } });
       i = Math.min(n, j + 2);
       operands = [];
@@ -122,6 +113,33 @@ export function tokenize(src) {
     operands = [];
   }
   return out;
+}
+
+/**
+ * Where the data of an inline image ends (at its EI). Unfiltered data has a known length. Otherwise EI has to be
+ * followed by white space and by plain text; before it there is white space, too, which some programs leave out.
+ */
+function inlineEnd(src, dict, start) {
+  const n = src.length, get = (a, b) => new RegExp(`/(?:${a}|${b})\\s*(/?[\\w.]+)`).exec(dict)?.[1];
+  const ends = (j) => src.startsWith("EI", j) && (j + 2 >= n || WS.has(src.charCodeAt(j + 2)));
+  if (!/\/(?:F|Filter)\b/.test(dict)) {
+    const w = Number(get("W", "Width")), h = Number(get("H", "Height")), mask = get("IM", "ImageMask") === "true", bpc = mask ? 1 : Number(get("BPC", "BitsPerComponent")), cs = get("CS", "ColorSpace");
+    const comps = mask || /^\/(?:G|DeviceGray|CalGray)$/.test(cs) || /\/(?:CS|ColorSpace)\s*\[\s*\/(?:I|Indexed)\b/.test(dict) ? 1 : /^\/(?:RGB|DeviceRGB)$/.test(cs) ? 3 : /^\/(?:CMYK|DeviceCMYK)$/.test(cs) ? 4 : 0;
+    if (w > 0 && h > 0 && bpc > 0 && comps) {
+      let j = start + Math.ceil((w * comps * bpc) / 8) * h;
+      while (j < n && WS.has(src.charCodeAt(j)) && !ends(j)) j++;
+      if (ends(j)) return j;
+    }
+  }
+  let loose = -1; // the first EI that follows the data directly, with an operator after it
+  for (let j = start; ; j += 2) {
+    j = src.indexOf("EI", j);
+    if (j < 0) return loose < 0 ? n : loose;
+    if (!ends(j) || /[^\t\n\f\r\x20-\x7e]/.test(src.slice(j + 2, j + 12))) continue; // "EI" can also occur inside the data
+    const before = src.charCodeAt(j - 1);
+    if (WS.has(before) || before === 0x3e) return loose < 0 ? j : loose;
+    if (loose < 0 && /^\s+(?:$|(?:[-+.\d]+\s+|\/[!-~]+\s+)*(?:q|Q|cm|BT|ET|Do|EMC|BMC|BDC|BI|gs|g|rg|k|G|RG|K|cs|CS|re|m|w|W|n|sh)(?:\s|$))/.test(src.slice(j + 2, j + 200))) loose = j;
+  }
 }
 
 const fmt = (v) => {

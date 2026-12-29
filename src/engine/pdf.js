@@ -99,6 +99,17 @@ function separateRepeatedPages(doc) {
   if (root.isDictionary()) walk(root, 0);
 }
 
+const isTrue = (o) => o.isBoolean() && o.asBoolean(); // also through a reference
+/**
+ * doc.loadImage() of MuPDF.js 1.28.6 counts the image once too often, so destroy() alone never frees it (the
+ * constructor takes a reference of its own). The same goes for image.getMask().
+ */
+function loadImage(doc, ref) {
+  const img = doc.loadImage(ref);
+  img.constructor._drop(img.pointer);
+  return img;
+}
+
 export function convertPdf(mupdf, input, options) {
   const steps = convertPdfSteps(mupdf, input, options);
   for (;;) { const r = steps.next(); if (r.done) return r.value; }
@@ -177,7 +188,20 @@ function* convert(mupdf, input, options, owned) {
     g.put("CS", doc.newName("DeviceRGB"));
     stats.groupsToRgb = (stats.groupsToRgb ?? 0) + 1;
   };
-  const ctx = { mapper, doc, stats, formCache: new Map(), patternCache: new Map(), fontCache: new Map(), type3Cache: new Map(), standardWidth, regions: new Regions(), formPoints: new Map(), variant: "", readStream, toBytes: latin1ToBytes, rgbGroup, convertImage: (ref, size, letters) => convertImage(ref, size, letters), flatColor: (ref) => flatColor(ref) };
+  // optional content (layers) that is switched off when the file is opened: nothing drawn on it is seen
+  const ocp = doc.getTrailer().get("Root").get("OCProperties"), config = ocp.isDictionary() ? ocp.get("D") : null, refs = (a) => new Set(a?.isArray() ? [...Array(a.length).keys()].map((k) => a.get(k).asIndirect()) : []);
+  const allOff = !!config?.isDictionary() && config.get("BaseState").isName() && config.get("BaseState").asName() === "OFF";
+  const layersOff = refs(config?.isDictionary() ? config.get("OFF") : null), layersOn = refs(config?.isDictionary() ? config.get("ON") : null);
+  const hiddenLayer = (oc) => {
+    if (!config || !oc?.isDictionary()) return false;
+    const groups = oc.get("OCGs");
+    if (groups.isNull()) { const k = oc.asIndirect(); return allOff ? !layersOn.has(k) : layersOff.has(k); }
+    const off = (groups.isArray() ? [...Array(groups.length).keys()].map((k) => groups.get(k)) : [groups]).filter((g) => g.isDictionary()).map((g) => hiddenLayer(g));
+    if (!off.length) return false;
+    const p = oc.get("P").isName() ? oc.get("P").asName() : "AnyOn"; // when it is visible
+    return p === "AllOn" ? off.includes(true) : p === "AnyOff" ? !off.includes(true) : p === "AllOff" ? off.includes(false) : !off.includes(false);
+  };
+  const ctx = { mapper, doc, stats, hiddenLayer, runs: new Map(), formCache: new Map(), patternCache: new Map(), fontCache: new Map(), type3Cache: new Map(), standardWidth, regions: new Regions(), formPoints: new Map(), variant: "", readStream, toBytes: latin1ToBytes, rgbGroup, convertImage: (ref, size, letters) => convertImage(ref, size, letters), flatColor: (ref) => flatColor(ref) };
   const replaced = new Map();
   /** Glyph width (in font sizes) of a standard font without /Widths. */
   const standardFonts = new Map();
@@ -216,9 +240,9 @@ function* convert(mupdf, input, options, owned) {
     if (flats.has(num)) return flats.get(num);
     let color = null;
     const w = ref.get("Width"), h = ref.get("Height");
-    if (w.isNumber() && h.isNumber() && w.asNumber() * h.asNumber() <= 16 && ref.get("ImageMask").toString() !== "true" && ref.get("SMask").isNull() && ref.get("Mask").isNull()) {
+    if (w.isNumber() && h.isNumber() && w.asNumber() * h.asNumber() <= 16 && !isTrue(ref.get("ImageMask")) && ref.get("SMask").isNull() && ref.get("Mask").isNull()) {
       try {
-        const img = doc.loadImage(ref), pix = img.toPixmap(), rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false), p = rgb.getPixels();
+        const img = loadImage(doc, ref), pix = img.toPixmap(), rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, false), p = rgb.getPixels();
         if (p.every((v, i) => Math.abs(v - p[i % 3]) <= 2)) color = [p[0] / 255, p[1] / 255, p[2] / 255];
         free(img, pix, rgb);
       } catch (e) { if (isFatal(e)) throw e; } // damaged: handled by convertImage
@@ -228,7 +252,7 @@ function* convert(mupdf, input, options, owned) {
   }
 
   function convertImageOrThrow(ref, size = 0, letters = false) {
-    if (!ref.isIndirect() || ref.get("ImageMask").toString() === "true") return null;
+    if (!ref.isIndirect() || isTrue(ref.get("ImageMask"))) return null;
     const num = ref.asIndirect();
     // Layered scans (MRC: archive.org, Acrobat, ABBYY) draw the ink as a dark image through a mask on
     // top of a paper image: the ink layer is recoloured and keeps its mask, only the paper is a "scan".
@@ -237,7 +261,7 @@ function* convert(mupdf, input, options, owned) {
     const key = num + "|" + cls0;
     const hit = replaced.get(key);
     // an image that was made smaller for a small drawing is made again when it is drawn larger later on
-    if (hit && !(hit.fitted && size > hit.fitted * 1.1)) return hit;
+    if (hit && !(hit.fitted && size > hit.fitted * 1.1)) { if (hit.pictureScan !== undefined) pictureScan = hit.pictureScan; return hit; }
     // what the result depends on besides the image itself: its class and, when the file is made smaller, its size
     const full = key + "|" + (compress ? Math.round(size * 100) : 0);
     const ahead = options.imageCache?.take(full);
@@ -249,15 +273,16 @@ function* convert(mupdf, input, options, owned) {
 
   /** The first half: decode the image, decide what it is and work out its new pixels. Changes nothing in the document. */
   function prepareImage(ref, cls0, size) {
-    const img = doc.loadImage(ref);
-    let pix = img.toPixmap();
+    const img = loadImage(doc, ref);
+    let pix = img.toPixmap(), borrowed = true; // these pixels belong to MuPDF's cache: other drawings of the image use them
     const maskImg = img.getMask();
+    if (maskImg) maskImg.constructor._drop(maskImg.pointer); // see loadImage()
     const maskPix = maskImg ? maskImg.toPixmap() : null;
     free(maskImg, img);
     if (pix.getColorSpace()?.getName?.() !== "DeviceRGB" || pix.getNumberOfComponents() !== 3) {
       const rgb = pix.convertToColorSpace(mupdf.ColorSpace.DeviceRGB, true);
       free(pix);
-      pix = rgb;
+      pix = rgb; borrowed = false;
     }
     let w = pix.getWidth(), h = pix.getHeight(), reduced = false, fitted = false;
     const nc = pix.getStride() / w;
@@ -279,7 +304,13 @@ function* convert(mupdf, input, options, owned) {
       free(pix);
       pix = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, W, H], nc === 4);
       pix.getPixels().set(small);
-      w = W; h = H; reduced = true; fitted = fit <= target;
+      w = W; h = H; reduced = true; fitted = fit <= target; borrowed = false;
+    }
+    if (borrowed) {
+      const own = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, w, h], nc === 4);
+      own.getPixels().set(pix.getPixels());
+      free(pix);
+      pix = own;
     }
     const px = pix.getPixels();
     if (!alpha && nc === 4) { // colour key: transparent pixels are (0,0,0,0)
@@ -323,6 +354,31 @@ function* convert(mupdf, input, options, owned) {
     return { e, live };
   }
 
+  // MuPDF stores equal pixels once, whatever mask belongs to them: an image that needs another mask (or layer) than
+  // the stored one gets an object of its own
+  const stored = new Map(), firstOwn = doc.countObjects(), plainMasks = new Map();
+  const EXTRAS = ["OC", "StructParent", "Interpolate", "Intent", "Metadata", "Name", "ID"];
+  function ownImage(ref, extras) {
+    const num = ref.asIndirect(), id = Object.entries(extras).map(([k, v]) => k + (v.isIndirect() ? v.asIndirect() + "R" : v.toString())).join(" "), key = num + "|" + id;
+    if (stored.has(key)) return stored.get(key);
+    let own = ref;
+    if (stored.has(num) || num < firstOwn) {
+      const raw = ref.readRawStream();
+      own = doc.addRawStream(raw, copyDict(doc, ref, ["Length", "Mask", ...EXTRAS, ...(extras.SMask || stored.get(num)?.smask ? ["SMask"] : [])]));
+      free(raw);
+    } else stored.set(num, { smask: !!extras.SMask });
+    for (const [k, v] of Object.entries(extras)) own.put(k, v);
+    stored.set(key, own);
+    return own;
+  }
+  /** A soft mask without /Matte: the colours of the new image are not mixed with a background colour any more. */
+  function plainMask(smask) {
+    if (!smask.isIndirect() || smask.get("Matte").isNull()) return smask;
+    const num = smask.asIndirect();
+    if (!plainMasks.has(num)) { const raw = smask.readRawStream(); plainMasks.set(num, doc.addRawStream(raw, copyDict(doc, smask, ["Length", "Matte"]))); free(raw); }
+    return plainMasks.get(num);
+  }
+
   /**
    * The second half: put the prepared image into the document. The entry comes from prepareImage() just
    * now, or from a helper worker that prepared it ahead (options.imageCache); both give the same file.
@@ -343,24 +399,24 @@ function* convert(mupdf, input, options, owned) {
       }
       newRef = doc.addImage(ni);
       free(ni);
+      const extras = {};
       if (e.masks) {
-        const smask = obj.get("SMask"); if (!smask.isNull()) newRef.put("SMask", smask);
+        const smask = obj.get("SMask"); if (!smask.isNull()) extras.SMask = plainMask(smask);
         // an explicit stencil mask (a stream) still fits the new image; a colour-key mask (an array of
         // sample ranges) does not, because the colours have changed
-        const mask = obj.get("Mask"); if (mask.isIndirect()) newRef.put("Mask", mask);
+        const mask = obj.get("Mask"); if (mask.isIndirect()) extras.Mask = mask;
       }
+      // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
+      // smoothing and rendering intent
+      for (const k of EXTRAS) { const v = obj.get(k); if (!v.isNull()) extras[k] = v; }
+      newRef = ownImage(newRef, extras);
     }
     let sample = e.scan ? () => ({ color: mapper.bg, changed: true }) : sampler(e.before, e.after);
     if (e.alpha) { // text over a see-through part has what lies below the image behind it
       const inner = sample, { alpha, w, h } = e;
       sample = (u, v) => (alpha[Math.min(h - 1, Math.max(0, Math.floor(v * h))) * w + Math.min(w - 1, Math.max(0, Math.floor(u * w)))] < 128 ? null : inner(u, v));
     }
-    // keep what the image means apart from its pixels: optional-content layer, tagged-PDF link,
-    // smoothing and rendering intent
-    if (newRef) for (const k of ["OC", "StructParent", "Interpolate", "Intent", "Metadata", "Name", "ID"]) {
-      const v = obj.get(k); if (!v.isNull()) newRef.put(k, v);
-    }
-    const r = { newRef, sample, fitted: e.fitted ? size : 0 };
+    const r = { newRef, sample, fitted: e.fitted ? size : 0, pictureScan: e.pictureScan };
     replaced.set(key, r);
     return r;
   }
@@ -455,7 +511,7 @@ function* convert(mupdf, input, options, owned) {
         const o = doc.newIndirect(k);
         if (!o.isDictionary() && !o.isStream()) continue;
         const res = o.get("Resources");
-        if (!res.isDictionary() || o.get("Type").toString() === "/Page" || o.get("Type").toString() === "/Pages") continue;
+        if (!res.isDictionary() || ["Page", "Pages"].includes(o.get("Type").isName() ? o.get("Type").asName() : "")) continue;
         const xo = res.get("XObject");
         for (const x of [res, xo]) if (x.isIndirect()) shared.delete(x.asIndirect());
       }
@@ -541,13 +597,14 @@ function* convert(mupdf, input, options, owned) {
     // Image coverage: scanners and PDF tools often store one page as several strips, so large images
     // are summed. Text: only painted text counts; the invisible OCR layer of a searchable scan
     // (render mode 3) reaches the device as ignoreText and is not visible text.
-    let maxImg = 0, bigImg = 0, visibleText = 0, hiddenText = 0, shapes = 0;
+    let maxImg = 0, bigImg = 0, stencil = 0, visibleText = 0, hiddenText = 0, shapes = 0;
     const dev = new mupdf.Device({
       fillImage(img, m) {
         const a = Math.abs(m[0] * m[3] - m[1] * m[2]);
         maxImg = Math.max(maxImg, a);
         if (a >= pageArea * 0.05) bigImg += a;
       },
+      fillImageMask(img, m) { stencil = Math.max(stencil, Math.abs(m[0] * m[3] - m[1] * m[2])); }, // a black and white scan
       fillPath() { shapes++; },
       fillText() { visibleText++; },
       strokeText() { visibleText++; },
@@ -556,7 +613,7 @@ function* convert(mupdf, input, options, owned) {
     try { opage.run(dev, mupdf.Matrix.identity); dev.close(); } finally { free(dev, opage); }
     const imgCover = Math.min(1, maxImg >= pageArea * 0.2 ? bigImg / pageArea : maxImg / pageArea);
     // a picture of a page without any text: worth reading with OCR
-    if (visibleText + hiddenText === 0 && imgCover >= 0.4) unsearchable.push(i + 1);
+    if (visibleText + hiddenText === 0 && Math.max(imgCover, stencil / pageArea) >= 0.4) unsearchable.push(i + 1);
     return { b, imgCover, visibleText, shapes };
   }
   let converted = null; // names used by the page that was just converted; null when it was left as it is
@@ -611,7 +668,7 @@ function* convert(mupdf, input, options, owned) {
     const annots = pobj.get("Annots"), list = [];
     if (!mapper.link || !annots.isArray()) return null;
     for (let k = 0; k < annots.length; k++) {
-      const a = annots.get(k), q = a.isDictionary() && a.get("Subtype").toString() === "/Link" ? a.get("Rect") : null;
+      const a = annots.get(k), q = a.isDictionary() && a.get("Subtype").isName() && a.get("Subtype").asName() === "Link" ? a.get("Rect") : null;
       if (!q?.isArray() || q.length !== 4) continue;
       const v = [0, 1, 2, 3].map((j) => q.get(j).asNumber());
       list.push([Math.min(v[0], v[2]) - 1, Math.min(v[1], v[3]) - 1, Math.max(v[0], v[2]) + 1, Math.max(v[1], v[3]) + 1]);

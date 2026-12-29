@@ -41,7 +41,7 @@ export function convertAnnotations(pobj, env) {
   if (!annots.isArray()) return 0;
   const { doc, mapper } = env;
   let count = 0;
-  const from = env.light ? LIGHTEN : DARKEN, blend = env.light ? "Multiply" : "Screen";
+  const from = env.light ? LIGHTEN : DARKEN, blend = mapper.tintMode;
 
   const screenColor = mapper.screenPaint;
   const screenMapper = { ...mapper, mapPaint: screenColor, mapSurface: screenColor, mapText: (c) => screenColor(c), ensureContrast: (c) => c };
@@ -91,7 +91,7 @@ export function convertAnnotations(pobj, env) {
         }
       }
     }
-    const sctx = { ...env.ctx, regions: new Regions(), textPoints: new Points(), links: null, analyze: false, ...(screen ? { mapper: screenMapper, patternCache: new Map(), formCache: new Map() } : {}) };
+    const sctx = { ...env.ctx, regions: new Regions(), textPoints: new Points(), links: null, analyze: false, keepBlend: env.ctx.keepBlend || (screen && blend === "Multiply"), ...(screen ? { mapper: screenMapper, patternCache: new Map(), formCache: new Map() } : {}) };
     // an appearance starts with the default graphics state (black): not inherited from the page
     const body = rewriteStream(env.readStream(ref), res.isNull() ? null : res, sctx, IDENT, false);
     const nd = copyDict(doc, ref, ["Length", "Filter", "DecodeParms", "Group", "Resources"]);

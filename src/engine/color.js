@@ -169,13 +169,17 @@ export function createMapper(theme, opts = {}) {
 
   /**
    * Colour to paint with the Screen blend mode in place of a Multiply/Darken paint: the page background
-   * becomes a dimmed tint of the original colour, and light text underneath stays light.
+   * becomes a dimmed tint of the original colour, and light text underneath stays light. (See tintMode.)
    */
   function screenPaint(rgb) {
+    if (bgL > 0.6) return rgb; // on light paper the designed blend mode works
     return bg.map((b, i) => clamp01(1 - (1 - (b + (rgb[i] - b) * 0.4)) / Math.max(0.05, 1 - b)));
   }
 
-  return { bg, text, link, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, isDeep, ensureContrast };
+  // blend modes in place of Multiply/Darken: for tints (with screenPaint), and for what has its new colours already
+  const tintMode = bgL > 0.6 ? "Multiply" : "Screen", mixMode = bgL > 0.6 ? "Darken" : "Lighten";
+
+  return { bg, text, link, tintMode, mixMode, bgL, textL, T, screenPaint, mapPaint, mapText, mapSurface, isDeep, ensureContrast };
 }
 
 /**

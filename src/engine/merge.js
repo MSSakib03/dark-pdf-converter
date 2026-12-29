@@ -25,11 +25,27 @@ function addPdf(mupdf, out, src, first) {
   const tree = (items) => (items ?? []).map((o) => ({ title: o.title ?? "", page: o.page, uri: o.uri, open: o.open, down: tree(o.down) }));
   let outline = [];
   try { outline = tree(src.loadOutline()); } catch { /* damaged bookmarks */ }
+  const layers = src.getTrailer().get("Root").get("OCProperties"), groups = [];
+  for (let i = 0; i < n; i++) { // what is meant for paper only is not seen on the screen, so it must not become part of the page
+    const annots = src.findPage(i).get("Annots");
+    if (annots.isArray()) for (let k = annots.length - 1; k >= 0; k--) { const f = annots.get(k).get("F"); if (f.isNumber() && f.asNumber() & 32) annots.delete(k); }
+  }
   // comments and fields become part of the page; links are no part of its look
   src.bake(true, true);
   // one map for the whole file: what its pages share (fonts, images) is copied once
   const map = out.newGraftMap();
-  try { for (let i = 0; i < n; i++) map.graftPage(-1, src, i); } finally { map.destroy?.(); }
+  try {
+    for (let i = 0; i < n; i++) {
+      map.graftPage(-1, src, i);
+      const page = out.findPage(first + i), group = src.findPage(i).getInheritable("Group"); // not copied by MuPDF: the colour space the page is blended in
+      if (group.isDictionary() && page.get("Group").isNull()) page.put("Group", map.graftObject(group));
+    }
+    // layers: which ones are switched off
+    const all = layers.isDictionary() ? layers.get("OCGs") : null, d = all && layers.get("D").isDictionary() ? layers.get("D") : null;
+    const has = (list, g) => { for (let k = 0; list?.isArray() && k < list.length; k++) if (list.get(k).asIndirect() === g.asIndirect()) return true; return false; };
+    const base = d?.get("BaseState").isName() ? d.get("BaseState").asName() : "ON";
+    for (let k = 0; all?.isArray() && k < all.length; k++) { const g = all.get(k); if (g.isIndirect()) groups.push({ ref: map.graftObject(g), off: base === "OFF" ? !has(d.get("ON"), g) : has(d?.get("OFF"), g) }); }
+  } finally { map.destroy?.(); }
   links.forEach((list, i) => {
     if (!list.length) return;
     const page = out.loadPage(first + i);
@@ -41,7 +57,7 @@ function addPdf(mupdf, out, src, first) {
     } finally { page.destroy(); }
   });
   const moved = (items) => items.map((o) => ({ title: o.title, page: o.page >= 0 && o.page < n ? first + o.page : undefined, uri: /^[a-z][a-z\d+.-]*:/i.test(o.uri ?? "") ? o.uri : undefined, down: moved(o.down) }));
-  return moved(outline);
+  return { down: moved(outline), groups };
 }
 
 /** Bookmarks as outline objects: [{ title, page (0-based) or uri, down }]. Returns { first, last, count } of a level. */
@@ -71,7 +87,7 @@ function outlineLevel(out, parent, list, open) {
  * @returns {{ bytes: Uint8Array, pages: number }}
  */
 export function mergeToPdf(mupdf, parts, options = {}) {
-  const out = new mupdf.PDFDocument(), marks = [], onProgress = options.onProgress ?? (() => {});
+  const out = new mupdf.PDFDocument(), marks = [], layers = [], onProgress = options.onProgress ?? (() => {});
   try {
     parts.forEach((part, k) => {
       onProgress({ page: k + 1, total: parts.length, stage: "Adding " + part.name });
@@ -81,7 +97,8 @@ export function mergeToPdf(mupdf, parts, options = {}) {
         const src = new mupdf.PDFDocument(part.bytes);
         try {
           if (src.needsPassword() && !(part.password && src.authenticatePassword(part.password))) throw new ConversionError("password-required", `${part.name} is password-protected and cannot be added.`);
-          down = addPdf(mupdf, out, src, first);
+          const added = addPdf(mupdf, out, src, first);
+          down = added.down; layers.push(...added.groups);
         } finally { src.destroy(); }
       } else {
         const image = new mupdf.Image(part.bytes);
@@ -106,6 +123,13 @@ export function mergeToPdf(mupdf, parts, options = {}) {
       const root = out.addObject(out.newDictionary()), { first, last, count } = outlineLevel(out, root, marks, false);
       root.put("Type", out.newName("Outlines")); root.put("First", first); root.put("Last", last); root.put("Count", count);
       out.getTrailer().get("Root").put("Outlines", root);
+    }
+    if (layers.length) {
+      const list = (items) => { const a = out.newArray(); items.forEach((g) => a.push(g.ref)); return a; };
+      const props = out.newDictionary(), d = out.newDictionary();
+      d.put("Order", list(layers)); d.put("OFF", list(layers.filter((g) => g.off)));
+      props.put("OCGs", list(layers)); props.put("D", d);
+      out.getTrailer().get("Root").put("OCProperties", props);
     }
     const buf = out.saveToBuffer(saveOptions({ compress: options.compress, outputPassword: options.outputPassword ?? "" }));
     const bytes = buf.asUint8Array().slice();

@@ -105,7 +105,7 @@ export function shadingColor(sh, cs) {
   if (!((type === 2 && c?.length === 4) || (type === 3 && c?.length === 6))) return null;
   const f = makeFunction(sh.get("Function")), [t0, t1] = numbers(sh.get("Domain")) ?? [0, 1];
   if (!f) return null;
-  const eo = sh.get("Extend"), [before, after] = eo.isArray() && eo.length === 2 ? [0, 1].map((k) => eo.get(k).toString() === "true") : [false, false];
+  const eo = sh.get("Extend"), [before, after] = eo.isArray() && eo.length === 2 ? [0, 1].map((k) => eo.get(k).isBoolean() && eo.get(k).asBoolean()) : [false, false];
   const memo = new Map(); // the same few colours are asked for again and again
   const color = (s) => {
     if (s < 0 ? !before : s > 1 && !after) return null;

@@ -21,7 +21,10 @@ export function stringBytes(raw) {
   return out;
 }
 
-/** @returns {{ bytes: 1|2, width: (code: number) => number }} widths in text-space units per font size */
+/**
+ * @returns {{ bytes: 1|2, width: (code: number) => number, vertical?: boolean }} widths in text-space units per
+ * font size. vertical: the letters run downwards, and the widths are the (negative) steps to the next one.
+ */
 export function fontMetrics(font, standardWidth) {
   const number = (o, d) => (o.isNumber() ? o.asNumber() : d);
   const sub = font.get("Subtype").isName() ? font.get("Subtype").asName() : "";
@@ -31,6 +34,16 @@ export function fontMetrics(font, standardWidth) {
       const c = number(W.get(i), 0), next = W.get(i + 1);
       if (next.isArray()) { for (let k = 0; k < next.length; k++) widths.set(c + k, number(next.get(k), dw)); i += 2; }
       else { const w = number(W.get(i + 2), dw), last = Math.min(number(next, c), c + 65535); if (last - c < 5000) for (let k = c; k <= last; k++) widths.set(k, w); i += 3; }
+    }
+    const enc = font.get("Encoding");
+    if (enc.isName() ? /-V$/.test(enc.asName()) : enc.isStream() && number(enc.get("WMode"), 0) === 1) {
+      const d2 = df.get("DW2"), step = d2.isArray() && d2.length > 1 ? number(d2.get(1), -1000) : -1000, W2 = df.get("W2"), steps = new Map();
+      if (W2.isArray()) for (let i = 0; i < W2.length;) { // "c [w x y ...]" or "first last w x y"
+        const c = number(W2.get(i), 0), next = W2.get(i + 1);
+        if (next.isArray()) { for (let k = 0; 3 * k < next.length; k++) steps.set(c + k, number(next.get(3 * k), step)); i += 2; }
+        else { const last = Math.min(number(next, c), c + 5000); for (let k = c; k <= last; k++) steps.set(k, number(W2.get(i + 2), step)); i += 5; }
+      }
+      return { bytes: 2, vertical: true, width: (code) => (steps.get(code) ?? step) / 1000 };
     }
     return { bytes: 2, width: (code) => (widths.get(code) ?? dw) / 1000 };
   }
