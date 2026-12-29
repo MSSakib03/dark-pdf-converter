@@ -11,10 +11,31 @@ export const DEFAULT_THEME = { dk1: "000000", lt1: "FFFFFF", dk2: "44546A", lt2:
 export const lightness = (hex) => rgbToOklab(hexToRgb("#" + hex))[0];
 const toHex = (rgb) => rgbToHex(rgb).slice(1);
 
+/**
+ * New colours for the fills and the text of Office files, as six hex digits. A fill that is dark or strong by
+ * design keeps its colour, and so does the text that was chosen for it.
+ */
+export function officeColors(mapper) {
+  const rgb = (h) => hexToRgb("#" + h), kept = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 0.1);
+  const surface = (h) => toHex(mapper.mapSurface(rgb(h)));
+  /** @param own the text colour of the author, null: automatic (black). @param fill what the author put below it, null: the page. */
+  const ink = (own, fill, now = fill && surface(fill)) => {
+    const o = rgb(own ?? "000000"), b = now ? rgb(now) : mapper.bg, c = (x) => contrast(x, b);
+    if (own && fill && kept(rgb(fill), b)) return own; // as designed
+    const m = own && lightness(own) > 0.8 ? o : !own && c(mapper.text) >= 4.5 ? mapper.text : mapper.mapText(o, b);
+    return toHex(c(m) >= 4.5 ? m : c(o) >= 4.5 ? o : mapper.ensureContrast(m, b));
+  };
+  const readable = (a, b) => contrast(rgb(a), b ? rgb(b) : mapper.bg) >= 4.5;
+  return { surface, ink, readable, text: toHex(mapper.text), bg: toHex(mapper.bg), paint: (h) => toHex(mapper.mapPaint(rgb(h))) };
+}
+
+/** The first colour scheme of a theme part; what follows it (extra schemes) is only offered in menus. */
+const scheme = (xml) => { const end = xml.indexOf("</a:clrScheme>"); return end < 0 ? xml : xml.slice(0, end); };
+
 /** Theme colours by slot name. */
 export function parseTheme(xml) {
   const t = { ...DEFAULT_THEME };
-  for (const m of (xml ?? "").matchAll(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)="([0-9A-Fa-f]{6})"/g)) t[m[1]] = m[2];
+  for (const m of scheme(xml ?? "").matchAll(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)="([0-9A-Fa-f]{6})"/g)) t[m[1]] = m[2];
   return t;
 }
 
@@ -66,62 +87,158 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
     const alpha = (inner.match(/<a:alpha\b[^>]*\/>/g) ?? []).join("");
     return `<a:srgbClr val="${DONE}${map(hex)}"${alpha ? `>${alpha}</a:srgbClr>` : "/>"}`;
   });
-  const asIs = (hex) => hex;
-  const asPaint = (hex) => toHex(mapper.mapPaint(hexToRgb("#" + hex)));
-  // light text was chosen for something dark below it, which stays dark
-  const asText = (back) => (hex) => (lightness(hex) > 0.8 && !(back && contrast(hexToRgb("#" + hex), hexToRgb("#" + back)) < 3) ? hex : toHex(mapper.mapText(hexToRgb("#" + hex), back ? hexToRgb("#" + back) : null)));
+  const asIs = (hex) => hex, { surface, ink, readable, paint: asPaint } = officeColors(mapper);
   const TEXT = /<a:(rPr|defRPr|endParaRPr)\b[^>]*?(?:\/>|>[\s\S]*?<\/a:\1>)/g;
+  const FILL = /<a:(solidFill|gradFill|noFill|blipFill|pattFill|grpFill)\b/, LINE = /<a:ln\w*\b(?:[^>]*\/>|[\s\S]*?<\/a:ln\w*>)/g;
+  const mean = (list) => toHex([0, 1, 2].map((i) => list.reduce((s, c) => s + hexToRgb("#" + c)[i], 0) / list.length));
+  const colorsIn = (xml) => [...xml.matchAll(COLOR)].map((m) => original(m[1], m[2], m[3])).filter(Boolean);
+  const solid = (hex) => `<a:solidFill><a:srgbClr val="${DONE}${hex}"/></a:solidFill>`;
+  const PAGE = { fill: null, now: null };
+  /** Fill of a shape or cell: its colour as the author saw it (a gradient counts as the mean of its colours), or null. */
+  const fillOf = (fillXml, styleXml = "") => {
+    const plain = fillXml.replace(LINE, ""), own = /<a:(solidFill|gradFill|pattFill)\b[^>]*>([\s\S]*?)<\/a:\1>/.exec(plain);
+    if (own) { const c = colorsIn(own[2]); return c.length ? { fill: own[1] === "gradFill" ? mean(c) : own[1] === "pattFill" ? c.at(-1) : c[0], grad: own[1] === "gradFill" ? c : null } : null; }
+    if (FILL.test(plain)) return null;
+    const styled = /<a:fillRef\s+idx="[1-9]\d*"[^>]*>([\s\S]*?)<\/a:fillRef>/.exec(styleXml), c = styled && firstColor(styled[1]);
+    return c ? { fill: c } : null;
+  };
 
-  /** Text of a block on a fill (hex as written, or null for the page). */
-  function text(xml, back) {
-    xml = xml.replace(TEXT, (m) => (m.endsWith("/>") ? m : paint(m, asText(back))));
-    if (!back || contrast(mapper.text, hexToRgb("#" + back)) >= 4.5) return xml;
-    // the default text colour (light) is not readable on this fill: give uncoloured runs a readable one
-    const fill = `<a:solidFill><a:srgbClr val="${DONE}${toHex(mapper.ensureContrast(mapper.text, hexToRgb("#" + back)))}"/></a:solidFill>`;
-    return xml.replace(/<a:(r|fld)\b([^>]*)>([\s\S]*?)<\/a:\1>/g, (m, tag, attrs, body) => {
-      const rpr = /<a:rPr\b([^>]*?)(?:\/>|>([\s\S]*?)<\/a:rPr>)/.exec(body);
-      if (rpr && /<a:(solidFill|gradFill|noFill)\b/.test((rpr[2] ?? "").replace(/<a:ln\b[\s\S]*?<\/a:ln>/, ""))) return m;
-      const ln = /^\s*<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(rpr?.[2] ?? "")?.[0] ?? "";
-      const el = `<a:rPr${rpr?.[1] ?? ""}>${ln}${fill}${(rpr?.[2] ?? "").slice(ln.length)}</a:rPr>`;
-      return `<a:${tag}${attrs}>${rpr ? body.replace(rpr[0], () => el) : el + body}</a:${tag}>`;
+  /**
+   * Text of a block on a fill. at: { fill (as the author saw it), now (its new colour) }, both null for the page.
+   * plain: the colour of text that names none (null: black, or what the theme gives).
+   */
+  function text(xml, at, plain = null) {
+    const now = at.now ?? null;
+    const run = (m) => { // one set of properties: its colours go by the marker behind the letters, if there is one
+      const hl = /<a:highlight>([\s\S]*?)<\/a:highlight>/.exec(m), under = hl && firstColor(hl[1]), over = under ? { fill: under, now: surface(under) } : at;
+      let out = m;
+      if (under) out = out.replace(hl[0], () => paint(hl[0], () => over.now));
+      if (m.endsWith("/>") || !out.replace(hl?.[0] ?? "", "").replace(LINE, "").match(FILL)) {
+        // no colour of its own: needed when the default one of the new theme is not readable here
+        const want = under || (now && (plain || !readable(toHex(mapper.text), now))) ? ink(plain, over.fill, over.now) : null;
+        if (!want || (!plain && !under && readable(toHex(mapper.text), over.now))) return paint(out, (c) => ink(c, over.fill, over.now));
+        const open = /^<a:\w+\b[^>]*?(?=\/?>)/.exec(out)[0], tag = /^<a:(\w+)/.exec(out)[1], inner = out.endsWith("/>") ? "" : out.slice(open.length + 1, out.lastIndexOf("</"));
+        const ln = /^\s*<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(inner)?.[0] ?? "";
+        out = `${open}>${ln}${solid(want)}${inner.slice(ln.length)}</a:${tag}>`;
+      }
+      return paint(out, (c) => ink(c, over.fill, over.now));
+    };
+    // runs without properties get some first
+    if (plain || (now && !readable(toHex(mapper.text), now))) xml = xml.replace(/<a:(r|fld)\b[^>]*>(?!\s*<a:rPr\b)/g, (m) => m + "<a:rPr/>");
+    return xml.replace(TEXT, run);
+  }
+  const lightText = (xml, plain) => (plain && lightness(plain) > 0.8) || [...xml.matchAll(TEXT)].some((m) => { const c = firstColor(m[0].replace(/<a:highlight>[\s\S]*?<\/a:highlight>/, "").replace(LINE, "")); return c && lightness(c) > 0.8; });
+  const fontColor = (styleXml) => { const f = /<a:fontRef\b[^>]*>([\s\S]*?)<\/a:fontRef>/.exec(styleXml); return f ? firstColor(f[1]) : null; };
+
+  /**
+   * A shape or table cell: fillXml is the part that holds its fill, under what it stands on when it has none.
+   * frozen: on a slide that stays as it is, nothing changes but the default text colour, which the theme changes.
+   */
+  function container(xml, fillXml, styleXml = "", under = PAGE, frozen = false) {
+    const f = fillOf(fillXml, styleXml), plain = fontColor(styleXml);
+    if (frozen) return paint(f ? text(xml, { fill: f.fill, now: f.fill }, plain ?? original("schemeClr", 'val="tx1"')) : xml, asIs);
+    if (!f) return text(xml, under, under.now ? plain : null);
+    // a dark or strong fill with light text was designed that way
+    const keep = lightText(xml, plain) && lightness(f.fill) < 0.75;
+    const now = keep ? f.fill : f.grad ? mean(f.grad.map(asPaint)) : asPaint(f.fill);
+    const out = text(xml, { fill: f.fill, now }, plain);
+    return keep ? paint(out, asIs) : out;
+  }
+
+  const NS = "p|xdr|dsp|wps|cdr";
+  /** Shapes in drawing order: one without a fill goes by the filled shape it lies on (a text box over a bar). */
+  function shapes(xml, page, frozen = false) {
+    const levels = [[]];
+    const box = (b) => { const o = /<a:off\s+x="(-?\d+)"\s+y="(-?\d+)"/.exec(b), e = /<a:ext\s+cx="(\d+)"\s+cy="(\d+)"/.exec(b); return o && e && !/<a:xfrm\b[^>]*\brot="/.test(b) ? [Number(o[1]), Number(o[2]), Number(e[1]), Number(e[2])] : null; };
+    return xml.replace(new RegExp(`<(?:${NS}):grpSp>|</(?:${NS}):grpSp>|<(${NS}):(sp|cxnSp|pic|graphicFrame|wsp)(?=[\\s>])[\\s\\S]*?</\\1:\\2>`, "g"), (b, ns, kind) => {
+      if (!ns) { if (b[1] === "/") { if (levels.length > 1) levels.pop(); } else levels.push([]); return b; }
+      const placed = levels.at(-1), at = box(b);
+      if (kind === "graphicFrame") return b;
+      if (kind === "pic") { if (at) placed.push({ at, on: PAGE }); return b; }
+      const part = (tag) => new RegExp(`<${ns}:${tag}\\b[\\s\\S]*?</${ns}:${tag}>`).exec(b)?.[0] ?? "", sp = part("spPr"), style = part("style"), f = fillOf(sp, style);
+      const x = at && at[0] + at[2] / 2, y = at && at[1] + at[3] / 2, below = !f && at ? placed.findLast((q) => x >= q.at[0] && x <= q.at[0] + q.at[2] && y >= q.at[1] && y <= q.at[1] + q.at[3]) : null;
+      const out = container(b, sp, style, below?.on ?? page, frozen);
+      if (f && at) { const c = new RegExp(`<${ns}:spPr\\b[\\s\\S]*?</${ns}:spPr>`).exec(out)?.[0].replace(LINE, ""), own = [...(c ?? "").matchAll(/srgbClr val="(?:done-)?(\w{6})"/g)].map((m) => m[1]); placed.push({ at, on: { fill: f.fill, now: own.length ? mean(own) : asPaint(f.fill) } }); }
+      return out;
     });
   }
 
-  /** A shape or table cell: fillXml is the part that holds its fill. */
-  function container(xml, fillXml, styleXml = "") {
-    const plain = fillXml.replace(/<a:ln\w*\b[\s\S]*?<\/a:ln\w*>/g, ""), own = /<a:solidFill>([\s\S]*?)<\/a:solidFill>/.exec(plain);
-    const grad = own ? null : /<a:gradFill\b[^>]*>([\s\S]*?)<\/a:gradFill>/.exec(plain);
-    const styled = !own && !/<a:(noFill|gradFill|blipFill|pattFill)\b/.test(fillXml) ? /<a:fillRef\s+idx="[1-9]\d*"[^>]*>([\s\S]*?)<\/a:fillRef>/.exec(styleXml) : null;
-    // a gradient counts as the mean of its colours
-    const stops = grad ? [...grad[1].matchAll(COLOR)].map((m) => original(m[1], m[2], m[3])).filter(Boolean) : [];
-    const mean = (list) => toHex([0, 1, 2].map((i) => list.reduce((s, c) => s + hexToRgb("#" + c)[i], 0) / list.length));
-    const fill = own ? firstColor(own[1]) : styled ? firstColor(styled[1]) : stops.length ? mean(stops) : null;
-    if (!fill) return text(xml, null);
-    const fontRef = /<a:fontRef\b[^>]*>([\s\S]*?)<\/a:fontRef>/.exec(styleXml), fontColor = fontRef ? firstColor(fontRef[1]) : null;
-    const light = (fontColor && lightness(fontColor) > 0.8) || [...xml.matchAll(TEXT)].some((m) => { const c = firstColor(m[0]); return c && lightness(c) > 0.8; });
-    // a dark or strong fill with light text was designed that way
-    if (light && lightness(fill) < 0.75) return paint(xml, asIs);
-    return text(xml, stops.length ? mean(stops.map(asPaint)) : asPaint(fill));
+  /**
+   * Tables whose style is built into PowerPoint (the file only names it): its colours would come from the changed theme
+   * and give light text on pale rows. The usual look (a strong header, banded rows) is written into the cells.
+   */
+  const NO_FILL = ["{2D5ABB26-0587-4C30-8999-92F81FD0307C}", "{5940675A-B579-460E-94D1-54222C63F5DA}"];
+  const ACCENT = { "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}": 2, "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}": 3, "{00A15C55-8517-42AA-B614-E9B94910E393}": 4, "{7DF18680-E054-41AD-8BC1-D1AEF772440D}": 5, "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}": 6 };
+  function tables(xml, known, page, frozen) {
+    return xml.replace(/<a:tbl>[\s\S]*?<\/a:tbl>/g, (tbl) => {
+      const pr = /<a:tblPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:tblPr>)/.exec(tbl)?.[0] ?? "", id = /<a:tableStyleId>\s*([^<\s]*)/.exec(pr)?.[1], on = (k) => new RegExp(`\\b${k}="(?:1|true)"`).test(pr);
+      const accent = "accent" + (ACCENT[id] ?? 1), builtIn = !!id && !known.includes(`styleId="${id}"`) && !NO_FILL.includes(id);
+      let r = -1;
+      return tbl.replace(/<a:tr\b[\s\S]*?<\/a:tr>/g, (row) => {
+        r++;
+        let c = -1;
+        return row.replace(/<a:tc\b[\s\S]*?<\/a:tc>/g, (cell) => {
+          c++;
+          let props = /<a:tcPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:tcPr>)/.exec(cell)?.[0] ?? "", style = "";
+          if (builtIn && !FILL.test(props.replace(LINE, ""))) {
+            const head = (on("firstRow") && r === 0) || (on("firstCol") && c === 0), band = on("bandRow") && (r - (on("firstRow") ? 1 : 0)) % 2 === 0;
+            const fill = `<a:solidFill><a:schemeClr val="${accent}">${head ? "" : `<a:tint val="${band ? 40000 : 20000}"/>`}</a:schemeClr></a:solidFill>`;
+            const open = /^<a:tcPr\b[^>]*?(?=\/?>)/.exec(props)?.[0] ?? "<a:tcPr", inner = !props || props.endsWith("/>") ? "" : props.slice(open.length + 1, props.lastIndexOf("</"));
+            const lines = /^(?:\s*<a:(ln\w+|cell3D)\b(?:[^>]*\/>|[\s\S]*?<\/a:\1>))*/.exec(inner)[0], now = `${open}>${lines}${fill}${inner.slice(lines.length)}</a:tcPr>`;
+            cell = props ? cell.replace(props, () => now) : cell.replace("</a:tc>", () => now + "</a:tc>");
+            props = now; style = `<a:fontRef idx="minor"><a:schemeClr val="${head ? "lt1" : "dk1"}"/></a:fontRef>`;
+          }
+          return container(cell, props, style, page, frozen);
+        });
+      });
+    });
   }
 
   return {
     /** The hex of the first colour in a fragment, as the author saw it. */
-    firstColor,
+    firstColor, fillOf, fontColor,
+    /** Rewrite the colours of a fragment. map: a colour as the author saw it -> the new one. */
+    paint: (xml, map) => paint(xml, map).replaceAll(DONE, ""),
+    /** Colour of a slide background, as the author saw it. */
+    background: (xml) => { const c = colorsIn(xml); return !c.length ? null : /<a:gradFill\b/.test(xml) ? mean(c) : c[0]; },
+    /** Is there light text that does not stand on a filled shape? */
+    lightOnPage: (xml) => [...xml.matchAll(new RegExp(`<(${NS}):sp(?=[\\s>])[\\s\\S]*?</\\1:sp>`, "g"))].some(([b, ns]) => !fillOf(new RegExp(`<${ns}:spPr\\b[\\s\\S]*?</${ns}:spPr>`).exec(b)?.[0] ?? "", new RegExp(`<${ns}:style>[\\s\\S]*?</${ns}:style>`).exec(b)?.[0] ?? "") && lightText(b, null)),
     /** Make every colour explicit without changing it. */
-    freeze: (xml) => paint(xml, asIs).replaceAll(DONE, ""),
-    recolor(xml) {
-      xml = xml.replace(/<(p|xdr|dsp|wps|cdr):(sp|cxnSp)\b[\s\S]*?<\/\1:\2>/g, (b, ns) => container(b, new RegExp(`<${ns}:spPr\\b[\\s\\S]*?</${ns}:spPr>`).exec(b)?.[0] ?? "", new RegExp(`<${ns}:style>[\\s\\S]*?</${ns}:style>`).exec(b)?.[0] ?? ""));
-      xml = xml.replace(/<a:tc\b[\s\S]*?<\/a:tc>/g, (b) => container(b, (/<a:tcPr\b[\s\S]*?<\/a:tcPr>/.exec(b)?.[0] ?? "").replace(/<a:ln[LRTB]\b[\s\S]*?<\/a:ln[LRTB]>/g, "")));
-      // table styles: text colours of each part
-      xml = xml.replace(/<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/g, (b) => paint(b, asText(null)));
-      xml = text(xml, null);
+    freeze: (xml, known = "") => paint(tables(shapes(xml, PAGE, true), known, PAGE, true), asIs).replaceAll(DONE, ""),
+    /** @param page { fill, now }: the background, when it is not the usual one. known: the part with the table styles. */
+    recolor(xml, page = PAGE, known = "") {
+      xml = xml.replace(/<p:bg>[\s\S]*?<\/p:bg>/, (b) => (page.now && !/<a:gradFill\b/.test(b) ? paint(b, () => page.now) : paint(b, page.now && page.now === page.fill ? asIs : surface)));
+      // shadows stay dark: a light one would be a glow
+      xml = xml.replace(/<a:(outerShdw|innerShdw|prstShdw)\b[\s\S]*?<\/a:\1>/g, (b) => paint(b, asIs));
+      // the area of a chart, and the area inside its axes
+      const area = /<\/c:chart>\s*<c:spPr\b[\s\S]*?<\/c:spPr>/.exec(xml)?.[0], f = area && fillOf(area);
+      if (f) {
+        const keep = lightness(f.fill) < 0.75 && lightText(xml.replace(/<c:dLbls>[\s\S]*?<\/c:dLbls>/g, ""), null), now = keep ? f.fill : asPaint(f.fill);
+        xml = xml.replace(area, () => paint(area, keep ? asIs : asPaint));
+        page = { fill: f.fill, now };
+        if (/<c:txPr>/.test(xml.slice(xml.lastIndexOf("</c:spPr>")))) xml = xml.replace(/<a:defRPr\b[^>]*\/>/g, (m) => m.replace(/\/>$/, "></a:defRPr>"));
+      }
+      xml = tables(shapes(xml, page), known, page, false);
+      // table styles: the text of each part goes by the fill of that part
+      xml = xml.replace(/<a:tblStyle\b[\s\S]*?<\/a:tblStyle>/g, (style) => {
+        const whole = /<a:wholeTbl>[\s\S]*?<\/a:wholeTbl>/.exec(style)?.[0] ?? "", colorOf = (b) => { const t = /<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/.exec(b)?.[0]; return t ? firstColor(t) : null; }, base = colorOf(whole);
+        return style.replace(/<a:(wholeTbl|band[12][HV]|lastCol|firstCol|lastRow|[sn][ew]Cell|firstRow)>[\s\S]*?<\/a:\1>/g, (b) => {
+          const cell = /<a:tcStyle>[\s\S]*?<\/a:tcStyle>/.exec(b)?.[0].replace(/<a:tcBdr>[\s\S]*?<\/a:tcBdr>/, "") ?? "", g = fillOf(cell), own = colorOf(b);
+          const keep = g && lightness(g.fill) < 0.75 && lightness(own ?? base ?? "000000") > 0.8, now = g && (keep ? g.fill : asPaint(g.fill));
+          let out = b.replace(/<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/, (t) => paint(t, (c) => ink(c, g?.fill ?? null, now)));
+          const want = g && !own ? ink(base, g.fill, now) : null;
+          if (want && !readable(ink(base, null), now)) out = out.replace(/<a:tcTxStyle\b([^>]*?)(?:\/>|>([\s\S]*?)<\/a:tcTxStyle>)/, (_, a, i = "") => `<a:tcTxStyle${a}>${i}<a:srgbClr val="${DONE}${want}"/></a:tcTxStyle>`);
+          return keep ? out.replace(/<a:tcStyle>[\s\S]*?<\/a:tcStyle>/, (t) => paint(t, asIs)) : out;
+        });
+      });
+      xml = text(xml, page);
       return paint(xml, asPaint).replaceAll(DONE, "");
     },
     /** The theme part itself: for everything that uses theme colours without naming them. */
-    theme: (xml) => xml.replace(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>[\s\S]*?<\/a:\1>/g, (m, slot) => {
+    theme: (xml) => scheme(xml).replace(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>[\s\S]*?<\/a:\1>/g, (m, slot) => {
       const c = "#" + theme[slot];
       const rgb = slot === "hlink" && mapper.link ? mapper.link : /^dk|link/i.test(slot) ? mapper.mapText(hexToRgb(c)) : mapper.mapPaint(hexToRgb(c));
       return `<a:${slot}><a:srgbClr val="${toHex(rgb)}"/></a:${slot}>`;
-    }),
+    }) + xml.slice(scheme(xml).length),
   };
 }

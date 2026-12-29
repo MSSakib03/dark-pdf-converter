@@ -3,6 +3,7 @@
 import { buildLut, classify, classifyMasked, transform, _internal as IMG } from "./images.js";
 import { createMapper } from "./color.js";
 import { processScan } from "./scan.js";
+import { decodeText } from "./css.js";
 import { ConversionError } from "./errors.js";
 
 /** Decode to an RGB(A) pixmap owned by the caller. */
@@ -60,16 +61,22 @@ function isPage(px, w, h, nc) {
   return p90 * 4 > 110 && p90 < 62 && near > n * 0.6 && dark > n * 0.005 && dark < n * 0.35 && colourful < n * 0.1;
 }
 
-/** Recolour the PNG/JPEG files whose names match in an unpacked archive; returns how many changed. */
-export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart", photoDim = 1 }) {
+/**
+ * Recolour the pictures whose names match in an unpacked archive; returns how many changed.
+ * svg: how SVG pictures are recoloured (as text). turn: phone photos are turned upright, where the program that shows
+ * the file goes by the note in the photo (it is lost when the picture is made again).
+ */
+export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart", photoDim = 1, svg = null, turn = false }) {
   if (imageMode === "keep" && photoDim >= 1) return 0;
   const lut = buildLut(mapper);
   let count = 0;
   for (const name of Object.keys(files)) {
+    if (svg && imageMode !== "keep" && match.test(name) && /\.svg$/i.test(name)) { files[name] = new TextEncoder().encode(svg(decodeText(files[name], true))); count++; continue; }
     if (!match.test(name) || !/\.(png|jpe?g)$/i.test(name)) continue;
     let pix = null;
     try {
       pix = decode(mupdf, files[name]);
+      if (turn && /jpe?g$/i.test(name)) pix = upright(mupdf, pix, exifOrientation(files[name]));
       let cls = "photo";
       if (imageMode === "keep") { const px = pix.getPixels(), nc = pix.getStride() / pix.getWidth(); for (let i = 0; i < px.length; i += nc) for (let c = 0; c < 3; c++) px[i + c] *= photoDim; }
       else cls = convertPixels(pix, mapper, lut, { photoDim });

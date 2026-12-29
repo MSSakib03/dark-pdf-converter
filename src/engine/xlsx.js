@@ -1,8 +1,9 @@
 // XLSX -> dark XLSX. Excel has no page colour: every cell style without a fill gets the theme's
 // background, the default style included, which also covers the empty cells.
 
-import { contrast, createMapper, hexToRgb, rgbToHex } from "./color.js";
-import { drawingRecolorer, lightness, parseTheme, tinted } from "./drawing.js";
+import { contrast, createMapper, hexToRgb, rgbToHex, rgbToOklab } from "./color.js";
+import { drawingRecolorer, lightness, officeColors, parseTheme, tinted } from "./drawing.js";
+import { htmlRecolorer } from "./css.js";
 import { recolorMedia } from "./media.js";
 
 // the classic 56-colour palette (indexes 8-63; 0-7 repeat the first eight)
@@ -11,9 +12,20 @@ const SLOTS = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "acc
 const hex6 = (rgb) => rgbToHex(rgb).slice(1);
 const rgbOf = (hex) => hexToRgb("#" + hex);
 
+/** Some programs write every element with a prefix (<x:row>): the same without it. */
+export function withoutPrefix(xml) {
+  const m = /<([\w.-]+):(?:styleSheet|worksheet|workbook|sst)\b[^>]*>/.exec(xml.slice(0, 4000));
+  if (!m || / xmlns="/.test(m[0])) return xml;
+  return xml.replaceAll(`<${m[1]}:`, "<").replaceAll(`</${m[1]}:`, "</").replace(` xmlns:${m[1]}="`, ' xmlns="');
+}
+
 export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", photoDim = 1, onProgress = () => {} }) {
   const mapper = createMapper(theme), dec = new TextDecoder(), enc = new TextEncoder();
   const read = (name) => (files[name] ? dec.decode(files[name]) : "");
+  for (const n of Object.keys(files)) if (/^xl\/(?:styles|sharedStrings|workbook|worksheets\/[^/]+)\.xml$/.test(n)) { const x = read(n), y = withoutPrefix(x); if (x !== y) files[n] = enc.encode(y); }
+  const { ink, surface, readable } = officeColors(mapper), palette = [...PALETTE];
+  // a palette of the workbook's own
+  [...(/<indexedColors>([\s\S]*?)<\/indexedColors>/.exec(read("xl/styles.xml"))?.[1] ?? "").matchAll(/\brgb="(?:\w{2})?(\w{6})"/g)].forEach((m, k) => { if (k >= 8 && k < 64) palette[k - 8] = m[1]; });
   const names = Object.keys(files), themeName = names.find((n) => /^xl\/theme\/theme\d*\.xml$/.test(n));
   const colors = parseTheme(read(themeName ?? "")), bg = hex6(mapper.bg), text = hex6(mapper.text);
   const line = hex6(mapper.bg.map((v, i) => v + (mapper.text[i] - v) * 0.22));
@@ -26,12 +38,14 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     let c = null;
     if (rgb && /^[0-9A-Fa-f]{6,8}$/.test(rgb)) c = rgb.slice(-6);
     else if (th !== undefined) c = colors[SLOTS[Number(th)]] ?? null;
-    else if (ix !== undefined) c = PALETTE[Number(ix) < 8 ? Number(ix) : Number(ix) - 8] ?? null; // 64, 65: automatic
+    else if (ix !== undefined) c = palette[Number(ix) < 8 ? Number(ix) : Number(ix) - 8] ?? null; // 64, 65: automatic
     const t = Number(a("tint") ?? 0);
     return c && t ? tinted(c, t) : c;
   };
   const textColor = (c) => (c === null ? text : lightness(c) > 0.8 ? c : hex6(mapper.mapText(rgbOf(c))));
-  const surface = (c) => hex6(mapper.mapSurface(rgbOf(c)));
+  /** A colour under the light text of any cell (colour scales, data bars): as strong as it can be. */
+  const below = (c) => hex6(mapper.ensureContrast(rgbOf(surface(c)), mapper.text));
+  const mixed = (t) => hex6(mapper.bg.map((v, i) => v + (mapper.text[i] - v) * t));
   const fontColor = (el) => /<color\b[^>]*\/>/.exec(el)?.[0] ?? null;
   /** Font with another colour (CT_Font allows any order in practice; Excel writes colour after the size). */
   const withColor = (font, c) => {
@@ -42,6 +56,11 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
   };
   const recolorFill = (f, dxf = false) => {
     if (/<gradientFill\b/.test(f)) return f.replace(/<color\b[^>]*\/>/g, (el) => { const c = resolve(el); return c ? `<color rgb="FF${surface(c)}"/>` : el; });
+    // dots or stripes without colours of their own are black on white
+    if (!dxf && /patternType="(?!none|solid)/.test(f)) {
+      const part = (tag, auto) => { const el = new RegExp(`<${tag}\\b[^>]*/>`).exec(f)?.[0], c = el && resolve(el); return `<${tag} rgb="FF${c ? surface(c) : auto}"/>`; };
+      return `<fill><patternFill patternType="${/patternType="(\w+)"/.exec(f)[1]}">${part("fgColor", mixed(0.35))}${part("bgColor", bg)}</patternFill></fill>`;
+    }
     // a solid pattern shows fgColor in cell styles, bgColor in conditional formats
     return f.replace(/<(fgColor|bgColor)\b[^>]*\/>/g, (el, tag) => { const c = resolve(el); return c ? `<${tag} rgb="FF${surface(c)}"/>` : dxf ? el : `<${tag} rgb="FF${tag === "fgColor" ? text : bg}"/>`; });
   };
@@ -58,6 +77,14 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     const rels = read("xl/_rels/workbook.xml.rels") || '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
     files["xl/_rels/workbook.xml.rels"] = enc.encode(rels.replace("</Relationships>", rel + "</Relationships>"));
   }
+  /** One conditional format: its text has to be readable on its fill. */
+  const format = (d) => {
+    const fill = /<fill>[\s\S]*?<\/fill>/.exec(d)?.[0], font = /<font\b[^>]*?(?:\/>|>[\s\S]*?<\/font>)/.exec(d)?.[0], tag = fill && !/<gradientFill\b/.test(fill) && (/<bgColor\b[^>]*\/>/.exec(fill)?.[0] ?? /<fgColor\b[^>]*\/>/.exec(fill)?.[0]);
+    const back = tag ? resolve(tag) : null, el = font && fontColor(font), own = el ? resolve(el) : null, now = back && surface(back);
+    if (el) d = d.replace(el, `<color rgb="FF${back ? ink(own, back, now) : textColor(own)}"/>`);
+    else if (back && !readable(text, now)) d = font ? d.replace(font, withColor(font, ink(null, back, now))) : d.replace("<dxf>", `<dxf><font><color rgb="FF${ink(null, back, now)}"/></font>`);
+    return d.replace(/<fill>[\s\S]*?<\/fill>/g, (f) => recolorFill(f, true)).replace(/<border\b[\s\S]*?<\/border>/g, recolorBorder);
+  };
   const xfBack = []; // fill of the cells of each format, as it is now
   if (files["xl/styles.xml"]) {
     let s = read("xl/styles.xml");
@@ -69,7 +96,9 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     if (!fonts.length) fonts.push("<font/>");
     const origFont = fonts.map((f) => { const el = fontColor(f); return el ? resolve(el) : null; });
     const newFonts = fonts.map((f, i) => withColor(f, textColor(origFont[i]))), newColor = origFont.map(textColor);
-    const newFills = fills.map((f) => recolorFill(f)), solid = newFills.map((f) => (/patternType="solid"/.test(f) ? /<fgColor rgb="FF(\w{6})"/.exec(f)?.[1] ?? null : null));
+    // the colour text stands on: a gradient or a pattern counts as the mean of its colours
+    const meanOf = (f) => { const c = [...f.matchAll(/\brgb="FF(\w{6})"/g)].map((m) => rgbOf(m[1])); return c.length ? hex6([0, 1, 2].map((i) => c.reduce((a, q) => a + q[i], 0) / c.length)) : null; };
+    const newFills = fills.map((f) => recolorFill(f)), solid = newFills.map((f) => (/patternType="solid"/.test(f) ? /<fgColor rgb="FF(\w{6})"/.exec(f)?.[1] ?? null : meanOf(f)));
     // fills 0 and 1 are reserved ("none" and "gray125"): the background is a new one
     const bgFill = newFills.push(`<fill><patternFill patternType="solid"><fgColor rgb="FF${bg}"/><bgColor indexed="64"/></patternFill></fill>`) - 1;
     solid.push(bg);
@@ -77,6 +106,7 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
     // the fill hides Excel's grid: cells without a border get faint lines in its place
     const grid = newBorders.push(`<border>${["left", "right", "top", "bottom"].map((k) => `<${k} style="thin"><color rgb="FF${line}"/></${k}>`).join("")}<diagonal/></border>`) - 1;
     const plainBorder = (id) => !borders[id] || !/style="(?!none)/.test(borders[id]);
+    let dots = -1; // a copy of fill 1
     const pairs = new Map(); // font + fill that do not go together -> font with a readable colour
     const fixXf = (xf) => {
       const id = (k) => Number(new RegExp(`\\b${k}="(\\d+)"`).exec(xf)?.[1] ?? 0);
@@ -84,12 +114,16 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
       let font = id("fontId"), fill = id("fillId");
       const none = !fills[fill] || !/patternType="(?!none)/.test(fills[fill]) && !/<gradientFill\b/.test(fills[fill]);
       if (none) { fill = bgFill; set("fillId", fill); }
+      else if (fill === 1 && /patternType="gray125"/.test(fills[1])) { // Excel draws fill 1 in its own colours, whatever is written there
+        if (dots < 0) { dots = newFills.push(newFills[1]) - 1; solid.push(solid[1]); }
+        fill = dots; set("fillId", fill);
+      }
       if (plainBorder(id("borderId"))) { set("borderId", grid); set("applyBorder", 1); }
       set("applyFill", 1); set("applyFont", 1);
       const back = solid[fill], c = newColor[font];
       if (back && c && contrast(rgbOf(c), rgbOf(back)) < 4.5) {
         const key = font + "|" + back;
-        if (!pairs.has(key)) { const col = hex6(mapper.ensureContrast(rgbOf(c), rgbOf(back))); pairs.set(key, newFonts.push(withColor(fonts[font], col)) - 1); newColor.push(col); }
+        if (!pairs.has(key)) { const col = ink(origFont[font], null, back); pairs.set(key, newFonts.push(withColor(fonts[font], col)) - 1); newColor.push(col); }
         font = pairs.get(key);
       }
       set("fontId", font);
@@ -103,17 +137,26 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
       else s = s.replace(/<cellStyleXfs\b|<cellXfs\b/, (m) => el + m);
     };
     put("fonts", newFonts); put("fills", newFills); put("borders", newBorders);
-    s = s.replace(/<dxfs\b[\s\S]*?<\/dxfs>/, (d) => d
-      .replace(/<font\b[\s\S]*?<\/font>/g, (f) => { const el = fontColor(f); return el ? f.replace(el, `<color rgb="FF${textColor(resolve(el))}"/>`) : f; })
-      .replace(/<fill>[\s\S]*?<\/fill>/g, (f) => recolorFill(f, true)).replace(/<border\b[\s\S]*?<\/border>/g, recolorBorder));
+    s = s.replace(/<dxf>[\s\S]*?<\/dxf>/g, format);
+    // number formats can colour the text ("[Red]-0.00"), with one of the 56 colours of the palette
+    const NAMES = { black: 1, white: 2, red: 3, green: 4, blue: 5, yellow: 6, magenta: 7, cyan: 8 };
+    s = s.replace(/(<numFmt\b[^>]*\bformatCode=")([^"]*)/g, (_, a, code) => a + code.replace(/\[(black|white|red|green|blue|yellow|magenta|cyan|color\s*(\d+))\]/gi, (m, name, no) => {
+      const c = palette[(no ? Number(no) : NAMES[name.toLowerCase()]) - 1];
+      if (!c || readable(c, bg)) return m;
+      const want = rgbToOklab(rgbOf(ink(c, null))), away = (h) => { const q = rgbToOklab(rgbOf(h)); return Math.hypot(...q.map((v, i) => v - want[i])); };
+      let best = -1;
+      palette.forEach((h, k) => { if (readable(h, bg) && (best < 0 || away(h) < away(palette[best]))) best = k; });
+      const word = Object.keys(NAMES).find((k) => NAMES[k] === best + 1); // the first eight have names, which every program knows
+      return best < 0 ? "" : word ? `[${word[0].toUpperCase()}${word.slice(1)}]` : `[Color${best + 1}]`;
+    }));
     files["xl/styles.xml"] = enc.encode(s);
   }
 
   /** Text with several formats inside a cell. back: the fill of the cell. */
   const richText = (xml, back) => {
-    const on = (c) => (back && contrast(rgbOf(c), rgbOf(back)) < 4.5 ? hex6(mapper.ensureContrast(rgbOf(c), rgbOf(back))) : c);
+    const on = (c, own = null) => (back && contrast(rgbOf(c), rgbOf(back)) < 4.5 ? ink(own, null, back) : c);
     // a formatted part without a colour is drawn in the automatic colour (black), not in the cell's
-    return xml.replace(/<rPr>[\s\S]*?<\/rPr>/g, (r) => (/<color\b/.test(r) ? r.replace(/<color\b[^>]*\/>/g, (el) => `<color rgb="FF${on(textColor(resolve(el)))}"/>`) : r.replace("</rPr>", `<color rgb="FF${on(text)}"/></rPr>`)));
+    return xml.replace(/<rPr>[\s\S]*?<\/rPr>/g, (r) => (/<color\b/.test(r) ? r.replace(/<color\b[^>]*\/>/g, (el) => `<color rgb="FF${on(textColor(resolve(el)), resolve(el))}"/>`) : r.replace("</rPr>", `<color rgb="FF${on(text)}"/></rPr>`)));
   };
   // fills of the cells that show a shared text; a text used on several fills goes by the page
   const sheets = names.filter((n) => /^xl\/worksheets\/[^/]+\.xml$/.test(n)), sharedBack = new Map();
@@ -128,12 +171,16 @@ export function convertXlsx(mupdf, fflate, files, { theme, imageMode = "smart", 
       if (n === "xl/sharedStrings.xml") { let k = 0; s = s.replace(/<si>[\s\S]*?<\/si>|<si\s*\/>/g, (si) => richText(si, sharedBack.get(k++))); }
       else s = s.replace(/<c\b([^>]*)>\s*<is>[\s\S]*?<\/is>/g, (c, attrs) => richText(c, xfBack[Number(/\bs="(\d+)"/.exec(attrs)?.[1] ?? 0)]));
       // colour scales and data bars
-      s = s.replace(/<(colorScale|dataBar)\b[\s\S]*?<\/\1>/g, (r) => r.replace(/<color\b[^>]*\/>/g, (el) => { const c = resolve(el); return c ? `<color rgb="FF${surface(c)}"/>` : el; }));
+      s = s.replace(/<(colorScale|dataBar)\b[\s\S]*?<\/\1>/g, (r) => r.replace(/<color\b[^>]*\/>/g, (el) => { const c = resolve(el); return c ? `<color rgb="FF${below(c)}"/>` : el; }));
+      // the same of Excel 2010 and later, and the lines of small charts in cells
+      s = s.replace(/<x14:dxf>[\s\S]*?<\/x14:dxf>/g, (d) => format(d.replace("<x14:dxf>", "<dxf>").replace("</x14:dxf>", "</dxf>")).replace("<dxf>", "<x14:dxf>").replace("</dxf>", "</x14:dxf>"))
+        .replace(/<x14:(fillColor|negativeFillColor)\b[^>]*\/>/g, (el, tag) => { const c = resolve(el); return c ? `<x14:${tag} rgb="FF${below(c)}"/>` : el; })
+        .replace(/<x14:(borderColor|negativeBorderColor|axisColor|color(?:Series|Negative|Axis|Markers|First|Last|High|Low))\b[^>]*\/>/g, (el, tag) => { const c = resolve(el); return c ? `<x14:${tag} rgb="FF${hex6(mapper.mapPaint(rgbOf(c)))}"/>` : el; });
       files[n] = enc.encode(s);
     } else if (/^xl\/(charts\/chart[^/]*|drawings\/drawing[^/]*|diagrams\/[^/]+)\.xml$/.test(n)) files[n] = enc.encode(draw.recolor(read(n)));
   }
   if (themeName) files[themeName] = enc.encode(draw.theme(read(themeName)));
   onProgress({ page: 2, total: 2, stage: "Processing images" });
-  recolorMedia(mupdf, files, /^xl\/media\//, { mapper, imageMode, photoDim });
+  recolorMedia(mupdf, files, /^xl\/media\//, { mapper, imageMode, photoDim, svg: htmlRecolorer(theme).svg });
   return { bytes: fflate.zipSync(files, { level: 6 }), warnings: [] };
 }

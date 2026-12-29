@@ -2,7 +2,7 @@
 // screen and uses the fonts of the device, so every script is shown (MuPDF has no Bengali or Arabic font).
 // A PDF is made from it with the browser's own "Save as PDF".
 
-import { decodeText, htmlRecolorer } from "./epub.js";
+import { decodeText, htmlRecolorer } from "./css.js";
 import { ConversionError } from "./errors.js";
 
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -11,11 +11,12 @@ const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, 
 function inline(text) {
   const keep = [];
   const hold = (html) => `\u0001${keep.push(html) - 1}\u0001`;
-  let s = text.replace(/``([^`]+)``|`([^`]+)`/g, (_, a, b) => hold(`<code>${esc(a ?? b)}</code>`));
+  const quoted = (v) => v.replace(/"/g, "&quot;"), URL = '((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:"[^"]*"|\'[^\']*\'))?';
+  let s = text.replace(/(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (_, _q, code) => hold(`<code>${esc(/^ .* $/.test(code) && code.trim() ? code.slice(1, -1) : code)}</code>`)).replace(/\\([!-/:-@[-`{-~])/g, (_, c) => hold(esc(c)));
   s = esc(s)
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => hold(`<img alt="${alt}" src="${url.replace(/"/g, "%22")}"/>`))
-    .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? hold(`<a href="${url.replace(/"/g, "%22")}">`) + label + hold("</a>") : label))
-    .replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, (_, url) => hold(`<a href="${url}">${url}</a>`))
+    .replace(new RegExp(`!\\[([^\\]]*)\\]\\(${URL}\\)`, "g"), (_, alt, url) => hold(`<img alt="${quoted(alt)}" src="${url.replace(/"/g, "%22")}"/>`))
+    .replace(new RegExp(`\\[([^\\]]+)\\]\\(${URL}\\)`, "g"), (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? hold(`<a href="${url.replace(/"/g, "%22")}">`) + label + hold("</a>") : label))
+    .replace(/&lt;(https?:\/\/(?:[^\s&]|&amp;)+)&gt;/g, (_, url) => hold(`<a href="${url}">${url}</a>`))
     .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "<strong>$2</strong>")
     .replace(/(^|[^\w*])(\*|_)(?=\S)([^*_]*?\S)\2(?![\w*])/g, "$1<em>$3</em>")
     .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>");
@@ -24,21 +25,24 @@ function inline(text) {
   return s;
 }
 
+/** Columns of white space at the start of a line (a tab goes to the next multiple of four). */
+const indentOf = (line) => { let n = 0; for (const c of line) { if (c === " ") n++; else if (c === "\t") n += 4 - (n % 4); else break; } return n; };
+
 /** A small Markdown reader: headings, paragraphs, lists, quotes, code blocks, tables, rules. */
 export function markdownToHtml(md) {
-  const lines = md.replace(/\r\n?/g, "\n").split("\n"), out = [];
+  const lines = md.replace(/\r\n?|[\u2028\u2029]/g, "\n").split("\n"), out = [];
   let i = 0;
   const list = (indent) => { // consecutive items of one list, nested ones by indentation
     const ordered = /^\s*\d+[.)]\s/.test(lines[i]);
     const start = ordered ? parseInt(lines[i], 10) : 1;
     let html = !ordered ? "<ul>" : start === 1 ? "<ol>" : `<ol start="${start}">`;
     while (i < lines.length) {
-      const m = /^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$/.exec(lines[i]);
-      if (!m || m[1].length < indent) break;
-      if (m[1].length <= indent + 1 && /^\s*\d/.test(lines[i]) !== ordered) break; // another kind of list starts
-      if (m[1].length > indent + 1) { html = html.replace(/<\/li>$/, "") + list(m[1].length) + "</li>"; continue; }
-      const task = /^\[([ xX])\]\s+(.*)$/.exec(m[2]);
-      html += `<li>${task ? (task[1] === " " ? "\u2610 " : "\u2611 ") + inline(task[2]) : inline(m[2])}`;
+      const m = /^(\s*)(?:[-*+]|\d+[.)])(?:\s+(.*))?$/.exec(lines[i]), deep = indentOf(lines[i]);
+      if (!m || deep < indent) break;
+      if (deep <= indent + 1 && /^\s*\d/.test(lines[i]) !== ordered) break; // another kind of list starts
+      if (deep > indent + 1) { html = html.replace(/<\/li>$/, "") + list(deep) + "</li>"; continue; }
+      const item = m[2] ?? "", task = /^\[([ xX])\]\s+(.*)$/.exec(item);
+      html += `<li>${task ? (task[1] === " " ? "\u2610 " : "\u2611 ") + inline(task[2]) : inline(item)}`;
       i++;
       while (i < lines.length && lines[i].trim() && !/^\s*(?:[-*+]|\d+[.)])\s/.test(lines[i]) && /^\s+/.test(lines[i])) html += " " + inline(lines[i++].trim());
       html += "</li>";
@@ -49,27 +53,32 @@ export function markdownToHtml(md) {
     const line = lines[i];
     let m;
     if (!line.trim()) { i++; continue; }
-    if ((m = /^\s*(```|~~~)/.exec(line))) {
-      const code = [];
-      for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) code.push(lines[i]);
+    if ((m = /^\s*(`{3,}|~{3,})/.exec(line))) { // closed by at least as many of the same sign
+      const code = [], close = new RegExp(`^\\s*${m[1][0]}{${m[1].length},}\\s*$`);
+      for (i++; i < lines.length && !close.test(lines[i]); i++) code.push(lines[i]);
       i++;
       out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
-    } else if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) { out.push(`<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`); i++; }
-    else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push("<hr/>"); i++; }
+    } else if ((m = /^\s{0,3}(#{1,6})(?:\s+(.*))?$/.exec(line))) { out.push(`<h${m[1].length}>${inline((m[2] ?? "").trimEnd().replace(/(?:^|\s)#+$/, "").trim())}</h${m[1].length}>`); i++; }
+    else if (indentOf(line) >= 4) { // code by indentation
+      const code = [];
+      for (; i < lines.length && (indentOf(lines[i]) >= 4 || !lines[i].trim()); i++) code.push(lines[i].replace(/^(?: {4}| {0,3}\t)/, ""));
+      while (code.length && !code.at(-1).trim()) code.pop();
+      out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push("<hr/>"); i++; }
     else if (/^\s*>/.test(line)) {
       const quote = [];
       for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ""));
       out.push(`<blockquote>${markdownToHtml(quote.join("\n"))}</blockquote>`);
-    } else if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(line)) out.push(list(/^\s*/.exec(line)[0].length));
+    } else if (/^\s*(?:[-*+]|\d+[.)])\s/.test(line)) out.push(list(indentOf(line)));
     else if (line.includes("|") && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(lines[i + 1] ?? "")) {
-      const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+      const cells = (l) => l.trim().replace(/^\||(?<!\\)\|$/g, "").split(/(?<!\\)\|/).map((c) => inline(c.trim().replace(/\\\|/g, "|")));
       let html = `<table><thead><tr>${cells(line).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
       for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) html += `<tr>${cells(lines[i]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
       out.push(html + "</tbody></table>");
     } else if (/^(=+|-+)\s*$/.test(lines[i + 1] ?? "") && line.trim()) { const h = lines[i + 1][0] === "=" ? 1 : 2; out.push(`<h${h}>${inline(line.trim())}</h${h}>`); i += 2; }
     else {
       const para = [];
-      for (; i < lines.length && lines[i].trim() && !/^\s*(#{1,6}\s|>|```|~~~|(?:[-*+]|\d+[.)])\s)/.test(lines[i]); i++) para.push(inline(lines[i].trim().replace(/\\$/, "")) + (/ {2,}$|\\$/.test(lines[i]) ? "<br/>" : ""));
+      do para.push(inline(lines[i].trim().replace(/\\$/, "")) + (/ {2,}$|\\$/.test(lines[i]) ? "<br/>" : "")); while (++i < lines.length && lines[i].trim() && !/^\s{0,3}(#{1,6}\s|>|```|~~~|(?:[-*+]|\d+[.)])\s)/.test(lines[i]));
       out.push(`<p>${para.join("\n")}</p>`);
     }
   }
@@ -101,7 +110,7 @@ export function convertText(input, format, { theme }) {
   if (format === "html") {
     html = r.page(text);
     // a page that says nothing about its encoding: a browser would guess
-    if (!/<meta\b[^>]*\bcharset\s*=/i.test(html)) html = html.replace(r.base, '<meta charset="utf-8"/>' + r.base);
+    if (!/<meta\b[^>]*\bcharset\s*=/i.test(html.slice(0, 20000))) html = html.replace(r.base, '<meta charset="utf-8"/>' + r.base);
     if (/<link\b[^>]*rel\s*=\s*["']?stylesheet/i.test(text)) warnings.push("This page uses style sheets from other files. Their colours are not changed.");
   } else {
     const body = format === "md" ? markdownToHtml(text) : `<pre class="plain">${esc(text)}</pre>`;

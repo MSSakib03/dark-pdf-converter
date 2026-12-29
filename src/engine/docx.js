@@ -3,16 +3,30 @@
 //
 //   const { bytes, report } = convertDocx(mupdf, fflate, inputBytes, { theme });
 
-import { createMapper, hexToRgb, rgbToHex, contrast, rgbToOklab } from "./color.js";
+import { createMapper, hexToRgb, rgbToHex } from "./color.js";
+import { drawingRecolorer, officeColors, parseTheme } from "./drawing.js";
+import { cssColor, htmlRecolorer } from "./css.js";
 import { recolorMedia } from "./media.js";
 import { ConversionError } from "./errors.js";
 
 const HIGHLIGHT = { yellow: "FFFF00", green: "00FF00", cyan: "00FFFF", magenta: "FF00FF", blue: "0000FF", red: "FF0000", darkBlue: "000080", darkCyan: "008080", darkGreen: "008000", darkMagenta: "800080", darkRed: "800000", darkYellow: "808000", darkGray: "808080", lightGray: "C0C0C0", black: "000000", white: "FFFFFF" };
 // CT_RPr is an ordered sequence: these are the elements that must come after <w:color> / <w:shd>.
-const AFTER_COLOR = /<w:(?:spacing|w|kern|position|sz|szCs|highlight|u|effect|bdr|shd|fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath)\b/;
-const AFTER_SHD = /<w:(?:fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath)\b/;
+const AFTER_COLOR = /<w:(?:spacing|w|kern|position|sz|szCs|highlight|u|effect|bdr|shd|fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath|rPrChange)\b|<w14:/;
+const AFTER_SHD = /<w:(?:fitText|vertAlign|rtl|cs|em|lang|eastAsianLayout|specVanish|oMath|rPrChange)\b|<w14:/;
 const insertBefore = (props, after, el) => { const m = after.exec(props); return m ? props.slice(0, m.index) + el + props.slice(m.index) : props + el; };
-const PARTS = /^word\/(document|styles|stylesWithEffects|header\d*|footer\d*|footnotes|endnotes|numbering|comments|charts\/chart\d*|diagrams\/(?:data|drawing|colors)\d*)\.xml$/;
+const PARTS = /^word\/(document\d*|styles\d*|stylesWithEffects\d*|header\d*|footer\d*|footnotes\d*|endnotes\d*|numbering\d*|comments\d*)\.xml$/, STYLES = /^word\/styles(?:WithEffects)?\d*\.xml$/;
+const HEX = /^[0-9A-Fa-f]{6}$/;
+const attr = (el, name) => new RegExp(`\\b${name}="([^"]*)"`).exec(el ?? "")?.[1];
+/** The current properties only: a tracked change (<w:...PrChange>) holds the previous ones. */
+const current = (block) => { const cut = block.search(/<w:(?:tcPrChange|pPrChange|rPrChange|tblPrChange)\b/); return cut < 0 ? block : block.slice(0, cut); };
+const element = (block, tag) => new RegExp(`<w:${tag}\\b[^>]*?(?:/>|>[\\s\\S]*?</w:${tag}>)`).exec(block)?.[0] ?? "";
+const hexOf = (el, name) => { const v = attr(el, name); return HEX.test(v ?? "") ? v : null; };
+const shading = (block) => hexOf(element(current(block), "shd"), "w:fill");
+/** What a set of run properties says: { color (undefined: nothing, null: automatic), fill (a highlight lies over a shading) }. */
+const runLook = (inner) => {
+  const now = current(inner), col = /<w:color\b[^>]*>/.exec(now)?.[0], hl = HIGHLIGHT[attr(/<w:highlight\b[^>]*>/.exec(now)?.[0], "w:val")] ?? null;
+  return { color: col ? hexOf(col, "w:val") : undefined, fill: hl ?? shading(now) };
+};
 
 /**
  * @param {any} mupdf
@@ -35,34 +49,15 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   const mapper = createMapper(theme);
   const stats = { color: 0, fill: 0, border: 0, highlight: 0, drawing: 0, images: 0 };
   const hex = (rgb) => rgbToHex(rgb).slice(1);
-  const textHex = hex(mapper.text);
+  const { ink, surface, readable, paint, text: textHex } = officeColors(mapper);
   const borderAuto = hex(mapper.bg.map((v, i) => v + (mapper.text[i] - v) * 0.55));
   const dec = new TextDecoder(), enc = new TextEncoder();
 
-  /** A fill that keeps (about) its colour: dark surfaces and vivid mid-tones (headers, banners). */
-  const keptFill = (v) => {
-    const rgb = hexToRgb("#" + v);
-    const m = mapper.mapSurface(rgb);
-    return m.every((c, i) => Math.abs(c - rgb[i]) < 0.1);
-  };
-  const fillOf = (block) => {
-    // the current properties only: a tracked change (<w:...PrChange>) holds the previous ones
-    const cut = block.search(/<w:(?:tcPrChange|pPrChange|rPrChange)\b/);
-    return /<w:shd\b[^>]*?\bw:fill="([0-9A-Fa-f]{6})"/.exec(cut < 0 ? block : block.slice(0, cut))?.[1] ?? null;
-  };
-  // Text colour that sits on a kept fill was chosen for that fill (white on a dark-blue header row):
-  // it keeps its colour. Mapping it like text on paper turned it grey on the unchanged fill.
+  // a colour that was worked out from what is around it: recolor() leaves it alone
   const KEEP = "keep-";
-  // Light text on any fill was chosen for that fill too: mapped fills are dark or keep their colour,
-  // so it stays readable. Dark text on a light fill that turns dark is mapped as usual.
-  const keepColor = (rPrInner, fill) => {
-    const cut = rPrInner.indexOf("<w:rPrChange");
-    const head = cut < 0 ? rPrInner : rPrInner.slice(0, cut);
-    const kept = keptFill(fill);
-    const marked = head.replace(/(<w:color\s+w:val=")([0-9A-Fa-f]{6})"/, (m, pre, v) => (kept || rgbToOklab(hexToRgb("#" + v))[0] > 0.8 ? `${pre}${KEEP}${v}"` : m));
-    return marked === head ? rPrInner : marked + (cut < 0 ? "" : rPrInner.slice(cut));
-  };
 
+  /** <w:styles .../> without content -> with an end tag, so that something can be put into it. */
+  const openRoot = (xml) => xml.replace(/<(w:(?:styles|settings|numbering))\b([^>]*?)\s*\/>\s*$/, "<$1$2></$1>");
   /** Patterned shading ("solid", "pct15", stripes) as the plain colour it gives: its pattern colour is mostly automatic (black). */
   const flattenShading = (xml) => xml.replace(/<w:shd\b[^>]*>/g, (el) => {
     const get = (k) => new RegExp(`\\bw:${k}="([^"]*)"`).exec(el)?.[1] ?? "", val = get("val");
@@ -71,144 +66,196 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     const color = (v, auto) => hexToRgb("#" + (/^[0-9A-Fa-f]{6}$/.test(v) ? v : auto)), fg = color(get("color"), "000000"), bg = color(get("fill"), "FFFFFF");
     return `<w:shd w:val="clear" w:color="auto" w:fill="${hex(bg.map((v, i) => v + (fg[i] - v) * share))}"${el.endsWith("/>") ? "/>" : ">"}`;
   });
-  /**
-   * Text on a fill that stays bright (yellow, orange, light green): the default colour of the dark page is not readable
-   * there. Returns the colour a run needs, given its own (6 digits, or null for automatic); null: nothing to do.
-   */
-  const readableOn = (own, fill) => {
-    const back = mapper.mapSurface(hexToRgb("#" + fill)), rgb = own && hexToRgb("#" + own);
-    const usual = !own ? mapper.text : isLight(own) ? rgb : mapper.mapText(rgb);
-    if (contrast(usual, back) >= 4.5) return null;
-    const wanted = rgb ?? [0, 0, 0]; // automatic text was black there
-    return hex(contrast(wanted, back) >= 4.5 ? wanted : mapper.ensureContrast(usual, back));
-  };
-  const COLOR_EL = /<w:color\b[^>]*?\/>/;
-  /** Run properties with a colour that is readable on the fill of the cell or paragraph around the run. */
-  const onFill = (inner, fill) => {
-    const cut = inner.indexOf("<w:rPrChange"), head = cut < 0 ? inner : inner.slice(0, cut), el = COLOR_EL.exec(head)?.[0];
-    const c = readableOn(/w:val="([0-9A-Fa-f]{6})"/.exec(el ?? "")?.[1] ?? null, fill);
-    if (!c) return inner;
-    const now = `<w:color w:val="${KEEP}${c}"/>`;
-    return (el ? head.replace(el, now) : insertBefore(head, AFTER_COLOR, now)) + (cut < 0 ? "" : inner.slice(cut));
-  };
+  // original theme colours, for shapes
+  const themeName = Object.keys(files).find((f) => /^word\/theme\/theme\d*\.xml$/.test(f)), themeXml = themeName ? dec.decode(files[themeName]) : "";
+  const draw = drawingRecolorer({ mapper, theme: parseTheme(themeXml) });
+  const drawn = (xml, map) => draw.paint(xml, (c) => KEEP + map(c));
 
-  // original theme colours, for shapes that stay as designed
-  const themeName = Object.keys(files).find((f) => /^word\/theme\/theme\d*\.xml$/.test(f));
-  const themeColors = {};
-  if (themeName) for (const m of dec.decode(files[themeName]).matchAll(/<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)="([0-9A-Fa-f]{6})"/g)) themeColors[m[1]] ??= m[2];
-  Object.assign(themeColors, { bg1: themeColors.lt1, tx1: themeColors.dk1, bg2: themeColors.lt2, tx2: themeColors.dk2 });
-  const isLight = (v) => rgbToOklab(hexToRgb("#" + v))[0] > 0.8;
-
-  /** Shapes that carry light text (banners, buttons, sidebars) keep their own colours: a dark fill
-   *  that turned light would make the white text on it unreadable. */
-  function markShapes(xml) {
-    const hasLightText = (b) => [...b.matchAll(/<w:color\s+w:val="([0-9A-Fa-f]{6})"/g)].some((m) => isLight(m[1]));
-    const keepClr = (b) => b
-      .replace(/(<a:srgbClr\s+val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => pre + KEEP + v + '"')
-      .replace(/<a:schemeClr\s+val="(\w+)"\s*(\/>|>([\s\S]*?)<\/a:schemeClr>)/g, (m, name, _end, inner) => (themeColors[name] ? '<a:srgbClr val="' + KEEP + themeColors[name] + '">' + (inner ?? "") + "</a:srgbClr>" : m));
-    xml = xml.replace(/<wps:wsp\b[\s\S]*?<\/wps:wsp>/g, (b) => (hasLightText(b)
-      ? b.replace(/<wps:spPr\b[^>]*>[\s\S]*?<\/wps:spPr>|<wps:style>[\s\S]*?<\/wps:style>/g, keepClr) : b));
-    return xml.replace(/<v:(rect|roundrect|shape|oval)\b[^>]*>[\s\S]*?<\/v:\1>/g, (b) => (hasLightText(b)
-      ? b.replace(/^<v:[^>]*>/, (tag) => tag.replace(/\b(fillcolor|strokecolor)="#/g, '$1="' + KEEP + "#")) : b));
+  // ---- styles: what a paragraph, a run or a part of a table looks like without properties of its own ----
+  const stylesName = Object.keys(files).find((f) => /^word\/styles\d*\.xml$/.test(f)) ?? "word/styles.xml";
+  const plain = (xml) => flattenShading(openRoot(xml).replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, ""));
+  const styles = new Map(), CONDITIONS = ["wholeTable", "band1Vert", "band2Vert", "band1Horz", "band2Horz", "lastCol", "firstCol", "lastRow", "firstRow"];
+  let defaults = { color: null, para: null };
+  {
+    const xml = files[stylesName] ? plain(dec.decode(files[stylesName])) : "";
+    defaults = { color: runLook(element(element(xml, "rPrDefault"), "rPr")).color ?? null, para: null };
+    for (const [block] of xml.matchAll(/<w:style\b[\s\S]*?<\/w:style>/g)) {
+      const id = attr(block, "w:styleId"), cut = block.indexOf("<w:tblStylePr"), head = cut < 0 ? block : block.slice(0, cut), type = attr(block, "w:type"), parts = {};
+      for (const [b] of block.matchAll(/<w:tblStylePr\b[\s\S]*?<\/w:tblStylePr>/g)) parts[attr(b, "w:type")] = { fill: shading(element(b, "tcPr")), color: runLook(element(b, "rPr").replace(element(b, "tcPr"), "")).color };
+      const pPr = element(head, "pPr"), run = runLook(element(head.replace(pPr, ""), "rPr"));
+      parts.wholeTable ??= { fill: shading(element(head, "tcPr")) ?? shading(element(head, "tblPr")), color: run.color };
+      styles.set(type + ":" + id, { base: attr(element(head, "basedOn"), "w:val"), fill: type === "character" ? run.fill : shading(pPr.replace(element(pPr, "rPr"), "")), over: type === "character" ? null : run.fill, color: run.color, number: /<w:numPr\b/.test(pPr) || undefined, parts });
+      if (type === "paragraph" && /w:default="(?:1|true)"/.test(/^<w:style\b[^>]*>/.exec(block)[0])) defaults.para = id;
+    }
   }
+  /** A property of a style, or of the styles it is based on. */
+  const styled = (type, id, get) => { for (let s = styles.get(type + ":" + id), k = 0; s && k < 20; s = styles.get(type + ":" + s.base), k++) { const v = get(s); if (v !== undefined && v !== null) return v; } return null; };
+  /** The new colour of a style's text, for text that takes it over. */
+  const newColor = (color, fill) => (color ? ink(color, fill) : textHex);
 
-  /** Document parts: runs inside a table cell or paragraph with a kept fill keep their colour. */
-  function markKept(xml) {
-    const cells = [], paras = [];
-    const TOKEN = /<w:tc(?=[\s>])[^>]*>|<\/w:tc>|<w:p(?=[\s>/])[^>]*>|<\/w:p>|<w:tcPr>[\s\S]*?<\/w:tcPr>|<w:pPr>[\s\S]*?<\/w:pPr>|(<w:r(?=[\s>])[^>]*>\s*<w:rPr>)([\s\S]*?)(<\/w:rPr>)|<w:r(?=[\s>])[^>]*>(?!\s*<w:rPr\b)/g;
-    return xml.replace(TOKEN, (m, rOpen, rInner, rClose) => {
-      if (rOpen !== undefined) {
-        const own = fillOf(rInner);
-        const fill = own ?? paras.at(-1) ?? cells.at(-1) ?? null;
-        if (!fill) return m;
-        // a run with a fill of its own is looked at again in fixRunProps
-        const fixed = own ? rInner : onFill(rInner, fill);
-        return rOpen + (fixed === rInner ? keepColor(rInner, fill) : fixed) + rClose;
+  const COLOR_EL = /<w:color\b[^>]*?\/>/;
+  /**
+   * Run properties with the colour they need where they are. where: { fill (under the run), color (from the styles),
+   * from (the fill that style colour was made for), auto (the colour of automatic text there, null: black) }
+   */
+  const fitRun = (inner, where) => {
+    const cut = inner.indexOf("<w:rPrChange"), tail = cut < 0 ? "" : inner.slice(cut), look = runLook(inner), own = look.fill, fill = own ?? where.fill;
+    let head = cut < 0 ? inner : inner.slice(0, cut);
+    const now = fill && surface(fill), named = look.color !== undefined, seen = (named ? look.color : where.color) ?? where.auto ?? null;
+    if (own) { // the fixed palette of highlights has no dark colours: they become shading
+      if (/<w:highlight\b/.test(head)) stats.highlight++;
+      head = head.replace(/<w:highlight\b[^>]*\/>/, "").replace(/<w:shd\b[^>]*?(?:\/>|>\s*<\/w:shd>)/, "");
+      head = insertBefore(head, AFTER_SHD, `<w:shd w:val="clear" w:color="auto" w:fill="${KEEP}${now}"/>`);
+    }
+    const mapped = ink(seen, fill, now), inherited = where.auto && !where.color ? null : newColor(where.color, where.from);
+    // written only where the styles do not give a readable colour already
+    if (named || !inherited || (fill && !readable(inherited, now))) {
+      const el = `<w:color w:val="${KEEP}${mapped}"/>`, old = COLOR_EL.exec(head)?.[0];
+      stats.color++;
+      head = old ? head.replace(old, el) : insertBefore(head, AFTER_COLOR, el);
+    }
+    // an underline with a colour of its own, and Word 2010+ effects, which override w:color
+    head = head.replace(/(<w:u\b[^>]*?\bw:color=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => `${pre}${KEEP}${ink(v, fill, now)}"`)
+      .replace(/<w14:text(Fill|Outline)\b[\s\S]*?<\/w14:text\1>/g, (b) => b.replace(/(<w14:srgbClr\s+w14:val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => `${pre}${KEEP}${ink(v, fill, now)}"`));
+    return head + tail;
+  };
+
+  /** Rows and cells of every table of a part, in the order the tables start: for "last row" and "last column". */
+  function tableSizes(xml) {
+    const sizes = [], open = [];
+    for (const m of xml.matchAll(/<(\/?)w:(tbl|tr|tc)(?=[\s>])[^>]*>/g)) {
+      const t = open.at(-1);
+      if (m[2] === "tbl") { if (m[1]) open.pop(); else { const n = { rows: 0, cells: [] }; sizes.push(n); open.push(n); } }
+      else if (!m[1] && t) { if (m[2] === "tr") { t.rows++; t.cells.push(0); } else t.cells[t.rows - 1]++; }
+    }
+    return sizes;
+  }
+  /** What the style of a table gives one of its cells. */
+  function cellStyle(t) {
+    if (!t.style) return { fill: null, color: undefined };
+    const r = t.row, c = t.cell, on = t.look, is = {
+      wholeTable: true, firstRow: on.firstRow && r === 0, lastRow: on.lastRow && r === t.size.rows - 1, firstCol: on.firstColumn && c === 0, lastCol: on.lastColumn && c === t.size.cells[r] - 1,
+      band1Horz: !on.noHBand && (r - (on.firstRow ? 1 : 0)) % 2 === 0, band2Horz: !on.noHBand && (r - (on.firstRow ? 1 : 0)) % 2 === 1,
+      band1Vert: !on.noVBand && (c - (on.firstColumn ? 1 : 0)) % 2 === 0, band2Vert: !on.noVBand && (c - (on.firstColumn ? 1 : 0)) % 2 === 1,
+    };
+    let fill = null, color;
+    for (const k of CONDITIONS) if (is[k]) { fill = styled("table", t.style, (s) => s.parts[k]?.fill) ?? fill; color = styled("table", t.style, (s) => s.parts[k]?.color) ?? color; }
+    return { fill, color };
+  }
+  const tableLook = (pr) => {
+    const el = element(pr, "tblLook"), bits = parseInt(attr(el, "w:val") ?? "0", 16) || 0, flag = (name, bit) => { const v = attr(el, "w:" + name); return v === undefined ? !!(bits & bit) : v === "1" || v === "true"; };
+    return { firstRow: flag("firstRow", 0x20), lastRow: flag("lastRow", 0x40), firstColumn: flag("firstColumn", 0x80), lastColumn: flag("lastColumn", 0x100), noHBand: flag("noHBand", 0x200), noVBand: flag("noVBand", 0x400) };
+  };
+
+  /** A VML colour ("#fc0", "yellow", "white [3201]") -> six digits, or null. */
+  const vmlColor = (v) => { const c = cssColor((v ?? "").replace(/\s*\[[^\]]*\]\s*$/, "").trim()); return c && hex(c.rgb); };
+  /**
+   * Document parts: every run is looked at together with what lies under it (its shading, its paragraph, table cell,
+   * text box) and with the styles it takes its colour from.
+   */
+  function fitText(xml) {
+    const sizes = tableSizes(xml), tables = [], paras = [], boxes = [];
+    let tableNo = 0;
+    const TOKEN = new RegExp([
+      "<w:tbl(?=[\\s>])[^>]*>|</w:tbl>|<w:tr(?=[\\s>])[^>]*>|<w:tc(?=[\\s>])[^>]*>|</w:tc>|<w:p(?=[\\s>/])[^>]*>|</w:p>",
+      "<w:(?:tblPr|tcPr|pPr)>[\\s\\S]*?</w:(?:tblPr|tcPr|pPr)>",
+      "(<w:r(?=[\\s>])[^>]*>\\s*|<m:r(?=[\\s>])[^>]*>\\s*(?:<m:rPr>[\\s\\S]*?</m:rPr>\\s*|<m:rPr\\s*/>\\s*)?)(?:<w:rPr>([\\s\\S]*?)</w:rPr>|<w:rPr\\s*/>)?",
+      "<wps:wsp(?=[\\s>])[\\s\\S]*?(?=<wps:txbx\\b|</wps:wsp>)|</wps:wsp>",
+      "<v:(?:rect|roundrect|shape|oval|line|polyline)(?=[\\s>])[^>]*>|</v:(?:rect|roundrect|shape|oval|line|polyline)>",
+    ].join("|"), "g");
+    const where = () => {
+      const p = paras.at(-1), t = tables.at(-1), box = boxes.at(-1);
+      const cell = t?.look ? cellStyle(t) : { fill: null, color: undefined }, pStyle = p?.style ?? defaults.para;
+      const fill = p?.fill ?? styled("paragraph", pStyle, (s) => s.fill) ?? t?.fill ?? cell.fill ?? box?.fill ?? null;
+      return { fill, color: styled("paragraph", pStyle, (s) => s.color) ?? cell.color ?? defaults.color, from: styled("paragraph", pStyle, (s) => s.fill) ?? cell.fill, auto: box?.auto ?? null };
+    };
+    const inRun = (inner) => {
+      const w = where(), id = attr(element(inner, "rStyle"), "w:val");
+      if (id) { const f = styled("character", id, (s) => s.fill), c = styled("character", id, (s) => s.color); if (c) { w.color = c; w.from = f; } if (f) w.fill = f; }
+      return w;
+    };
+    return xml.replace(TOKEN, (m, open, inner, at) => {
+      if (open !== undefined) {
+        const out = fitRun(inner ?? "", inRun(inner ?? ""));
+        return out ? `${open}<w:rPr>${out}</w:rPr>` : m;
       }
-      if (/^<w:r[\s>]/.test(m)) { // no properties at all
-        const fill = paras.at(-1) ?? cells.at(-1) ?? null, inner = fill ? onFill("", fill) : "";
-        return inner ? `${m}<w:rPr>${inner}</w:rPr>` : m;
+      const tag = /^<\/?([\w:]+)/.exec(m)[1], end = m[1] === "/";
+      switch (tag) {
+        case "w:tbl": if (end) tables.pop(); else tables.push({ size: sizes[tableNo++] ?? { rows: 0, cells: [] }, row: -1, cell: -1, fill: null, style: null, look: null }); return m;
+        case "w:tblPr": { const t = tables.at(-1); if (t) { t.style = attr(element(m, "tblStyle"), "w:val") ?? null; t.look = tableLook(m); } return m; }
+        case "w:tr": { const t = tables.at(-1); if (t) { t.row++; t.cell = -1; t.fill = null; } return m; }
+        case "w:tc": { const t = tables.at(-1); if (t) { if (!end) t.cell++; t.fill = null; } return m; }
+        case "w:tcPr": { const t = tables.at(-1); if (t) t.fill = shading(m); return m; }
+        case "w:p": if (end) paras.pop(); else if (!m.endsWith("/>")) paras.push({ fill: null, style: null }); return m;
+        case "w:pPr": {
+          const p = paras.at(-1), mark = element(current(m), "rPr"), rest = mark ? m.replace(mark, "") : m;
+          if (p) { p.fill = shading(rest); p.style = attr(element(rest, "pStyle"), "w:val") ?? null; }
+          // the paragraph mark gives a list number its colour
+          const props = mark.replace(/^<w:rPr\b[^>]*>|<\/w:rPr>$/g, ""), numbered = /<w:numPr\b/.test(rest) || !!styled("paragraph", p?.style, (s) => s.number);
+          const out = props || (numbered && where().fill) ? fitRun(props, inRun(props)) : "";
+          if (!out) return m;
+          return mark ? m.replace(mark, () => `<w:rPr>${out}</w:rPr>`) : m.replace(/<w:(?:sectPr|pPrChange)\b|<\/w:pPr>$/, (x) => `<w:rPr>${out}</w:rPr>${x}`);
+        }
+        case "wps:wsp": {
+          if (end) { boxes.pop(); return m; }
+          // a text box with its fill: the text goes by it. Without text it is a drawing like any other
+          const next = xml.startsWith("<wps:txbx", at + m.length), sp = /<wps:spPr\b[\s\S]*?<\/wps:spPr>/.exec(m)?.[0] ?? "", style = /<wps:style>[\s\S]*?<\/wps:style>/.exec(m)?.[0] ?? "";
+          const f = draw.fillOf(sp, style), color = draw.fontColor(style);
+          boxes.push({ fill: next ? f?.fill ?? null : null, auto: f ? color : null });
+          stats.drawing++;
+          const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = next && f ? surface : paint;
+          let out = sp ? m.replace(sp, () => (line ? sp.split(line).map((x) => drawn(x, map)).join(drawn(line, paint)) : drawn(sp, map))) : m;
+          if (style) out = out.replace(style, () => style.replace(/<a:fillRef\b[\s\S]*?<\/a:fillRef>/, (b) => drawn(b, map)).replace(/<a:(lnRef|effectRef)\b[\s\S]*?<\/a:\1>/g, (b) => drawn(b, paint)).replace(/<a:fontRef\b[\s\S]*?<\/a:fontRef>/, (b) => drawn(b, (c) => ink(c, f?.fill ?? null))));
+          return out;
+        }
+        default: { // VML shapes of older documents: without a fill colour they are white, without a line colour black
+          if (end) { boxes.pop(); return m; }
+          if (m.endsWith("/>")) return vmlShape(m, false).tag;
+          const body = xml.slice(at + m.length, at + m.length + 100000), stop = body.indexOf(`</${tag}>`), content = stop < 0 ? body : body.slice(0, stop);
+          const r = vmlShape(m, /<v:textbox\b/.test(content), /<v:imagedata\b/.test(content));
+          boxes.push({ fill: r.fill, auto: null });
+          return r.tag;
+        }
       }
-      if (m.startsWith("<w:tcPr>")) { if (cells.length) cells[cells.length - 1] = fillOf(m); return m; }
-      if (m.startsWith("<w:pPr>")) { if (paras.length) paras[paras.length - 1] = fillOf(m); return m; }
-      if (m === "</w:tc>") { cells.pop(); return m; }
-      if (m === "</w:p>") { paras.pop(); return m; }
-      if (m.startsWith("<w:tc")) { cells.push(null); return m; }
-      if (!m.endsWith("/>")) paras.push(null); // <w:p ...> (an empty <w:p/> has no runs)
-      return m;
     });
   }
+  function vmlShape(tag, box, picture = false) {
+    const value = (name) => attr(tag, name), off = (name) => /^(f|false|0)$/i.test(value(name) ?? ""), set = (name, v) => { tag = value(name) === undefined ? tag.replace(/\s*\/?>$/, (x) => ` ${name}="#${KEEP}${v}"${x.trim() === "/>" ? "/>" : ">"}`) : tag.replace(new RegExp(`(\\b${name}=")[^"]*`), `$1#${KEEP}${v}`); };
+    if (picture) return { tag, fill: null };
+    const flat = /^<v:(line|polyline)/.test(tag), fill = off("filled") || flat ? null : value("fillcolor") === undefined ? "FFFFFF" : vmlColor(value("fillcolor"));
+    stats.drawing++;
+    if (fill) set("fillcolor", box ? surface(fill) : paint(fill));
+    if (!off("stroked")) { const c = value("strokecolor") === undefined ? "000000" : vmlColor(value("strokecolor")); if (c) set("strokecolor", paint(c)); }
+    return { tag, fill: box ? fill : null };
+  }
 
-  /** styles.xml: a style, or a table style's conditional part, with a kept fill keeps its text colour. */
-  function markKeptStyles(xml) {
-    const mark = (block) => {
-      const fill = fillOf(/<w:tcPr>[\s\S]*?<\/w:tcPr>/.exec(block)?.[0] ?? /<w:pPr>[\s\S]*?<\/w:pPr>/.exec(block)?.[0] ?? /<w:rPr>[\s\S]*?<\/w:rPr>/.exec(block)?.[0] ?? "");
-      if (!fill) return block;
-      let found = false;
-      const out = block.replace(/<w:rPr>([\s\S]*?)<\/w:rPr>/, (_, inner) => { found = true; const fixed = onFill(inner, fill); return `<w:rPr>${fixed === inner ? keepColor(inner, fill) : fixed}</w:rPr>`; });
-      const inner = found ? "" : onFill("", fill);
-      if (!inner) return out;
-      const at = /<w:(?:tblPr|trPr|tcPr)\b|<\/w:tblStylePr>|$/.exec(block).index; // schema order: before the table properties
-      return `${block.slice(0, at)}<w:rPr>${inner}</w:rPr>${block.slice(at)}`;
+  /** styles.xml: the text of a style, or of a part of a table style, goes by the fill it comes with. */
+  function fitStyles(xml) {
+    const fit = (block, fill, inherited) => {
+      const pPr = element(block, "pPr"), tcPr = element(block, "tcPr"), mark = pPr && element(pPr, "rPr"), body = mark ? block.replace(pPr, "\u0001") : block, rPr = element(body, "rPr");
+      const props = rPr.replace(/^<w:rPr\b[^>]*>|<\/w:rPr>$/g, ""), out = fitRun(props, { fill, color: inherited, from: null, auto: null });
+      if (!out || out === props) return block;
+      if (rPr) return body.replace(rPr, () => `<w:rPr>${out}</w:rPr>`).replace("\u0001", () => pPr);
+      const at = /<w:(?:tblPr|trPr|tcPr|tblStylePr)\b|<\/w:tblStylePr>|<\/w:style>/.exec(block).index; // schema order: before the table properties
+      return `${block.slice(0, at)}<w:rPr>${out}</w:rPr>${block.slice(at)}`;
     };
-    xml = xml.replace(/<w:tblStylePr\b[^>]*>[\s\S]*?<\/w:tblStylePr>/g, mark);
-    // the style's own properties: the part before its first conditional part
-    return xml.replace(/(<w:style\b[^>]*>)([\s\S]*?)(<\/w:style>)/g, (m, open, body, close) => {
-      const cut = body.indexOf("<w:tblStylePr");
-      const head = cut < 0 ? body : body.slice(0, cut);
-      const marked = mark(head);
-      return marked === head ? m : open + marked + (cut < 0 ? "" : body.slice(cut)) + close;
+    return xml.replace(/<w:style\b[\s\S]*?<\/w:style>/g, (block) => {
+      const id = attr(block, "w:styleId"), type = attr(block, "w:type"), cut = block.indexOf("<w:tblStylePr"), head = cut < 0 ? block : block.slice(0, cut), whole = (k, p) => styled("table", id, (s) => s.parts[k]?.[p]);
+      const base = type === "table" ? whole("wholeTable", "color") : styled(type, id, (s) => s.color), ground = type === "table" ? whole("wholeTable", "fill") : type === "character" ? null : styled(type, id, (s) => s.fill);
+      const parts = cut < 0 ? "" : block.slice(cut).replace(/<w:tblStylePr\b[\s\S]*?<\/w:tblStylePr>/g, (b) => fit(b, shading(element(b, "tcPr")) ?? ground, base ?? defaults.color));
+      const own = cut < 0 ? fit(head, ground, base ?? defaults.color) : fit(head + "</w:style>", ground, base ?? defaults.color).slice(0, -"</w:style>".length);
+      return own + parts;
     });
   }
 
   function recolor(xml) {
-    xml = xml.replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, "");
-    xml = xml.replace(/<w:color\s+w:val="([0-9A-Fa-f]{6}|auto)"/g, (_, v) => { stats.color++; return `<w:color w:val="${v === "auto" ? textHex : isLight(v) ? v : hex(mapper.mapText(hexToRgb("#" + v)))}"`; });
+    xml = xml.replace(/<w:color\s+w:val="([0-9A-Fa-f]{6}|auto)"/g, (_, v) => { stats.color++; return `<w:color w:val="${v === "auto" ? textHex : ink(v, null)}"`; });
     // shading (cells, paragraphs, runs): a dark fill is a surface designed for light text and keeps
     // its colour, like a dark header row in Word's own dark mode; light fills turn dark
-    xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${hex(mapper.mapSurface(hexToRgb("#" + v)))}"`; });
-    xml = xml.replace(/(<w:(?:top|bottom|left|right|start|end|insideH|insideV|between|bar)\b[^>]*?\bw:color=")([0-9A-Fa-f]{6}|auto)"/g, (_, pre, v) => { stats.border++; return `${pre}${v === "auto" ? borderAuto : hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
-    // an underline with a colour of its own
-    xml = xml.replace(/(<w:u\b[^>]*?\bw:color=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => `${pre}${hex(mapper.mapText(hexToRgb("#" + v)))}"`);
-    // Word 2010+ text effects (w14:textFill / textOutline) override w:color: they are text colours
-    xml = xml.replace(/<w14:text(Fill|Outline)\b[\s\S]*?<\/w14:text\1>/g, (block) =>
-      block.replace(/(<w14:srgbClr\s+w14:val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.color++; return `${pre}${hex(mapper.mapText(hexToRgb("#" + v)))}"`; }));
-    xml = xml.replace(/(<a:srgbClr\s+val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.drawing++; return `${pre}${hex(mapper.mapPaint(hexToRgb("#" + v)))}"`; });
-    // legacy VML shapes and text boxes
-    xml = xml.replace(/\b(fillcolor|strokecolor)="#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})\b([^"]*)"/g, (_, attr, v, rest) => {
-      const full = v.length === 3 ? v.replace(/./g, "$&$&") : v;
-      stats.drawing++;
-      return `${attr}="#${hex(mapper.mapPaint(hexToRgb("#" + full)))}${rest}"`;
-    });
-    return xml.replace(/<w:rPr>([\s\S]*?)<\/w:rPr>/g, (m, inner) => {
-      // an <w:rPrChange> holds the previous formatting (tracked changes): only the part before it is current
-      const cut = inner.indexOf("<w:rPrChange");
-      const props = cut < 0 ? inner : inner.slice(0, cut);
-      const fixed = fixRunProps(props);
-      return fixed === props ? m : `<w:rPr>${fixed}${cut < 0 ? "" : inner.slice(cut)}</w:rPr>`;
-    });
-  }
-
-  /**
-   * Run properties (already recoloured): highlights become run shading (the fixed highlight palette has
-   * no dark variants), and text on a run fill gets a colour that stays readable on it.
-   */
-  function fixRunProps(props) {
-    const hl = /<w:highlight\s+w:val="([a-zA-Z]+)"\s*\/>/.exec(props);
-    if (hl && HIGHLIGHT[hl[1]] && !/<w:shd\b/.test(props)) {
-      stats.highlight++;
-      props = props.replace(hl[0], "");
-      props = insertBefore(props, AFTER_SHD, `<w:shd w:val="clear" w:color="auto" w:fill="${hex(mapper.mapSurface(hexToRgb("#" + HIGHLIGHT[hl[1]])))}"/>`);
-    }
-    const fill = /<w:shd\b[^>]*?\bw:fill="([0-9A-Fa-f]{6})"/.exec(props);
-    if (!fill) return props;
-    const back = hexToRgb("#" + fill[1]);
-    const col = /<w:color\s+w:val="([0-9A-Fa-f]{6})"[^>]*\/>/.exec(props);
-    const fg = hexToRgb("#" + (col ? col[1] : textHex));
-    if (contrast(fg, back) >= 4.5) return props;
-    // aim well above the 4.5:1 minimum: text on bright highlights should read like ordinary text
-    const el = `<w:color w:val="${hex(mapper.ensureContrast(fg, back, 7))}"/>`;
-    return col ? props.replace(col[0], el) : insertBefore(props, AFTER_COLOR, el);
+    xml = xml.replace(/(<w:shd\b[^>]*?\bw:fill=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.fill++; return `${pre}${surface(v)}"`; });
+    xml = xml.replace(/(<w:(?:top|bottom|left|right|start|end|insideH|insideV|between|bar|bdr|tl2br|tr2bl)\b[^>]*?\bw:color=")([0-9A-Fa-f]{6}|auto)"/g, (_, pre, v) => { stats.border++; return `${pre}${v === "auto" ? borderAuto : paint(v)}"`; });
+    xml = xml.replace(/(<w:u\b[^>]*?\bw:color=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => `${pre}${ink(v, null)}"`);
+    return xml.replace(/(<a:srgbClr\s+val=")([0-9A-Fa-f]{6})"/g, (_, pre, v) => { stats.drawing++; return `${pre}${paint(v)}"`; });
   }
 
   /** Default run colour in styles.xml, in schema order, creating docDefaults/rPrDefault/rPr if needed. */
@@ -232,27 +279,26 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
   onProgress({ page: 1, total: 2, stage: "Recolouring text and tables" });
   for (const name of Object.keys(files)) {
     if (name !== MAIN && !PARTS.test(name)) continue;
-    let xml = dec.decode(files[name]);
-    // the theme attributes go first: a kept colour must not be overridden by its theme colour
-    xml = xml.replace(/\s+w:theme(Color|Tint|Shade|Fill|FillTint|FillShade)="[^"]*"/g, "");
-    xml = flattenShading(xml);
-    xml = recolor(name === "word/styles.xml" ? markKeptStyles(xml) : markKept(markShapes(xml))).replaceAll('="' + KEEP, '="');
+    let xml = plain(dec.decode(files[name])); // without theme attributes: they would override the new colours
+    // drawings: colours in a:srgbClr that fitText() has worked out are protected by the marker
+    xml = recolor(STYLES.test(name) ? fitStyles(xml) : fitText(xml)).replaceAll(KEEP, "");
     if (name === MAIN) {
       // the page colour: set it, or replace an existing one (usually white)
       if (/<w:background\b/.test(xml)) xml = xml.replace(/(<w:background\b[^>]*?\bw:color=")[^"]*"/, `$1${hex(mapper.bg)}"`);
       else xml = xml.replace(/(<w:document\b[^>]*>)/, `$1<w:background w:color="${hex(mapper.bg)}"/>`);
     }
-    if (name === "word/styles.xml") {
+    if (STYLES.test(name)) {
       xml = setDefaultTextColor(xml);
       if (mapper.link) xml = xml.replace(/<w:style\b[^>]*w:styleId="(?:Hyperlink|InternetLink)"[\s\S]*?<\/w:style>/g, (b) => b.replace(/<w:color\s+w:val="[0-9A-Fa-f]{6}"/, `<w:color w:val="${hex(mapper.link)}"`));
     }
     files[name] = enc.encode(xml);
   }
+  for (const name of Object.keys(files)) if (/^word\/(charts\/chart[^/]*|diagrams\/(?:data|drawing|colors)[^/]*)\.xml$/.test(name)) { stats.drawing++; files[name] = enc.encode(draw.recolor(dec.decode(files[name]))); }
   // A document written by a small tool can lack these two parts. Without the settings Word does not show
   // the page colour, and without the styles nothing gives plain text its light colour.
   const NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"', HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
   const addPart = (name, kind, xml) => {
-    if (name in files) return;
+    if (name in files || Object.keys(files).some((f) => new RegExp(`^word/${kind}\\d*\\.xml$`).test(f))) return;
     const typesXml = files["[Content_Types].xml"] ? dec.decode(files["[Content_Types].xml"]) : "";
     if (!typesXml.includes("</Types>")) return;
     files[name] = enc.encode(HEAD + xml);
@@ -267,26 +313,21 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     addPart("word/styles.xml", "styles", `<w:styles ${NS}><w:docDefaults><w:rPrDefault><w:rPr><w:color w:val="${textHex}"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>`);
     addPart("word/settings.xml", "settings", `<w:settings ${NS}><w:displayBackgroundShape/></w:settings>`);
   }
-  if (files["word/settings.xml"]) {
-    let s = dec.decode(files["word/settings.xml"]);
-    if (!/<w:displayBackgroundShape/.test(s)) {
+  for (const name of Object.keys(files)) {
+    if (!/^word\/settings\d*\.xml$/.test(name)) continue;
+    let s = openRoot(dec.decode(files[name]));
+    if (/<w:displayBackgroundShape\b/.test(s)) s = s.replace(/<w:displayBackgroundShape\b[^>]*?(?:\/>|>\s*<\/w:displayBackgroundShape>)/, "<w:displayBackgroundShape/>"); // may be switched off
+    else {
       // schema order: after these elements, before everything else
       const pre = /<w:settings\b[^>]*>(?:\s*<w:(writeProtection|view|zoom|removePersonalInformation|removeDateAndTime|doNotDisplayPageBoundaries)\b[^>]*(?:\/>|>[\s\S]*?<\/w:\1>))*/;
       s = s.replace(pre, (m) => m + "<w:displayBackgroundShape/>");
     }
-    files["word/settings.xml"] = enc.encode(s);
+    files[name] = enc.encode(s);
   }
-  for (const name of Object.keys(files)) {
-    if (!/^word\/theme\/theme\d*\.xml$/.test(name)) continue;
-    // a system colour (windowText / window) is resolved by Office from the system, not from lastClr:
-    // turn it into an explicit colour so the mapped value is used
-    const t = dec.decode(files[name]).replace(/<a:sysClr\s+val="[^"]*"\s+lastClr="([0-9A-Fa-f]{6})"\s*\/>/g, '<a:srgbClr val="$1"/>').replace(/(<a:(dk1|lt1|dk2|lt2|accent\d|hlink|folHlink)>\s*<a:(?:srgbClr val|sysClr val="[^"]*" lastClr)=")([0-9A-Fa-f]{6})"/g,
-      (_, pre, slot, v) => `${pre}${hex(slot === "hlink" && mapper.link ? mapper.link : slot.startsWith("dk") || slot.includes("lnk") ? mapper.mapText(hexToRgb("#" + v)) : mapper.mapPaint(hexToRgb("#" + v)))}"`);
-    files[name] = enc.encode(t);
-  }
+  if (themeName) files[themeName] = enc.encode(draw.theme(themeXml));
 
   onProgress({ page: 2, total: 2, stage: "Processing images" });
-  stats.images = recolorMedia(mupdf, files, /^word\/media\//, { mapper, imageMode, photoDim });
+  stats.images = recolorMedia(mupdf, files, /^word\/media\//, { mapper, imageMode, photoDim, svg: htmlRecolorer(theme).svg });
   const bytes = fflate.zipSync(files, { level: 6 });
   return { bytes, report: { ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings: [], stats } };
 }

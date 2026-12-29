@@ -1,7 +1,8 @@
 // PPTX -> dark PPTX: slides, layouts, masters, charts, tables and SmartArt are recoloured in place.
 
 import { createMapper } from "./color.js";
-import { drawingRecolorer, lightness, parseTheme } from "./drawing.js";
+import { drawingRecolorer, lightness, officeColors, parseTheme } from "./drawing.js";
+import { htmlRecolorer } from "./css.js";
 import { recolorMedia } from "./media.js";
 
 export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", photoDim = 1, onProgress = () => {} }) {
@@ -22,22 +23,27 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
   }
   const fallback = Object.values(masters)[0]?.draw ?? drawingRecolorer({ mapper, theme: parseTheme("") });
   const masterOf = (n) => { const l = related(n, "slideLayout"); return related(l ?? n, "slideMaster") ?? related(n, "notesMaster") ?? (masters[n] ? n : null); };
-  /** Is the background a slide shows (its own, its layout's or its master's) dark by design? */
-  const isDark = (n, draw) => {
-    for (const part of [n, related(n, "slideLayout"), masterOf(n)]) {
-      const bg = part && /<p:bg>([\s\S]*?)<\/p:bg>/.exec(read(part));
-      if (bg) { const c = draw.firstColor(bg[1]); return !!c && lightness(c) < 0.45; }
-    }
-    return false;
-  };
-
-  const slides = pick(/^ppt\/slides\/[^/]+\.xml$/), out = {}, darkParts = new Set();
+  const slides = pick(/^ppt\/slides\/[^/]+\.xml$/), out = {}, darkParts = new Set(), tableStyles = read("ppt/tableStyles.xml");
   const parts = [...slides, ...pick(/^ppt\/(slideLayouts|slideMasters|notesSlides|notesMasters|handoutMasters)\/[^/]+\.xml$/)];
+  const drawOf = (n) => masters[masterOf(n)]?.draw ?? fallback, { surface } = officeColors(mapper);
+  /** The background a slide shows: its own, its layout's or its master's. */
+  const backdrops = new Map(), shown = new Map();
+  for (const n of parts) for (const part of [n, related(n, "slideLayout"), masterOf(n)]) {
+    const bg = part && /<p:bg>([\s\S]*?)<\/p:bg>/.exec(read(part));
+    if (!bg) continue;
+    let b = backdrops.get(part);
+    if (!b) backdrops.set(part, (b = { fill: drawOf(n).background(bg[1]), light: false }));
+    if (b.fill && drawOf(n).lightOnPage(read(n))) b.light = true;
+    shown.set(n, b);
+    break;
+  }
   parts.forEach((n, i) => {
     onProgress({ page: Math.min(i + 1, slides.length), total: slides.length, stage: "Recolouring slides" });
-    const draw = masters[masterOf(n)]?.draw ?? fallback, dark = isDark(n, draw);
+    const draw = drawOf(n), b = shown.get(n), dark = !!b?.fill && lightness(b.fill) < 0.45;
     if (dark) darkParts.add(n);
-    out[n] = dark ? draw.freeze(read(n)) : draw.recolor(read(n));
+    // a background of medium lightness with light text on it was designed that way, too
+    const page = b?.fill ? { fill: b.fill, now: b.light && lightness(b.fill) < 0.75 ? b.fill : surface(b.fill) } : undefined;
+    out[n] = dark ? draw.freeze(read(n), tableStyles) : draw.recolor(read(n), page, tableStyles);
   });
   const darkSlides = slides.filter((n) => darkParts.has(n)).length;
   for (const n of pick(/^ppt\/(charts\/chart[^/]*|diagrams\/[^/]+|drawings\/[^/]+|tableStyles)\.xml$/)) out[n] = fallback.recolor(read(n));
@@ -46,7 +52,7 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
   if (allDark) warnings.push("This presentation is already dark, so it was left as it is.");
   else {
     for (const n in out) files[n] = enc.encode(out[n]);
-    recolorMedia(mupdf, files, /^ppt\/media\//, { mapper, imageMode, photoDim });
+    recolorMedia(mupdf, files, /^ppt\/media\//, { mapper, imageMode, photoDim, svg: htmlRecolorer(theme).svg });
     if (darkSlides) warnings.push(`${darkSlides} ${darkSlides === 1 ? "slide was" : "slides were"} already dark and kept.`);
   }
   return { bytes: fflate.zipSync(files, { level: 6 }), warnings, pages: slides.length };

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { defaultPageMode, type Area, type ConvertOptions, type CoverMode, type Hit, type PageEdit, type PageEdits, type PageMode } from "../lib/protocol";
 import { hasPages, kindOf, type Job } from "../lib/jobs";
 import { formatPages, latinDigits, parsePages } from "../lib/ranges";
-import { decodeText } from "../engine/epub.js";
+import { decodeText } from "../engine/css.js";
 import type { RenderClient } from "../lib/workers";
 import { Compare } from "./Compare";
 import { DocxView } from "./DocxView";
