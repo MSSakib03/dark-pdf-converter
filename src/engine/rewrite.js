@@ -465,11 +465,12 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     if (g.x1 > g.x0 && g.y1 > g.y0) regions.push(g);
   };
   const addTextPoint = (x, y) => { if (!hidden()) ctx.textPoints.push([x, y]); };
+  const addDarkPoint = (x, y) => { if (!hidden()) (ctx.textPoints.dark ??= new Points()).push([x, y]); }; // other text
   const isOutline = () => {
     if (!pathOther || pathSegs < 3 || !pathBox) return false;
     const size = Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0), light = gs.fill && rgbL(gs.fill) > 0.6;
     if (pathSegs <= 10 && size >= 16 && gs.fill && rgbL(gs.fill) > 0.85) { // a white disc or label, or a simple letter, an arrow, a tick
-      if (coverage(10) > 0.7) return false;
+      if (ctx.textPoints?.dark?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1, inShape()) || coverage(10) > 0.7) return false;
       if (size <= 160) return true;
     }
     if (pathSegs < 4) return false;
@@ -604,7 +605,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     if (role === "text") {
       const at = textBackdrop(), { x, y } = at;
       if (ctx.analyze) { // analysis pass: only record where light text sits
-        if (gs.fill && !gs.fillPattern && rgbL(gs.fill) > 0.6) addTextPoint(x, y);
+        if (gs.fill && !gs.fillPattern && rgbL(gs.fill) > 0.6) addTextPoint(x, y); else addDarkPoint(x, y);
         return null;
       }
       bd = at.bd; all = at.all;
@@ -656,6 +657,10 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
       if (darkens()) setBlend("Normal");
     } else if (darkens() && unchanged(bd) && !bd.surface) {
       rgb = gs.fill; setBlend(gs.blend); // shade on a photo: as designed
+    } else if (!darkens() && unchanged(bd) && rgbL(gs.fill) > 0.85 && pathBox && Math.min(pathBox.x1 - pathBox.x0, pathBox.y1 - pathBox.y0) <= 160 && !ctx.textPoints?.dark?.anyIn(pathBox.x0, pathBox.y0, pathBox.x1, pathBox.y1, pathTest())) {
+      // a white bar, letter or icon on a dark banner or a photo. (One with text on it is a label, which turns dark like paper.)
+      emitRgb("fill", gs.fill);
+      return { rgb: gs.fill, kept: true };
     } else if (unchanged(bd) && isOutline()) {
       rgb = bd.keep ? gs.fill : asDesigned(gs.fill, bd); // lettering on a photo or on a banner that keeps its colour
       if (darkens()) setBlend("Normal");
@@ -856,11 +861,11 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     const memo = ctx.formPoints ?? (ctx.formPoints = new Map());
     key += "|" + colours(gs.fillPattern ? null : gs.fill, gs.strokePattern ? null : gs.stroke, id);
     if (memo.has(key)) return memo.get(key);
-    memo.set(key, []); // a form that draws itself
+    memo.set(key, new Points()); // a form that draws itself
     const textPoints = new Points();
     rewriteStream(ctx.readStream(xo), fres, { ...ctx, ...FRESH, ...given(id), textPoints, regions: new Regions(), depth: (ctx.depth ?? 0) + 1 }, IDENT, true);
-    memo.set(key, textPoints.list);
-    return textPoints.list;
+    memo.set(key, textPoints);
+    return textPoints;
   }
 
   /** Draw a form: copy-on-write, because the original may also be used by a soft mask (whose
@@ -874,7 +879,8 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     const id = xo.isIndirect() && xo.isStream() ? xo.asIndirect() : null, off = hidden() || !!ctx.hiddenLayer?.(xo.get("OC"));
     if (id === null || (ctx.depth ?? 0) >= MAX_DEPTH) { if (!ownRes && ctx.used) ctx.used.all = true; out.push(original); return; }
     if (ctx.analyze) {
-      if (!off) for (const [x, y] of formTextPoints(xo, fres, id)) ctx.textPoints.push(apply(base, x, y));
+      const points = off ? null : formTextPoints(xo, fres, id);
+      if (points) { for (const [x, y] of points.list) ctx.textPoints.push(apply(base, x, y)); for (const [x, y] of points.dark?.list ?? []) (ctx.textPoints.dark ??= new Points()).push(apply(base, x, y)); }
       return;
     }
     // a form that sets no colour paints with the caller's (usually the default black): the mapped
@@ -891,7 +897,7 @@ export function rewriteStream(src, resources, ctx, baseCtm = IDENT, inherit = fa
     const about = (bd) => (bd ? (bd.keep ? "keep" : bd.color.map((v) => v.toFixed(1)).join() + !!bd.changed) : "");
     const under = [about(backdropAt((x0 + x1) / 2, (y0 + y1) / 2))];
     if (regions.length) for (let i = 0; i < 40; i++) { const u = about(backdropAt(x0 + (((i % 4) + 0.5) / 4) * (x1 - x0), y0 + ((Math.floor(i / 4) + 0.5) / 10) * (y1 - y0))); if (u !== under.at(-1)) under.push(i + u); }
-    const light = !!ctx.textPoints?.anyIn(x0, y0, x1, y1);
+    const light = (ctx.textPoints?.anyIn(x0, y0, x1, y1) ? "l" : "") + (ctx.textPoints?.dark?.anyIn(x0, y0, x1, y1) ? "d" : "");
     // a transparency group is blended as a whole; any other form goes on with the caller's opacity
     const grouped = xo.get("Group").isDictionary(), alpha = grouped ? opacity() : (ctx.alpha ?? 1) * (gs.masked ? 0.6 : 1), startAlpha = grouped ? 1 : gs.alpha, startStrokeAlpha = grouped ? 1 : gs.strokeAlpha;
     const makeKey = () => [colours(gs.fillPattern ? null : gs.fill, gs.strokePattern ? null : gs.stroke, id), (alpha * startAlpha).toFixed(1), id, ctx.variant ?? "", under.join(";"), light, off].join("|");
