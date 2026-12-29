@@ -85,17 +85,18 @@ export default function App() {
 
   // ---- files and results kept across reloads ----
   const storeOff = useRef(false); // storage is full or unavailable: stop trying
+  const emptied = useRef(0); // how often the storage was emptied or a file taken out of it: what was being written then is gone, too
   const store = (id: string) => {
     if (!latest.current.settings.remember || storeOff.current) return;
     // after the state update that this call follows
     setTimeout(async () => {
-      const j = jobsRef.current.find((x) => x.id === id);
+      const j = jobsRef.current.find((x) => x.id === id), round = emptied.current;
       if (!j) return;
       try {
         await saveJob(j);
         const now = jobsRef.current.find((x) => x.id === id);
         if (!now) await deleteJob(id); // removed meanwhile
-        else if (now.result && now.result === j.result && !j.password) update(id, { stored: true });
+        else if (now.result && now.result === j.result && !j.password && round === emptied.current) update(id, { stored: true });
       } catch {
         if (storeOff.current) return;
         storeOff.current = true;
@@ -112,13 +113,13 @@ export default function App() {
       setJobs((js) => [...old.filter((o) => !js.some((j) => j.id === o.id)), ...js]);
       // a file that made the browser give up while it was being opened is not opened again by itself
       let trouble: string | null = null;
-      try { trouble = localStorage.getItem("opening"); localStorage.removeItem("opening"); } catch { /* no storage */ }
+      try { trouble = sessionStorage.getItem("opening"); sessionStorage.removeItem("opening"); } catch { /* no storage */ }
       setSelected((s) => s ?? old.find((o) => o.id !== trouble)?.id ?? null);
     }).catch(() => { /* private window or no storage */ });
   }, []);
   // a page that is left or reloaded did not make the browser give up (see above)
   useEffect(() => {
-    const on = () => { try { localStorage.removeItem("opening"); } catch { /* no storage */ } };
+    const on = () => { try { sessionStorage.removeItem("opening"); } catch { /* no storage */ } };
     window.addEventListener("pagehide", on);
     return () => window.removeEventListener("pagehide", on);
   }, []);
@@ -129,13 +130,14 @@ export default function App() {
       latest.current.settings = { ...latest.current.settings, remember: news.remember };
       if (news.remember) for (const j of jobsRef.current) store(j.id);
     }
+    if ("removed" in news || "cleared" in news || !news.remember) emptied.current++;
     if ("removed" in news || "cleared" in news || !news.remember) setJobs((js) => js.map((j) => (!("removed" in news) || j.id === news.removed ? { ...j, stored: false } : j)));
   }), []);
   const setSetting = (patch: Partial<Settings>) => {
     const switched = patch.remember !== undefined && patch.remember !== latest.current.settings.remember;
     setSettings(patch);
     if (switched) tellTabs({ remember: patch.remember! });
-    if (patch.remember === false) { void deleteAll().catch(() => {}); setJobs((js) => js.map((j) => ({ ...j, stored: false }))); }
+    if (patch.remember === false) { emptied.current++; void deleteAll().catch(() => {}); setJobs((js) => js.map((j) => ({ ...j, stored: false }))); }
     if (switched && patch.remember) { latest.current.settings = { ...latest.current.settings, remember: true }; for (const j of jobsRef.current) store(j.id); }
   };
 
@@ -224,7 +226,7 @@ export default function App() {
       if (cancelRequested.current) throw Object.assign(new Error("Conversion cancelled."), { code: "cancelled" }); // pressed while the file was opened
       if (!pageCount) return output;
       // about 300 dpi for A4, enough for small print
-      const layers = await ocr.current.run(pages, language, async (p) => (await images.render(key, p - 1, 2400, j.pageEdits?.[p]?.rotate)).png,
+      const layers = await ocr.current.run(pages, language, async (p) => (await images.open(key, () => j.file.arrayBuffer(), j.password), await images.render(key, p - 1, 2400, j.pageEdits?.[p]?.rotate)).png,
         (done) => update(j.id, { progress: { page: done + 1 > pages.length ? pages.length : done + 1, total: pages.length, stage: "Reading text on page" } }));
       if (ocr.current.failed) report.warnings.push(`${ocr.current.failed} of ${pages.length} scanned pages could not be read, so they are not searchable.`);
       if (!layers.length) { if (!ocr.current.failed) report.warnings.push("No readable text was found on the scanned pages."); return output; }
@@ -279,7 +281,7 @@ export default function App() {
           const { kind, output, report } = await convert.current.convert(j.id, bytes, options, (p) => update(j.id, { progress: p }));
           const data = runSettingsNow.ocr !== "off" && report.unsearchable?.length && !cancelRequested.current ? await recognise(j, output, report, options, runSettingsNow.ocr) : output;
           if (cancelRequested.current) { update(j.id, restore); break; }
-          update(j.id, { status: "done", result: { kind, output: new Blob([data]), report }, resultKey: key, progress: undefined, downloaded: false, stored: false });
+          update(j.id, { status: "done", result: { kind, output: new Blob([data]), report }, resultKey: key, resultAt: Date.now(), progress: undefined, downloaded: false, stored: false });
           store(j.id);
           setAnnounce(`${j.file.name} converted.`);
         } catch (e) {
@@ -405,14 +407,14 @@ export default function App() {
 
   // the one thing to do next: convert, cancel, or save what is converted
   const mainAction = busy || merging ? (
-    <button key="cancel" onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
+    <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
   ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
     // everything is converted: the next step is to save it
-    <button key="save" onClick={() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll())} disabled={zipping} className="btn-primary flex-1">
+    <button onClick={() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll())} disabled={zipping} className="btn-primary flex-1">
       <Icon name="download" className="size-4" /> {zipping ? "Zipping…" : doneCount === 1 ? "Download" : `Download all (ZIP, ${doneCount})`}
     </button>
   ) : (
-    <button key="convert" onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
+    <button onClick={() => runQueue()} disabled={pendingCount === 0} className="btn-primary flex-1">
       <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
         : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "Nothing to convert"}
     </button>

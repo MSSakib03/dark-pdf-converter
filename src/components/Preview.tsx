@@ -66,9 +66,9 @@ export function Preview(p: Props) {
     );
   }
   if (p.paused) return <Note title="Preview paused"><p>Large file: the preview is closed during the conversion to save memory.</p></Note>;
-  if (kind === "docx" && renderer && p.options) return <DocxView key={job.id} job={job} renderer={renderer} options={p.options} optionsKey={p.look} current={p.current} />;
+  if (kind === "docx" && renderer && p.options) return <DocxView key={job.id} job={job} renderer={renderer} options={p.options} optionsKey={p.look} current={p.current} renderGen={p.renderGen} />;
   if (!hasPages(kind) && renderer && p.options) {
-    const common = { job, renderer, options: p.options, optionsKey: p.look, current: p.current };
+    const common = { job, renderer, options: p.options, optionsKey: p.look, current: p.current, renderGen: p.renderGen };
     if (kind === "html") {
       const plain = !/\.(html?|xhtml)$/i.test(job.file.name); // text and Markdown: the original is shown as typed
       const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -103,12 +103,17 @@ const Sep = () => <span aria-hidden="true" className="hidden sm:block mx-1 h-5 w
 
 interface Shot { page: number; rot: number; url: string; ratio: number; type?: string; live?: boolean }
 
+// kept while the preview is closed: the page of every file, and what ended the preview worker, with the width it was
+// drawn at (0: opening the file), which is not tried again at that size or a larger one
+const lastPage = new Map<string, number>(), failedPages = new Map<string, number>(), failedLivePages = new Map<string, number>();
+
 /** Pages of a PDF, e-book or picture: original beside the result, or a live preview of the settings. */
 function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, current, onPageModes, onPageEdits, onLocked }: Props & { job: Job }) {
   const isPdf = kindOf(job.file) === "pdf";
   const cover = isPdf ? coverSetting : "convert"; // pictures and e-books have no cover to keep
-  const [page, setPage] = useState(0);
-  const [pageInput, setPageInput] = useState("1");
+  const [page, setPage] = useState(() => lastPage.get(job.id) ?? 0);
+  useEffect(() => { lastPage.set(job.id, page); }, [job.id, page]);
+  const [pageInput, setPageInput] = useState(String(page + 1));
   const [expanded, setExpanded] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [boxW, setBoxW] = useState(0); // preview width, in steps of 160 px (re-render after resizes)
@@ -118,6 +123,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   const [after, setAfter] = useState<Shot | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [liveErr, setLiveErr] = useState(false);
+  const [locked, setLocked] = useState(false); // the file needs a password
   const [thumbs, setThumbs] = useState(false);
   const [finding, setFinding] = useState(false);
   const [found, setFound] = useState<{ text: string; hits: Hit[]; more: boolean; at: number } | null>(null);
@@ -125,8 +131,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   const [barsH, setBarsH] = useState(106); // height of the rows above the page: the page gets the rest of the screen
   const opts = useRef(options);
   opts.current = options;
-  // What ended the preview worker, with the width it was drawn at (0: opening the file): not tried again at that size or a larger one
-  const failedLive = useRef(new Map<string, number>()), failed = useRef(new Map<string, number>());
+  const failedLive = useRef(failedLivePages), failed = useRef(failedPages);
   const tooMuch = (map: Map<string, number>, id: string, w: number) => (map.get(id) ?? Infinity) <= w;
   const keyA = job.id + ":orig";
   const keyB = job.result && current ? job.id + ":dark:" + job.resultKey : "";
@@ -222,7 +227,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     if (!renderer) return;
     renderer.closeAllExcept(keyB ? [keyA, keyB] : [keyA]);
     if (failed.current.has(keyA)) { setErr("This file cannot be previewed on this device."); return; }
-    const note = (on: boolean) => { try { if (on) localStorage.setItem("opening", job.id); else localStorage.removeItem("opening"); } catch { /* no storage */ } };
+    const note = (on: boolean) => { try { if (on) sessionStorage.setItem("opening", job.id); else sessionStorage.removeItem("opening"); } catch { /* no storage */ } };
     let openingB = false;
     note(true); // see App: a file that ends the browser tab is not opened again by itself
     (async () => {
@@ -235,12 +240,14 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
       } catch (e) {
         if ((e as { fatal?: boolean }).fatal) failed.current.set(openingB ? keyB : keyA, 0);
         if (!alive) return;
-        if ((e as Error).message === "Password required" && !job.password) onLocked(job.id);
+        if ((e as Error).message === "Password required" && !job.password) setLocked(true);
         else setErr("This file cannot be previewed.");
       }
     })();
     return () => { alive = false; note(false); };
   }, [keyA, keyB, job.password, renderer, renderGen]);
+  // asked for once a conversion that was started meanwhile is over (it asks for the password itself, unless it is cancelled)
+  useEffect(() => { if (locked && !job.password && job.status !== "converting") { setLocked(false); onLocked(job.id); } }, [locked, job.password, job.status]);
   useEffect(() => () => renderer?.closeAllExcept([]), [renderer]);
 
   // the original page
@@ -254,7 +261,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
       if (!alive) return;
       try {
         const a = await renderer.render(keyA, page, width, rot);
-        try { localStorage.removeItem("opening"); } catch { /* no storage */ }
+        try { sessionStorage.removeItem("opening"); } catch { /* no storage */ }
         if (alive) { setErr(null); setBefore({ page, rot, url: toUrl(a.png), ratio: a.height / a.width }); }
       } catch (e) {
         if ((e as { fatal?: boolean }).fatal) failed.current.set(`${keyA}|${page}`, width);
@@ -280,7 +287,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
         if (alive) setAfter({ page, rot, url: toUrl(b.png), ratio: b.height / b.width, type: b.pageType, live: !keyB });
       } catch (e) {
         if ((e as { fatal?: boolean }).fatal) failedLive.current.set(id, width);
-        if (alive) { setLiveErr(true); if (keyB) setAfter(null); }
+        if (alive) { setLiveErr(true); setAfter(null); }
       }
     })();
     return () => { alive = false; };

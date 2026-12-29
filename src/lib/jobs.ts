@@ -12,6 +12,7 @@ export interface Job {
   progress?: Progress;
   result?: ConvertResult;
   resultKey?: string; // the settings the result was made with
+  resultAt?: number; // when it was made
   error?: string;
   errorKey?: string; // the settings it failed with: not tried again by itself until they change
   password?: string;

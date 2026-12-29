@@ -10,7 +10,7 @@ import { printHtml, PRINT_CSS } from "../lib/print";
 const MAX = 25 * 1024 * 1024; // the page draws the whole document at once
 
 /** Word document drawn by docx-preview: close to Word, but not exact (fonts, page breaks). */
-export function DocxView({ job, renderer, options, optionsKey, current }: { job: Job; renderer: RenderClient; options: ConvertOptions; optionsKey: string; current: boolean }) {
+export function DocxView({ job, renderer, options, optionsKey, current, renderGen }: { job: Job; renderer: RenderClient; options: ConvertOptions; optionsKey: string; current: boolean; renderGen: number }) {
   const [side, setSide] = useState<"dark" | "original">("dark");
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const host = useRef<HTMLDivElement>(null);
@@ -18,6 +18,9 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
   const result = current ? job.result?.output : undefined;
   const opts = useRef(options);
   opts.current = options;
+  // when the preview worker is back after it could not be started: once more, unless this file was what ended it
+  const [again, setAgain] = useState(0), retry = useRef(false);
+  useEffect(() => { if (retry.current) { retry.current = false; setAgain((n) => n + 1); } }, [renderGen]);
 
   useEffect(() => {
     let alive = true, watch: ResizeObserver | null = null;
@@ -59,9 +62,9 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
       watch = new ResizeObserver(fit); // also runs once now, when the host has been laid out
       watch.observe(host.current);
     };
-    run().catch(() => { if (alive) setState("error"); });
+    run().catch((e) => { if (alive) { retry.current = !(e as { fatal?: boolean }).fatal; setState("error"); } });
     return () => { alive = false; watch?.disconnect(); if (host.current) host.current.style.height = ""; };
-  }, [job.id, side, result, result ? "" : optionsKey, tooLarge, job.status === "converting"]);
+  }, [job.id, side, result, result ? "" : optionsKey, tooLarge, job.status === "converting", again]);
 
   return (
     <div className="card p-0 overflow-hidden">
