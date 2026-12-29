@@ -39,7 +39,9 @@ export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [settings, setSettings] = useSettings();
   const [newPassword, setNewPassword] = useState(""); // for the dark PDFs; only in memory
-  const [passwordRev, setPasswordRev] = useState(0); // counts changes, so that keys never hold the password
+  // changes with every new password, so that keys never hold the password; not from 0, since results of an
+  // earlier visit are kept with their keys
+  const [passwordRev, setPasswordRev] = useState(() => Date.now());
   const [selected, setSelected] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -196,10 +198,13 @@ export default function App() {
       const { pageCount } = await images.open(key, () => j.file.arrayBuffer(), j.password);
       if (!pageCount) return output;
       // about 300 dpi for A4, enough for small print
-      const layers = await ocr.current.run(pages, language, async (p) => (await images.render(key, p - 1, 2400)).png,
+      const layers = await ocr.current.run(pages, language, async (p) => (await images.render(key, p - 1, 2400, j.pageEdits?.[p]?.rotate)).png,
         (done) => update(j.id, { progress: { page: done + 1 > pages.length ? pages.length : done + 1, total: pages.length, stage: "Reading text on page" } }));
       if (!layers.length) { report.warnings.push("No readable text was found on the scanned pages."); return output; }
-      return await convert.current.addText(j.id, output.slice(0), layers, options);
+      // the converted file has no removed pages: later pages have moved up
+      const removed = Object.keys(j.pageEdits ?? {}).map(Number).filter((n) => j.pageEdits![n].remove);
+      const placed = layers.map((l) => ({ ...l, page: l.page - removed.filter((n) => n < l.page).length }));
+      return await convert.current.addText(j.id, output.slice(0), placed, options);
     } catch (e) {
       const err = e as Error & { code?: string };
       if (err.code === "cancelled") throw e;
@@ -215,10 +220,10 @@ export default function App() {
   const runQueue = async (only?: string) => {
     if (running.current) return;
     const { settings: runSettingsNow, newPassword: runPassword, passwordRev: runRev } = latest.current;
-    if (runSettingsNow.passwordMode === "new" && jobsRef.current.some((j) => kindOf(j.file) === "pdf")) {
-      const problem = !runPassword ? "Enter the password for the dark PDF first, or choose None." : runPassword.includes(",") ? "The password for the dark PDF cannot contain a comma." : null;
-      if (problem) { setNotice(problem); return; }
-    }
+    const problem = runSettingsNow.passwordMode !== "new" ? null : !runPassword ? "Enter the password for the dark PDF first, or choose None."
+      : runPassword.includes(",") ? "The password for the dark PDF cannot contain a comma." : null;
+    const blocked = (x: Job) => !!problem && kindOf(x.file) === "pdf"; // never saved without the password that was asked for
+    if (jobsRef.current.some((x) => (!only || x.id === only) && blocked(x) && needsWork(x, jobKey(x, runSettingsNow, runRev)))) { setNotice(problem); return; }
     running.current = true;
     setBusy(true);
     cancelRequested.current = false;
@@ -229,7 +234,7 @@ export default function App() {
       while (!cancelRequested.current) {
         // a job is tried once per run and settings (a newly entered password counts as new settings)
         const attempt = (x: Job) => `${x.id}|${jobKey(x, runSettingsNow, runRev)}|${x.password ?? ""}`;
-        const j = jobsRef.current.find((x) => (!only || x.id === only) && needsWork(x, jobKey(x, runSettingsNow, runRev)) && !tried.has(attempt(x)));
+        const j = jobsRef.current.find((x) => (!only || x.id === only) && !blocked(x) && needsWork(x, jobKey(x, runSettingsNow, runRev)) && !tried.has(attempt(x)));
         if (!j) break;
         const key = jobKey(j, runSettingsNow, runRev);
         tried.add(attempt(j));
@@ -265,7 +270,7 @@ export default function App() {
   };
 
   // after a password is entered, convert that file right away
-  useEffect(() => { if (autoRun && !busy) { setAutoRun(null); void runQueue(autoRun); } });
+  useEffect(() => { if (autoRun && !busy && !merging) { setAutoRun(null); void runQueue(autoRun); } });
 
   const cancel = () => { cancelRequested.current = true; ocr.current.cancel(); convert.current.cancel(); };
   const remove = (id: string) => {
@@ -311,16 +316,27 @@ export default function App() {
   const mergeCount = jobs.filter(mergeable).length;
   /** The converted PDFs and pictures as one PDF, in the order of the list. */
   const mergeAll = async () => {
-    const list = jobs.filter(mergeable);
-    setMerging(true);
+    if (running.current) return;
+    const wanted = settings.passwordMode === "new" ? newPassword : undefined;
+    if (wanted === "" || wanted?.includes(",")) { setNotice(wanted ? "The password for the dark PDF cannot contain a comma." : "Enter the password for the dark PDF first, or choose None."); return; }
+    const list = jobs.filter(mergeable), passwords = new Set<string>();
+    running.current = true; // the converter does one thing at a time
+    cancelRequested.current = false;
+    setMerging(true); setNotice(null);
     try {
       const parts = await Promise.all(list.map(async (j) => ({ bytes: await j.result!.output.arrayBuffer(), kind: j.result!.kind as "pdf" | "png" | "jpg", name: j.file.name, password: optionsFor(settings, j, newPassword).outputPassword })));
-      const out = await convert.current.merge(`merge-${Date.now()}`, parts, { compress: settings.compress, outputPassword: settings.passwordMode === "new" ? newPassword : undefined }, () => {});
+      if (cancelRequested.current) return;
+      for (const p of parts) if (p.password) passwords.add(p.password);
+      // one password for all protected files: the merged PDF gets it, too
+      const out = await convert.current.merge(`merge-${Date.now()}`, parts, { compress: settings.compress, outputPassword: wanted ?? (passwords.size === 1 ? [...passwords][0] : undefined) }, () => {});
+      if (cancelRequested.current) return;
       download(new Uint8Array(out), "merged-dark.pdf", "application/pdf");
       const skipped = doneCount - list.length;
-      setNotice(skipped ? `${skipped} converted ${skipped === 1 ? "file is" : "files are"} not in the merged PDF: only PDFs and pictures can be merged.` : null);
-    } catch (e) { setNotice((e as Error).message || "The files could not be merged."); }
-    finally { setMerging(false); }
+      const notes = [skipped ? `${skipped} converted ${skipped === 1 ? "file is" : "files are"} not in the merged PDF: only PDFs and pictures can be merged.` : "",
+        passwords.size > 1 ? "The files have different passwords, so the merged PDF has none." : ""].filter(Boolean);
+      setNotice(notes.length ? notes.join(" ") : null);
+    } catch (e) { if ((e as { code?: string }).code !== "cancelled") setNotice((e as Error).message || "The files could not be merged."); }
+    finally { running.current = false; setMerging(false); }
   };
   const outdatedCount = jobs.filter((j) => j.status === "done" && !current(j)).length;
   const unsaved = jobs.some((j) => j.result && !j.downloaded && !j.stored); // lost when the page is left
@@ -332,11 +348,11 @@ export default function App() {
 
   // leaving the page during a conversion, or with results that were never saved, loses them
   useEffect(() => {
-    if (!busy && !unsaved) return;
+    if (!busy && !merging && !unsaved) return;
     const onLeave = (e: BeforeUnloadEvent) => { if (leaving.current) return; e.preventDefault(); e.returnValue = ""; };
     window.addEventListener("beforeunload", onLeave);
     return () => window.removeEventListener("beforeunload", onLeave);
-  }, [busy, unsaved]);
+  }, [busy, merging, unsaved]);
   // progress in the tab title, for when the tab is in the background
   useEffect(() => {
     document.title = runningJob ? `${runPct}% · ${runningJob.file.name} — Dark PDF Converter` : finishedAway ? "✓ Finished — Dark PDF Converter" : "Dark PDF Converter";
@@ -352,7 +368,7 @@ export default function App() {
   const options = useMemo(() => (selectedJob ? optionsFor(settings, selectedJob, newPassword) : null), [settings, selectedJob, newPassword]);
 
   // the one thing to do next: convert, cancel, or save what is converted
-  const mainAction = busy ? (
+  const mainAction = busy || merging ? (
     <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
   ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
     // everything is converted: the next step is to save it
@@ -397,7 +413,7 @@ export default function App() {
         <div className="bg-amber-300/10 text-amber-200 text-sm" role="status">
           <div className="mx-auto max-w-[96rem] px-[max(1rem,env(safe-area-inset-left))] py-2 flex items-center gap-3">
             <p className="flex-1">A new version of Dark PDF Converter is ready.</p>
-            <button className="btn-ghost text-amber-200 font-medium" disabled={busy} title={busy ? "Available when the conversion has finished" : undefined}
+            <button className="btn-ghost text-amber-200 font-medium" disabled={busy || merging} title={busy || merging ? "Available when the conversion has finished" : undefined}
               onClick={() => { if (!unsaved || window.confirm("Reload now? Converted files that were not downloaded will be lost.")) { leaving.current = true; appUpdate.postMessage("skip-waiting"); } }}>
               Update
             </button>
@@ -439,7 +455,7 @@ export default function App() {
                           <Icon name="merge" className="size-3.5" /> {merging ? "Merging…" : `Merge (${mergeCount})`}
                         </button>
                       )}
-                      {!busy && <button onClick={clearAll} className="btn-ghost text-xs">Clear</button>}
+                      {!busy && !merging && <button onClick={clearAll} className="btn-ghost text-xs">Clear</button>}
                     </div>
                   </div>
                   {/* a long list scrolls by itself, so that the Convert button stays near */}

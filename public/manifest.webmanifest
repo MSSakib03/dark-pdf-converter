@@ -64,7 +64,8 @@
           ".jpeg"
         ],
         "text/plain": [
-          ".txt"
+          ".txt",
+          ".text"
         ],
         "text/markdown": [
           ".md",
@@ -73,6 +74,9 @@
         "text/html": [
           ".html",
           ".htm"
+        ],
+        "application/xhtml+xml": [
+          ".xhtml"
         ],
         "image/webp": [
           ".webp"
@@ -112,6 +116,7 @@
             "text/plain",
             "text/markdown",
             "text/html",
+            "application/xhtml+xml",
             "image/webp",
             "image/avif",
             "image/gif",
@@ -126,10 +131,12 @@
             ".jpg",
             ".jpeg",
             ".txt",
+            ".text",
             ".md",
             ".markdown",
             ".html",
             ".htm",
+            ".xhtml",
             ".webp",
             ".avif",
             ".gif",

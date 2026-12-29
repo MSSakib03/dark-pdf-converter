@@ -31,7 +31,7 @@ export const MIME: Record<FileKind, string> = {
 const EXTENSION = /\.(pdf|docx|pptx|xlsx|epub|png|jpe?g|txt|text|md|markdown|html?|xhtml)$/i;
 /** Pictures the browser can open but the engine cannot: they are turned into PNG when they are added. */
 export const OTHER_PICTURE = /\.(webp|avif|gif|bmp|heic|heif)$/i;
-export const ACCEPT = [".pdf,.docx,.pptx,.xlsx,.epub,.png,.jpg,.jpeg,.txt,.md,.markdown,.html,.htm,.webp,.avif,.gif,.bmp,.heic,.heif", ...Object.values(MIME), "text/plain,text/markdown,image/webp,image/avif,image/gif,image/bmp,image/heic,image/heif"].join(",");
+export const ACCEPT = [".pdf,.docx,.pptx,.xlsx,.epub,.png,.jpg,.jpeg,.txt,.text,.md,.markdown,.html,.htm,.xhtml,.webp,.avif,.gif,.bmp,.heic,.heif", ...Object.values(MIME), "text/plain,text/markdown,application/xhtml+xml,image/webp,image/avif,image/gif,image/bmp,image/heic,image/heif"].join(",");
 export const isSupported = (name: string) => EXTENSION.test(name) || OTHER_PICTURE.test(name);
 export const kindOf = (f: File) => { const e = EXTENSION.exec(f.name)?.[1].toLowerCase() ?? "pdf"; return (/^(txt|text|md|markdown|html?|xhtml)$/.test(e) ? "html" : e.replace("jpeg", "jpg")) as FileKind; };
 

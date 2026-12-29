@@ -32,10 +32,10 @@ export function DocxView({ job, renderer, options, optionsKey, current }: { job:
       const body = document.createElement("div"), styles = document.createElement("div");
       await renderAsync(data, body, styles, { inWrapper: false, renderAltChunks: false, renderComments: false, className: "docx" });
       if (!alive || !host.current) return;
-      const bg = side === "dark" ? (adjustTheme(opts.current.theme) as { bg: string }).bg : "#fff";
+      const { bg, text } = side === "dark" ? (adjustTheme(opts.current.theme) as { bg: string; text: string }) : { bg: "#fff", text: "#000" };
       const own = document.createElement("style");
       // the library does not draw the page colour
-      own.textContent = `:host{display:block;overflow:hidden} section.docx{background:${bg} !important;color:${side === "dark" ? opts.current.theme.text : "#000"};margin:0 auto 12px;box-shadow:0 2px 12px #0008;overflow:hidden}`;
+      own.textContent = `:host{display:block;overflow:hidden} section.docx{background:${bg} !important;color:${text};margin:0 auto 12px;box-shadow:0 2px 12px #0008;overflow:hidden}`;
       // a shadow root: the document's styles and the app's do not affect each other
       const root = host.current.shadowRoot ?? host.current.attachShadow({ mode: "open" });
       root.replaceChildren(styles, own, body);
