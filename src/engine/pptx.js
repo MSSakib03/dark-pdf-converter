@@ -1,5 +1,6 @@
 // PPTX -> dark PPTX: slides, layouts, masters, charts, tables and SmartArt are recoloured in place.
 
+import { partName } from "./xml.js";
 import { createMapper } from "./color.js";
 import { drawingRecolorer, lightness, officeColors, parseTheme } from "./drawing.js";
 import { htmlRecolorer } from "./css.js";
@@ -12,7 +13,7 @@ export function convertPptx(mupdf, fflate, files, { theme, imageMode = "smart", 
   const related = (name, type) => {
     const rels = read(name.replace(/([^/]+)$/, "_rels/$1.rels"));
     const target = (new RegExp(`<Relationship\\b[^>]*/${type}"[^>]*>`).exec(rels)?.[0].match(/\bTarget="([^"]+)"/) ?? [])[1];
-    return target ? new URL(target, "file:///" + name).pathname.slice(1) : null;
+    return target ? partName(target, name) : null;
   };
   const names = Object.keys(files), pick = (re) => names.filter((n) => re.test(n));
   const masters = {};

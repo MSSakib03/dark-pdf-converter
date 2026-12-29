@@ -85,7 +85,18 @@ export function resultKey(s: Settings, j: Job, passwordRev: number) {
 
 export function useSettings() {
   const [settings, setSettings] = useState<Settings>(load);
-  useEffect(() => { try { localStorage.setItem("settings", JSON.stringify(settings)); } catch { /* storage unavailable */ } }, [settings]);
-  const set = useMemo(() => (patch: Partial<Settings>) => setSettings((s) => ({ ...s, ...patch })), []);
-  return [settings, set] as const;
+  // only what is changed here is written: another tab may have changed the rest
+  const set = useMemo(() => (patch: Partial<Settings>) => {
+    setSettings((s) => ({ ...s, ...patch }));
+    try { localStorage.setItem("settings", JSON.stringify({ ...load(), ...patch })); } catch { /* storage unavailable */ }
+  }, []);
+  // themes saved in another tab are offered here, too
+  useEffect(() => {
+    const on = (e: StorageEvent) => { if (e.key === "settings") { const { saved } = load(); setSettings((s) => ({ ...s, saved, themeId: s.themeId.startsWith("my-") && !saved.some((t) => t.id === s.themeId) ? DEFAULT_THEME_ID : s.themeId })); } };
+    window.addEventListener("storage", on);
+    return () => window.removeEventListener("storage", on);
+  }, []);
+  /** For what another tab has changed and stored. */
+  const adopt = useMemo(() => (patch: Partial<Settings>) => setSettings((s) => ({ ...s, ...patch })), []);
+  return [settings, set, adopt] as const;
 }

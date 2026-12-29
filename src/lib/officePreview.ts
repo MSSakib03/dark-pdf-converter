@@ -1,7 +1,7 @@
 // Simple pictures of Excel and PowerPoint files, as web pages: enough to judge the colours of the dark
 // copy next to the original. Number formats, fonts, charts and animations are not reproduced.
 import { unzipSync, strFromU8 } from "fflate";
-import { withoutPrefix } from "../engine/xml.js";
+import { partName, withoutPrefix } from "../engine/xml.js";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const unxml = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d))).replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16))).replace(/&amp;/g, "&");
@@ -35,7 +35,7 @@ export function xlsxToHtml(bytes: Uint8Array): string {
   };
   const shared = (read("xl/sharedStrings.xml").match(/<si>[\s\S]*?<\/si>|<si\s*\/>/g) ?? []).map(runs);
   // the sheets in the order of their tabs; tabs that hold only a chart have no cells
-  const rels = new Map([...read("xl/_rels/workbook.xml.rels").matchAll(/<Relationship\b[^>]*>/g)].map(([r]) => [attr(r, "Id") ?? "", new URL(attr(r, "Target") ?? "", "file:///xl/workbook.xml").pathname.slice(1)]));
+  const rels = new Map([...read("xl/_rels/workbook.xml.rels").matchAll(/<Relationship\b[^>]*>/g)].map(([r]) => [attr(r, "Id") ?? "", partName(attr(r, "Target") ?? "", "xl/workbook.xml")]));
   let sheets = [...read("xl/workbook.xml").matchAll(/<sheet\b[^>]*>/g)].map(([el]) => ({ title: unxml(attr(el, "name") ?? ""), name: rels.get(/\b[\w.-]+:id="([^"]*)"/.exec(el)?.[1] ?? "") ?? "" })).filter((x) => /^xl\/worksheets\//.test(x.name) && files[x.name]);
   if (!sheets.length) sheets = numbered(names, /^xl\/worksheets\/[^/]+\.xml$/).map((name, k) => ({ title: `Sheet ${k + 1}`, name }));
   const base = xfs[0] ?? { font: fonts[0], fill: null, align: undefined };
@@ -70,7 +70,7 @@ table{border-collapse:collapse;font-size:13px}td,th{border:1px solid #8885;paddi
 export function pptxToHtml(bytes: Uint8Array): string {
   const files = unzipSync(bytes), read = (n: string | null | undefined) => (n && files[n] ? strFromU8(files[n]) : ""), names = Object.keys(files);
   const relsOf = (name: string) => read(name.replace(/([^/]+)$/, "_rels/$1.rels"));
-  const resolve = (from: string, target: string) => new URL(target, "file:///" + from).pathname.slice(1);
+  const resolve = (from: string, target: string) => partName(target, from);
   const related = (name: string, type: string) => { const t = (new RegExp(`<Relationship\\b[^>]*/${type}"[^>]*>`).exec(relsOf(name))?.[0].match(/\bTarget="([^"]+)"/) ?? [])[1]; return t ? resolve(name, t) : null; };
   const size = /<p:sldSz\b[^>]*>/.exec(read("ppt/presentation.xml"))?.[0] ?? "", W = Number(attr(size, "cx") ?? 12192000), H = Number(attr(size, "cy") ?? 6858000);
   const MAP: Record<string, string> = { bg1: "lt1", tx1: "dk1", bg2: "lt2", tx2: "dk2" };

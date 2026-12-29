@@ -37,7 +37,7 @@ const zipAsync = (files: Record<string, Uint8Array>) =>
 const reduceMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [settings, setSettings] = useSettings();
+  const [settings, setSettings, adoptSettings] = useSettings();
   const [newPassword, setNewPassword] = useState(""); // for the dark PDFs; only in memory
   // changes with every new password, so that keys never hold the password; not from 0, since results of an
   // earlier visit are kept with their keys
@@ -116,16 +116,27 @@ export default function App() {
       setSelected((s) => s ?? old.find((o) => o.id !== trouble)?.id ?? null);
     }).catch(() => { /* private window or no storage */ });
   }, []);
+  // a page that is left or reloaded did not make the browser give up (see above)
+  useEffect(() => {
+    const on = () => { try { localStorage.removeItem("opening"); } catch { /* no storage */ } };
+    window.addEventListener("pagehide", on);
+    return () => window.removeEventListener("pagehide", on);
+  }, []);
   // the list is shared with other tabs of the app
   useEffect(() => onNews((news) => {
-    if ("remember" in news) setSettings({ remember: news.remember });
+    if ("remember" in news) {
+      adoptSettings({ remember: news.remember });
+      latest.current.settings = { ...latest.current.settings, remember: news.remember };
+      if (news.remember) for (const j of jobsRef.current) store(j.id);
+    }
     if ("removed" in news || "cleared" in news || !news.remember) setJobs((js) => js.map((j) => (!("removed" in news) || j.id === news.removed ? { ...j, stored: false } : j)));
   }), []);
   const setSetting = (patch: Partial<Settings>) => {
+    const switched = patch.remember !== undefined && patch.remember !== latest.current.settings.remember;
     setSettings(patch);
-    if (patch.remember !== undefined) tellTabs({ remember: patch.remember });
+    if (switched) tellTabs({ remember: patch.remember! });
     if (patch.remember === false) { void deleteAll().catch(() => {}); setJobs((js) => js.map((j) => ({ ...j, stored: false }))); }
-    if (patch.remember === true) { latest.current.settings = { ...latest.current.settings, remember: true }; for (const j of jobsRef.current) store(j.id); }
+    if (switched && patch.remember) { latest.current.settings = { ...latest.current.settings, remember: true }; for (const j of jobsRef.current) store(j.id); }
   };
 
   const addFiles = useCallback(async (given: File[]) => {
@@ -193,7 +204,7 @@ export default function App() {
           for (const key of await cache.keys()) {
             const res = await cache.match(key);
             if (!res) continue;
-            const name = decodeURIComponent(res.headers.get("X-Name") ?? "shared"), type = res.headers.get("Content-Type") ?? "", ext = /\.\w{2,8}$/.test(name) ? "" : extensionOf(type); // some apps share files without one
+            const name = decodeURIComponent(res.headers.get("X-Name") ?? "shared"), type = res.headers.get("Content-Type") ?? "", ext = isSupported(name) ? "" : extensionOf(type); // some apps share files without one
             files.push(new File([await res.blob()], name + ext, { type }));
           }
           await caches.delete("darkpdf-shared");
@@ -324,6 +335,7 @@ export default function App() {
       download(await zipAsync(data), `${tone(done)}-documents.zip`, "application/zip");
       const ids = new Set(done.map((j) => j.id));
       setJobs((js) => js.map((j) => (ids.has(j.id) ? { ...j, downloaded: true } : j)));
+      for (const id of ids) store(id);
     } catch { setNotice("The ZIP file could not be created. Download the files one by one."); }
     finally { setZipping(false); }
   };

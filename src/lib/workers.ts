@@ -114,7 +114,8 @@ export class RenderClient {
   private ready: Promise<void> = Promise.resolve();
 
   private started = false; // the present worker has loaded
-  private failedAt = 0; // when a worker could not even start (offline, its file is gone)
+  private failures = 0; // workers in a row that could not even start (offline, their file is gone)
+  private retry: ReturnType<typeof setTimeout> | null = null; // the next try
 
   private start() {
     this.started = false;
@@ -123,38 +124,31 @@ export class RenderClient {
     this.ready = new Promise<void>((r) => (markReady = r));
     w.onmessage = (ev: MessageEvent<FromRenderWorker>) => {
       const m = ev.data;
-      if (m.type === "ready") { this.started = true; markReady(); return; }
+      if (m.type === "ready") { this.started = true; this.failures = 0; markReady(); return; }
       const key = m.type === "opened" ? "open:" + m.key : "key" in m && m.reqId === undefined ? "open:" + m.key : m.reqId!;
       const waiter = this.waiting.get(key);
       if (!waiter) return;
       this.waiting.delete(key);
       if (m.type !== "render-error") { waiter.resolve(m); return; }
       waiter.reject(Object.assign(new Error(m.message), { fatal: m.fatal }));
-      if (m.fatal) this.restart(w); // out of memory: the engine cannot be used any more
+      if (m.fatal) this.restart(w, true); // out of memory: the engine cannot be used any more
     };
     // a crashed worker (e.g. out of memory) would leave every request waiting forever: fail them and start over
     w.onerror = (ev) => { ev.preventDefault(); this.restart(w); };
     this.worker = w;
   }
 
-  private restart(w: Worker) {
+  /** @param told the request that ended the worker has been answered; otherwise it was the oldest one, since they are handled in order */
+  private restart(w: Worker, told = false) {
     if (this.worker !== w) return;
     w.terminate();
     const waiters = [...this.waiting.values()], loaded = this.started;
     this.waiting.clear();
     this.opened.clear();
-    if (loaded) this.start(); else this.failedAt = Date.now(); // trying again at once would fail again, without end
-    for (const x of waiters) x.reject(Object.assign(new Error("The preview stopped unexpectedly."), { fatal: true }));
-    if (loaded) this.onRestart?.();
-  }
-
-  /** A worker that could not start is tried again with the next request, after a while. */
-  private get broken() {
-    if (!this.failedAt) return false;
-    if (Date.now() - this.failedAt < 5000) return true;
-    this.failedAt = 0;
-    this.start();
-    return false;
+    waiters.forEach((x, k) => x.reject(Object.assign(new Error("The preview stopped unexpectedly."), { fatal: loaded && !told && k === 0 })));
+    if (loaded) { this.start(); this.onRestart?.(); return; }
+    // it could not even start: trying again at once would fail again, without end
+    this.retry = setTimeout(() => { this.retry = null; this.start(); this.onRestart?.(); }, Math.min(60_000, 5000 * 2 ** this.failures++));
   }
 
   /** Post once the worker is ready (to the worker that is current then, e.g. after a restart). */
@@ -174,7 +168,7 @@ export class RenderClient {
       // closed (or re-opened) while the bytes were being read: don't open a document nobody tracks
       if (this.opened.get(key) !== entry) throw new Error("Document closed");
       return new Promise<{ pageCount: number }>((resolve, reject) => {
-        if (this.broken) { reject(new Error("The preview could not be started.")); return; }
+        if (this.retry) { reject(new Error("The preview could not be started.")); return; }
         this.waiting.set("open:" + key, { resolve, reject });
         const copy = typeof bytes === "function" ? data : data.slice(0);
         this.post({ type: "open", key, bytes: copy, password }, [copy]);
@@ -188,7 +182,7 @@ export class RenderClient {
   private request<T>(make: (reqId: number) => ToRenderWorker, transfer: Transferable[] = []) {
     const reqId = ++this.seq;
     return new Promise<T>((resolve, reject) => {
-      if (this.broken) { reject(new Error("The preview could not be started.")); return; }
+      if (this.retry) { reject(new Error("The preview could not be started.")); return; }
       this.waiting.set(reqId, { resolve, reject });
       this.post(make(reqId), transfer);
     });
@@ -231,7 +225,7 @@ export class RenderClient {
     this.post({ type: "close", key });
   }
 
-  dispose() { this.worker.terminate(); this.waiting.clear(); this.opened.clear(); }
+  dispose() { if (this.retry) clearTimeout(this.retry); this.onRestart = null; this.worker.terminate(); this.waiting.clear(); this.opened.clear(); }
 
   /** Free every open document except the given ones (keeps the worker's memory to one file). */
   closeAllExcept(keep: string[]) {

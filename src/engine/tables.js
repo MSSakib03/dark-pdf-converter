@@ -3,6 +3,7 @@
 // original colours: xlsx.js then recolours it like any other format.
 
 import { tinted } from "./drawing.js";
+import { partName } from "./xml.js";
 
 const colNo = (ref) => [...ref.replace(/\d+/g, "")].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
 const colName = (n) => { let s = ""; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
@@ -79,7 +80,7 @@ export function writeTableStyles({ files, read, enc, colors, resolve }) {
   for (const n of names) {
     const rels = read(n.replace(/([^/]+)$/, "_rels/$1.rels")), areas = [];
     for (const [r] of rels.matchAll(/<Relationship\b[^>]*\/table"[^>]*>/g)) {
-      const part = new URL(attr(r, "Target") ?? "", "file:///" + n).pathname.slice(1), t = read(part), root = /<table\b[^>]*>/.exec(t)?.[0], ref = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(attr(root, "ref") ?? ""), info = /<tableStyleInfo\b[^>]*>/.exec(t)?.[0];
+      const part = partName(attr(r, "Target") ?? "", n), t = read(part), root = /<table\b[^>]*>/.exec(t)?.[0], ref = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(attr(root, "ref") ?? ""), info = /<tableStyleInfo\b[^>]*>/.exec(t)?.[0];
       const look = lookOf(attr(info, "name"));
       if (!ref || !look) continue;
       const a = { c0: colNo(ref[1]), r0: Number(ref[2]), c1: colNo(ref[3]), r1: Number(ref[4]), head: Number(attr(root, "headerRowCount") ?? 1), total: Number(attr(root, "totalsRowCount") ?? 0), look, rows: isOn(attr(info, "showRowStripes")), cols: isOn(attr(info, "showColumnStripes")), first: isOn(attr(info, "showFirstColumn")), last: isOn(attr(info, "showLastColumn")) };

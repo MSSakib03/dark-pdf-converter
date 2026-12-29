@@ -3,8 +3,8 @@
 //
 // - install: every app file is cached up front, so conversion works offline even if nothing was
 //   converted during the first visit. The new version waits until the page lets it take over.
-// - activate: caches of older versions are deleted (no growth across deploys), except the last one: another
-//   tab may still run that version, and its files are no longer on the server.
+// - activate: caches of older versions are deleted (no growth across deploys), except the one of the version
+//   that was active until now, when other tabs are open: they still run it, and its files are no longer on the server.
 // - fetch: the page is network-first (3 s timeout, then the cached copy); hashed files are
 //   cache-first; other files (manifest, icons) are served from cache and refreshed in the background.
 // - share: files sent from the share menu of a phone arrive here as a POST. They are put in a cache
@@ -35,8 +35,13 @@ self.addEventListener("message", (event) => { if (event.data === "skip-waiting")
 
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
-    const keys = await caches.keys(), older = keys.filter((key) => key.startsWith("dark-pdf-") && key !== CACHE); // oldest first
-    for (const key of [...older.slice(0, -1), ...keys.filter((k) => k.startsWith("darkpdf-ocr-") && k !== OCR_CACHE)]) await caches.delete(key);
+    const state = await caches.open("darkpdf-state"), mark = new URL("./active-version", self.location).href;
+    const before = await (await state.match(mark))?.json().catch(() => null), tabs = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const keys = await caches.keys(), of = (start, now) => keys.filter((key) => key.startsWith(start) && key !== now);
+    // versions from before this was written down: the newest one
+    const keep = tabs.length < 2 ? [] : [before?.cache ?? of("dark-pdf-", CACHE).at(-1), before?.ocr ?? of("darkpdf-ocr-", OCR_CACHE).at(-1)];
+    for (const key of [...of("dark-pdf-", CACHE), ...of("darkpdf-ocr-", OCR_CACHE)]) if (!keep.includes(key)) await caches.delete(key);
+    await state.put(mark, new Response(JSON.stringify({ cache: CACHE, ocr: OCR_CACHE })));
     await self.clients.claim();
   })());
 });

@@ -125,10 +125,12 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   const [barsH, setBarsH] = useState(106); // height of the rows above the page: the page gets the rest of the screen
   const opts = useRef(options);
   opts.current = options;
-  const failedLive = useRef(new Set<string>()); // settings and page that ended the preview worker: not tried again
-  const failed = useRef(new Set<string>()); // the same for pages as they are, and for whole files
+  // What ended the preview worker, with the width it was drawn at (0: opening the file): not tried again at that size or a larger one
+  const failedLive = useRef(new Map<string, number>()), failed = useRef(new Map<string, number>());
+  const tooMuch = (map: Map<string, number>, id: string, w: number) => (map.get(id) ?? Infinity) <= w;
   const keyA = job.id + ":orig";
   const keyB = job.result && current ? job.id + ":dark:" + job.resultKey : "";
+  const shownB = keyB && !failed.current.has(keyB) ? keyB : ""; // the converted file, when it can be opened here
   const ready = openedKey === keyA + "|" + keyB;
   const pageMode: PageMode = job.pageModes?.[page + 1] ?? defaultPageMode(page + 1, count, cover);
   const pageType = keyB ? job.result?.report.pageReports?.find((r) => r.page === page + 1)?.type : after?.page === page ? after.type : undefined;
@@ -231,7 +233,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
         if (keyB && out && !failed.current.has(keyB)) await renderer.open(keyB, () => out.arrayBuffer(), opts.current?.outputPassword);
         if (alive) { setCount(pageCount); setOpenedKey(keyA + "|" + keyB); }
       } catch (e) {
-        if ((e as { fatal?: boolean }).fatal) failed.current.add(openingB ? keyB : keyA);
+        if ((e as { fatal?: boolean }).fatal) failed.current.set(openingB ? keyB : keyA, 0);
         if (!alive) return;
         if ((e as Error).message === "Password required" && !job.password) onLocked(job.id);
         else setErr("This file cannot be previewed.");
@@ -246,7 +248,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     let alive = true;
     if (!renderer || !count || !ready) return;
     (async () => {
-      if (failed.current.has(`${keyA}|${page}`)) { setErr("This page needs more memory than this device has for the preview."); return; }
+      if (tooMuch(failed.current, `${keyA}|${page}`, width)) { setErr("This page needs more memory than this device has for the preview."); return; }
       // pages flipped quickly: only the page the user stops on is rendered (the worker renders in order)
       await new Promise((r) => setTimeout(r, 120));
       if (!alive) return;
@@ -255,7 +257,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
         try { localStorage.removeItem("opening"); } catch { /* no storage */ }
         if (alive) { setErr(null); setBefore({ page, rot, url: toUrl(a.png), ratio: a.height / a.width }); }
       } catch (e) {
-        if ((e as { fatal?: boolean }).fatal) failed.current.add(`${keyA}|${page}`);
+        if ((e as { fatal?: boolean }).fatal) failed.current.set(`${keyA}|${page}`, width);
         if (alive) setErr("This page could not be rendered.");
       }
     })();
@@ -269,7 +271,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     const id = keyB ? `${keyB}|${page}` : `${look}|${page}`;
     setLiveErr(false);
     if (gone) { setAfter(null); return; } // a removed page has no converted side
-    if (failedLive.current.has(id) || failed.current.has(keyB) || (!keyB && !opts.current)) { setLiveErr(true); return; }
+    if (tooMuch(failedLive.current, id, width) || (keyB && !shownB) || (!keyB && !opts.current)) { setLiveErr(true); setAfter(null); return; }
     (async () => {
       await new Promise((r) => setTimeout(r, keyB ? 130 : 300)); // sliders being moved
       if (!alive) return;
@@ -277,8 +279,8 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
         const b = keyB ? await renderer.render(keyB, resultIndex, width) : await renderer.live(keyA, page, width, opts.current!, look);
         if (alive) setAfter({ page, rot, url: toUrl(b.png), ratio: b.height / b.width, type: b.pageType, live: !keyB });
       } catch (e) {
-        if ((e as { fatal?: boolean }).fatal) failedLive.current.add(id);
-        if (alive) setLiveErr(true);
+        if ((e as { fatal?: boolean }).fatal) failedLive.current.set(id, width);
+        if (alive) { setLiveErr(true); if (keyB) setAfter(null); }
       }
     })();
     return () => { alive = false; };
@@ -303,7 +305,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     if (!renderer || !ready || !text.trim()) { setFound(null); return; }
     try {
       // the converted file also has the text found by OCR
-      const key = keyB || keyA, r = await renderer.search(key, text.trim());
+      const key = shownB || keyA, r = await renderer.search(key, text.trim());
       if (key === keyB && removedPages.length) { // the converted file has no removed pages: back to the numbers of the original
         const left = [...Array(count).keys()].filter((n) => !edits[n + 1]?.remove);
         for (const h of r.hits) h.page = left[h.page] ?? h.page;
@@ -423,7 +425,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
         </div>
       )}
       {drawing && <p className="px-4 sm:px-5 py-2 text-xs text-emerald-300 border-b border-line" role="status">Draw a box around the part that should stay as in the original (a photo, a chart, a stamp).</p>}
-      {thumbs && renderer && ready && <Thumbnails key={removedPages.length ? keyA : keyB || keyA} count={count} page={page} docKey={removedPages.length ? keyA : keyB || keyA} renderer={renderer} modes={job.pageModes} edits={edits} turn={!!removedPages.length || !keyB} failed={failed.current} onPick={goTo} />}
+      {thumbs && renderer && ready && <Thumbnails key={removedPages.length ? keyA : shownB || keyA} count={count} page={page} docKey={removedPages.length ? keyA : shownB || keyA} renderer={renderer} modes={job.pageModes} edits={edits} turn={!!removedPages.length || !shownB} failed={failed.current} onPick={goTo} />}
       </div>
       <div ref={box} className="bg-[#0a0908] p-2.5 sm:p-6 overflow-auto" style={zoom > 1 ? { maxHeight: "var(--zoom-h)" } : undefined}>
         {err && <p className="text-sm text-rose-300">{err}</p>}
@@ -431,6 +433,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
           : <div className="relative mx-auto rounded-[3px] shadow-2xl ring-1 ring-white/10 overflow-hidden" style={style}><img src={before.url} alt={`Page ${before.page + 1}`} className="size-full" />{marks}{!gone && overlay}
             {gone && <div className="absolute inset-0 grid place-items-center bg-black/75 p-4 text-center text-sm text-zinc-200">This page is left out of the converted file.</div>}</div>)}
         {!err && !before && <div className="aspect-[3/4] max-h-[70vh] mx-auto rounded bg-white/[0.03] motion-safe:animate-pulse" />}
+        {keyB && liveErr && !gone && before && <p className="mt-3 text-center text-xs text-zinc-400">The converted page cannot be shown on this device. The file itself is complete: download it to see it.</p>}
         {!keyB && before && zoom === 1 && <p className="mt-3 text-center text-xs text-zinc-400">{liveErr ? "This page cannot be previewed in dark." : job.result ? <>These settings are not in the converted file yet. Press <b>Convert</b> to update it.</> : <>Shows the chosen settings. Press <b>Convert</b> to make the file.</>}</p>}
       </div>
     </div>
@@ -479,7 +482,7 @@ function BulkModes({ count, modes, removed, onApply, onRemove, onReset }: { coun
   );
 }
 
-function Thumbnails({ count, page, docKey, renderer, modes, edits, turn, failed, onPick }: { count: number; page: number; docKey: string; renderer: RenderClient; modes?: Record<number, PageMode>; edits: PageEdits; turn: boolean; failed: Set<string>; onPick: (n: number) => void }) {
+function Thumbnails({ count, page, docKey, renderer, modes, edits, turn, failed, onPick }: { count: number; page: number; docKey: string; renderer: RenderClient; modes?: Record<number, PageMode>; edits: PageEdits; turn: boolean; failed: Map<string, number>; onPick: (n: number) => void }) {
   const strip = useRef<HTMLDivElement>(null);
   const [urls, setUrls] = useState<Record<number, string>>({});
   const all = useRef<string[]>([]);
@@ -495,14 +498,14 @@ function Thumbnails({ count, page, docKey, renderer, modes, edits, turn, failed,
       while (alive && wanted.size) {
         const n = [...wanted][0];
         wanted.delete(n);
-        if (failed.has(`${docKey}|${n}`)) continue;
+        if (failed.has(`${docKey}|${n}|thumb`)) continue;
         try {
           const r = await renderer.render(docKey, n, 160);
           if (!alive) break;
           const url = toUrl(r.png);
           all.current.push(url); done.add(n);
           setUrls((u) => ({ ...u, [n]: url }));
-        } catch (e) { if ((e as { fatal?: boolean }).fatal) failed.add(`${docKey}|${n}`); /* page without a picture */ }
+        } catch (e) { if ((e as { fatal?: boolean }).fatal) failed.set(`${docKey}|${n}|thumb`, 160); /* page without a picture */ }
       }
       busy = false;
     };
