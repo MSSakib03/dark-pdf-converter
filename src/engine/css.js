@@ -70,6 +70,12 @@ const sayUtf8Head = (s) => s.replace(/^(\s*<\?xml\b[^>]*\bencoding\s*=\s*["'])[^
 const VOID = new Set("area,base,br,col,embed,hr,img,input,link,meta,param,source,track,wbr".split(","));
 const TAG = /<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?\]\]>|<(script|style|textarea|title)\b(?:"[^"]*"|'[^']*'|[^>"'])*(?:\/>|>[\s\S]*?(?:<\/\1\s*>|$))|<(\/?)([a-z][\w:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
 
+// Elements whose end tag may be left out: what an opening tag closes, up to the element around.
+const CLOSES = { td: ["td", "th"], tr: ["tr", "td", "th"], tbody: ["thead", "tbody", "tfoot", "tr", "td", "th"], li: ["li"], dt: ["dt", "dd"], option: ["option"] };
+Object.assign(CLOSES, { th: CLOSES.td, thead: CLOSES.tbody, tfoot: CLOSES.tbody, dd: CLOSES.dt });
+for (const t of "p,div,table,ul,ol,dl,h1,h2,h3,h4,h5,h6,pre,blockquote,hr,form,section,article,header,footer,nav,aside,main,address,fieldset,figure,details".split(",")) CLOSES[t] = ["p"];
+const BOUNDARY = { td: ["table"], th: ["table"], tr: ["table"], tbody: ["table"], thead: ["table"], tfoot: ["table"], li: ["ul", "ol", "menu"], dt: ["dl"], dd: ["dl"], option: ["select"] }, AROUND_P = ["td", "th", "table", "button", "caption", "object", "div", "li", "body", "blockquote", "section", "article"];
+
 /** Recolouring of web pages and style sheets (also used for text files, see text.js). */
 export function htmlRecolorer(theme) {
   const mapper = createMapper(theme), bg = rgbToHex(mapper.bg), text = rgbToHex(mapper.text), link = theme.link ?? "#6CA9F5";
@@ -80,8 +86,13 @@ export function htmlRecolorer(theme) {
 
   /** Values of the variables of a page, as far as they are plain: to know what stands on what. */
   let vars = new Map();
-  const collect = (src) => { for (const m of src.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+)/g)) if (!vars.has(m[1])) vars.set(m[1], m[2].trim()); };
-  const known = (value, depth = 0) => (depth > 8 ? value : value.replace(/var\(\s*(--[\w-]+)\s*(?:,([^()]*))?\)/g, (m, name, other) => { const v = vars.get(name) ?? other; return v === undefined ? m : known(v.trim(), depth + 1); }));
+  const collect = (src) => { for (const m of src.matchAll(/(--[\w-]+)\s*:\s*([^;{}]+)/g)) if (!vars.has(m[1])) { vars.set(m[1], m[2].trim()); values.clear(); } };
+  const values = new Map(); // of the variables, worked out once; undefined while one is being worked out
+  const known = (value, depth = 0) => (depth > 8 ? value : value.replace(/var\(\s*(--[\w-]+)\s*(?:,([^()]*))?\)/g, (m, name, other) => { 
+    if (!values.has(name) && vars.has(name)) { values.set(name, undefined); values.set(name, known(vars.get(name).trim(), depth + 1)); }
+    const v = values.get(name) ?? (vars.has(name) ? undefined : other);
+    return v === undefined ? m : vars.has(name) ? v : known(v.trim(), depth + 1);
+  }));
   /** The new colour of a box, null when it has none, is see-through or is a picture. */
   const boxColor = (value) => {
     const c = (known(value).replace(/url\([^)]*\)/gi, "").match(COLOR) ?? []).map(cssColor).filter((x) => x && x.a >= 0.6);
@@ -204,6 +215,12 @@ export function htmlRecolorer(theme) {
       if (tag === "mask" && !/\/\s*$/.test(attrs)) masks += end ? -1 : 1;
       if (masks > 0 && tag !== "mask") return m;
       if (end) { const k = open.findLastIndex((o) => o.tag === tag); if (k >= 0) open.length = k; return m; }
+      if (CLOSES[tag]) {
+        const stop = BOUNDARY[tag] ?? AROUND_P;
+        let first = -1;
+        for (let k = open.length - 1; k >= 0 && !stop.includes(open[k].tag); k--) if (CLOSES[tag].includes(open[k].tag)) first = k;
+        if (first >= 0) open.length = first;
+      }
       const over = open.at(-1)?.back ?? null;
       let back = null, ink = false;
       const edit = (attribute, map) => { attrs = attrs.replace(new RegExp(`(\\s${attribute})${VALUE}`, "gi"), (_, a, v) => { const q = /^["']/.test(v) ? v[0] : '"'; return `${a}=${q}${map(/^["']/.test(v) ? v.slice(1, -1) : v)}${q}`; }); };

@@ -52,7 +52,7 @@ export function xlsxToHtml(bytes: Uint8Array): string {
         const col = colNo(attr(c, "r") ?? "A");
         if (col > MAX_COLS) { cut = true; continue; }
         maxCol = Math.max(maxCol, col);
-        const t = attr(c, "t"), v = /<v>([\s\S]*?)<\/v>/.exec(c)?.[1] ?? "", xf = xfs[Number(attr(c, "s") ?? 0)] ?? base;
+        const open = /^<c\b[^>]*>/.exec(c)?.[0] ?? "", t = attr(open, "t"), v = /<v>([\s\S]*?)<\/v>/.exec(c)?.[1] ?? "", xf = xfs[Number(attr(open, "s") ?? 0)] ?? base;
         const text = t === "s" ? shared[Number(v)] ?? "" : t === "inlineStr" ? runs(/<is>([\s\S]*?)<\/is>/.exec(c)?.[1] ?? "") : t === "b" ? (v === "1" ? "TRUE" : "FALSE") : esc(unxml(v));
         const num = !t || t === "n";
         cells.set(col, `<td style="background:#${xf.fill ?? paper};color:#${xf.font?.color ?? ink};${xf.font?.bold ? "font-weight:700;" : ""}${xf.font?.italic ? "font-style:italic;" : ""}text-align:${xf.align ?? (num ? "right" : "left")}">${text}</td>`);
@@ -73,7 +73,6 @@ export function pptxToHtml(bytes: Uint8Array): string {
   const resolve = (from: string, target: string) => partName(target, from);
   const related = (name: string, type: string) => { const t = (new RegExp(`<Relationship\\b[^>]*/${type}"[^>]*>`).exec(relsOf(name))?.[0].match(/\bTarget="([^"]+)"/) ?? [])[1]; return t ? resolve(name, t) : null; };
   const size = /<p:sldSz\b[^>]*>/.exec(read("ppt/presentation.xml"))?.[0] ?? "", W = Number(attr(size, "cx") ?? 12192000), H = Number(attr(size, "cy") ?? 6858000);
-  const MAP: Record<string, string> = { bg1: "lt1", tx1: "dk1", bg2: "lt2", tx2: "dk2" };
   const mime = (n: string) => (/\.png$/i.test(n) ? "image/png" : /\.jpe?g$/i.test(n) ? "image/jpeg" : /\.gif$/i.test(n) ? "image/gif" : /\.svg$/i.test(n) ? "image/svg+xml" : "");
   let budget = 12 * 1024 * 1024; // pictures are written into the page: not without limit
   const dataUrl = (n: string) => {
@@ -90,6 +89,9 @@ export function pptxToHtml(bytes: Uint8Array): string {
   (shown.length ? shown : numbered(names, /^ppt\/slides\/[^/]+\.xml$/)).forEach((name, k) => {
     const layout = related(name, "slideLayout"), master = layout ? related(layout, "slideMaster") : null;
     const theme = themeColors(read(master ? related(master, "theme") : null));
+    // which theme colours are paper and ink: the master says it, a slide or a layout can swap them
+    const swap = [name, layout].map((n) => /<a:overrideClrMapping\b[^>]*>/.exec(read(n))?.[0]).find(Boolean) ?? /<p:clrMap\b[^>]*>/.exec(read(master))?.[0] ?? "";
+    const MAP: Record<string, string> = { bg1: "lt1", tx1: "dk1", bg2: "lt2", tx2: "dk2", ...Object.fromEntries([...swap.matchAll(/(\w+)="(\w+)"/g)].map((m) => [m[1], m[2]])) };
     const fill = (xml: string | undefined): string | null => {
       if (!xml) return null;
       const m = /<a:srgbClr val="([0-9A-Fa-f]{6})"|<a:schemeClr val="(\w+)"|<a:sysClr [^>]*?lastClr="([0-9A-Fa-f]{6})"/.exec(xml);
@@ -97,7 +99,7 @@ export function pptxToHtml(bytes: Uint8Array): string {
     };
     const solid = (xml: string) => (/<a:noFill\s*\/>/.test(xml.split("<a:ln")[0]) ? null : fill(/<a:solidFill>[\s\S]*?<\/a:solidFill>|<a:gradFill\b[\s\S]*?<\/a:gradFill>/.exec(xml.split("<a:ln")[0])?.[0]));
     const parts = [name, layout, master].map(read);
-    const bg = parts.map((x) => fill(/<p:bg>[\s\S]*?<\/p:bg>/.exec(x)?.[0])).find(Boolean) ?? theme.lt1 ?? "FFFFFF", ink = theme.dk1 ?? "000000";
+    const bg = parts.map((x) => fill(/<p:bg>[\s\S]*?<\/p:bg>/.exec(x)?.[0])).find(Boolean) ?? theme[MAP.bg1] ?? "FFFFFF", ink = theme[MAP.tx1] ?? "000000";
     /** Position of a placeholder that has none of its own: from the layout, then the master. */
     const inherited = (ph: string) => {
       const type = attr(ph, "type") ?? "body", idx = attr(ph, "idx");

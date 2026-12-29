@@ -44,6 +44,13 @@ function convertPixels(pix, mapper, lut, { photoDim = 1, mode = "auto", document
   return cls;
 }
 
+function meanColor(pix) {
+  const w = pix.getWidth(), h = pix.getHeight(), row = pix.getStride(), nc = row / w, px = pix.getPixels(), sum = [0, 0, 0];
+  let n = 0;
+  for (let y = 0; y < 24; y++) for (let x = 0; x < 24; x++) { const i = Math.floor(((y + 0.5) / 24) * h) * row + Math.floor(((x + 0.5) / 24) * w) * nc; for (let c = 0; c < 3; c++) sum[c] += px[i + c]; n++; }
+  return sum.map((v) => Math.round(v / n).toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
 /** Tinted or grey paper with ink: most of the picture is one light, low-colour level. */
 function isPage(px, w, h, nc) {
   const hist = new Uint32Array(64);
@@ -65,9 +72,10 @@ function isPage(px, w, h, nc) {
  * Recolour the pictures whose names match in an unpacked archive; returns how many changed.
  * svg: how SVG pictures are recoloured (as text). turn: phone photos are turned upright, where the program that shows
  * the file goes by the note in the photo (it is lost when the picture is made again).
+ * photos: a Map that gets the pictures that keep their colours, with their mean colour as six hex digits.
  */
-export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart", photoDim = 1, svg = null, turn = false }) {
-  if (imageMode === "keep" && photoDim >= 1) return 0;
+export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart", photoDim = 1, svg = null, turn = false, photos = null }) {
+  if (imageMode === "keep" && photoDim >= 1 && !photos) return 0;
   const lut = buildLut(mapper);
   let count = 0;
   for (const name of Object.keys(files)) {
@@ -80,6 +88,7 @@ export function recolorMedia(mupdf, files, match, { mapper, imageMode = "smart",
       let cls = "photo";
       if (imageMode === "keep") { const px = pix.getPixels(), nc = pix.getStride() / pix.getWidth(); for (let i = 0; i < px.length; i += nc) for (let c = 0; c < 3; c++) px[i + c] *= photoDim; }
       else cls = convertPixels(pix, mapper, lut, { photoDim });
+      if (cls === "photo") photos?.set(name, meanColor(pix));
       if (cls === "photo" && photoDim >= 1) continue;
       // the file name (and its content type) stays the same, so keep the format
       files[name] = (/png$/i.test(name) ? pix.asPNG() : pix.asJPEG(88)).slice();

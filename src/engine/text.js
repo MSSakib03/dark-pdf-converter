@@ -13,10 +13,14 @@ function inline(text, refs = new Map()) {
   const hold = (html) => `\u0001${keep.push(html) - 1}\u0001`;
   const quoted = (v) => v.replace(/"/g, "&quot;"), URL = '((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:"[^"]*"|\'[^\']*\'))?';
   let s = text.replace(/(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (_, _q, code) => hold(`<code>${esc(/^ .* $/.test(code) && code.trim() ? code.slice(1, -1) : code)}</code>`)).replace(/\\([!-/:-@[-`{-~])/g, (_, c) => hold(esc(c)));
-  // [text][name] and [name], with the address given elsewhere: "[name]: https://..."
-  if (refs.size) s = s.replace(/(!?)\[([^\[\]]+)\](?:\[([^\[\]]*)\])?(?![(:])/g, (m, bang, label, name) => { const url = refs.get((name || label).trim().toLowerCase()); return url ? `${bang}[${label}](${url})` : m; });
   s = esc(s)
-    .replace(new RegExp(`!\\[([^\\]]*)\\]\\(${URL}\\)`, "g"), (_, alt, url) => hold(`<img alt="${quoted(alt)}" src="${url.replace(/"/g, "%22")}"/>`))
+    .replace(new RegExp(`!\\[([^\\]]*)\\]\\(${URL}\\)`, "g"), (_, alt, url) => hold(`<img alt="${quoted(alt)}" src="${url.replace(/"/g, "%22")}"/>`));
+  // [text][name] and [name], with the address given elsewhere: "[name]: https://..."; pictures first, which can be links
+  const address = (name) => refs.get(name.replace(/\u0001(\d+)\u0001/g, (_, n) => keep[Number(n)].replace(/^<code>([\s\S]*)<\/code>$/, "`$1`")).replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim().toLowerCase());
+  if (refs.size) s = s
+    .replace(/!\[([^\[\]]*)\](?:\[([^\[\]]*)\])?(?![(:])/g, (m, alt, name) => { const url = address(name || alt); return url ? hold(`<img alt="${quoted(alt)}" src="${esc(url).replace(/"/g, "%22")}"/>`) : m; })
+    .replace(/\[([^\[\]]+)\](?:\[([^\[\]]*)\])?(?![(:])/g, (m, label, name) => { const url = address(name || label); return url ? `[${label}](${esc(url)})` : m; });
+  s = s
     .replace(new RegExp(`\\[([^\\]]+)\\]\\(${URL}\\)`, "g"), (_, label, url) => (/^(https?:|mailto:|#|\.|\/|[\w-]+[./])/i.test(url) ? hold(`<a href="${url.replace(/"/g, "%22")}">`) + label + hold("</a>") : label))
     .replace(/&lt;(https?:\/\/(?:[^\s&]|&amp;)+)&gt;/g, (_, url) => hold(`<a href="${url}">${url}</a>`))
     .replace(/\*\*\*(?=\S)([^*]*?\S)\*\*\*/g, "<strong><em>$1</em></strong>")

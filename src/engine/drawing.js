@@ -94,10 +94,13 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
   const colorsIn = (xml) => [...xml.matchAll(COLOR)].map((m) => original(m[1], m[2], m[3])).filter(Boolean);
   const solid = (hex) => `<a:solidFill><a:srgbClr val="${DONE}${hex}"/></a:solidFill>`;
   const PAGE = { fill: null, now: null };
-  /** Fill of a shape or cell: its colour as the author saw it (a gradient counts as the mean of its colours), or null. */
+  const mixed = (a, b, t) => toHex(hexToRgb("#" + a).map((v, i) => v + (hexToRgb("#" + b)[i] - v) * t));
+  /** Opacity of the colours in a fragment, on average. */
+  const opacityOf = (xml) => { const a = [...xml.matchAll(COLOR)].map((m) => Number(/<a:alpha\s+val="(\d+)"/.exec(m[3] ?? "")?.[1] ?? 100000) / 100000); return a.length ? a.reduce((x, y) => x + y, 0) / a.length : 1; };
+  /** Fill of a shape or cell: its colour as the author saw it (a gradient counts as the mean of its colours), or null. alpha: how opaque it is. */
   const fillOf = (fillXml, styleXml = "") => {
     const plain = fillXml.replace(LINE, ""), own = /<a:(solidFill|gradFill|pattFill)\b[^>]*>([\s\S]*?)<\/a:\1>/.exec(plain);
-    if (own) { const c = colorsIn(own[2]); return c.length ? { fill: own[1] === "gradFill" ? mean(c) : own[1] === "pattFill" ? c.at(-1) : c[0], grad: own[1] === "gradFill" ? c : null } : null; }
+    if (own) { const c = colorsIn(own[2]); return c.length ? { fill: own[1] === "gradFill" ? mean(c) : own[1] === "pattFill" ? c.at(-1) : c[0], grad: own[1] === "gradFill" ? c : null, alpha: own[1] === "pattFill" ? 1 : opacityOf(own[2]) } : null; }
     if (FILL.test(plain)) return null;
     const styled = /<a:fillRef\s+idx="[1-9]\d*"[^>]*>([\s\S]*?)<\/a:fillRef>/.exec(styleXml), c = styled && firstColor(styled[1]);
     return c ? { fill: c } : null;
@@ -110,7 +113,7 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
   function text(xml, at, plain = null) {
     const now = at.now ?? null;
     const run = (m) => { // one set of properties: its colours go by the marker behind the letters, if there is one
-      const hl = /<a:highlight>([\s\S]*?)<\/a:highlight>/.exec(m), under = hl && firstColor(hl[1]), over = under ? { fill: under, now: surface(under) } : at;
+      const hl = /<a:highlight>([\s\S]*?)<\/a:highlight>/.exec(m), under = hl && firstColor(hl[1]), over = under ? { fill: under, now: at.same ? under : surface(under) } : at;
       let out = m;
       if (under) out = out.replace(hl[0], () => paint(hl[0], () => over.now));
       if (m.endsWith("/>") || !out.replace(hl?.[0] ?? "", "").replace(LINE, "").match(FILL)) {
@@ -130,36 +133,49 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
   const lightText = (xml, plain) => (plain && lightness(plain) > 0.8) || [...xml.matchAll(TEXT)].some((m) => { const c = firstColor(m[0].replace(/<a:highlight>[\s\S]*?<\/a:highlight>/, "").replace(LINE, "")); return c && lightness(c) > 0.8; });
   const fontColor = (styleXml) => { const f = /<a:fontRef\b[^>]*>([\s\S]*?)<\/a:fontRef>/.exec(styleXml); return f ? firstColor(f[1]) : null; };
 
+  /** Text colour that the list style of a shape gives. */
+  const listColor = (xml) => { const l = /<a:lstStyle>[\s\S]*?<\/a:lstStyle>/.exec(xml)?.[0], m = l && /<a:lvl1pPr\b[\s\S]*?<\/a:lvl1pPr>/.exec(l)?.[0]; return m ? firstColor((/<a:defRPr\b[\s\S]*?<\/a:defRPr>/.exec(m)?.[0] ?? "").replace(LINE, "")) : null; };
   /**
-   * A shape or table cell: fillXml is the part that holds its fill, under what it stands on when it has none.
-   * frozen: on a slide that stays as it is, nothing changes but the default text colour, which the theme changes.
+   * A shape or table cell: fillXml is the part that holds its fill, under what it stands on.
+   * frozen: on a slide that stays as it is, nothing changes; the default colours of its text, which come from the
+   * changed theme and master, are written out. (A function: the default colour of a shape, null: leave it.)
    */
-  function container(xml, fillXml, styleXml = "", under = PAGE, frozen = false) {
-    const f = fillOf(fillXml, styleXml), plain = fontColor(styleXml);
-    if (frozen) return paint(f ? text(xml, { fill: f.fill, now: f.fill }, plain ?? original("schemeClr", 'val="tx1"')) : xml, asIs);
-    if (!f) return text(xml, under, under.now ? plain : null);
-    const { keep, now } = groundOf(f, lightText(xml, plain));
-    const out = text(xml, { fill: f.fill, now }, plain);
+  function container(xml, fillXml, styleXml = "", under = PAGE, frozen = null) {
+    const f = fillOf(fillXml, styleXml), plain = listColor(xml) ?? fontColor(styleXml);
+    if (frozen) { const own = plain ?? frozen(xml), on = f?.fill ?? under.fill; return paint(own && on ? text(xml, { fill: on, now: on, same: true }, own) : xml, asIs); }
+    if (!f) return text(xml, under, under.now ? plain ?? (readable(toHex(mapper.text), under.now) ? null : under.usual?.(xml) ?? null) : null);
+    const { keep, fill, now } = groundOf(f, lightText(xml, plain), under), out = text(xml, { fill, now }, plain);
     return keep ? paint(out, asIs) : out;
   }
 
-  /** The new colour of a fill: a dark or strong one with light text was designed that way. */
-  const groundOf = (f, light) => { const keep = light && lightness(f.fill) < 0.75; return { keep, now: keep ? f.fill : f.grad ? mean(f.grad.map(asPaint)) : asPaint(f.fill) }; };
+  /** The new colour of a fill: a dark or strong one with light text was designed that way. A translucent one is mixed with what is under it. */
+  const groundOf = (f, light, under = PAGE) => {
+    const keep = light && lightness(f.fill) < 0.75, now = keep ? f.fill : f.grad ? mean(f.grad.map(asPaint)) : asPaint(f.fill), a = f.alpha ?? 1;
+    return a > 0.98 ? { keep, fill: f.fill, now } : { keep, fill: mixed(under.fill ?? "FFFFFF", f.fill, a), now: mixed(under.now ?? toHex(mapper.bg), now, a) };
+  };
 
   const NS = "p|xdr|dsp|wps|cdr";
   /** Shapes in drawing order: one without a fill goes by the filled shape it lies on (a text box over a bar). */
-  function shapes(xml, page, frozen = false) {
+  function shapes(xml, page, frozen = null) {
     const levels = [[]];
     const box = (b) => { const o = /<a:off\s+x="(-?\d+)"\s+y="(-?\d+)"/.exec(b), e = /<a:ext\s+cx="(\d+)"\s+cy="(\d+)"/.exec(b); return o && e && !/<a:xfrm\b[^>]*\brot="/.test(b) ? [Number(o[1]), Number(o[2]), Number(e[1]), Number(e[2])] : null; };
-    return xml.replace(new RegExp(`<(?:${NS}):grpSp>|</(?:${NS}):grpSp>|<(${NS}):(sp|cxnSp|pic|graphicFrame|wsp)(?=[\\s>])[\\s\\S]*?</\\1:\\2>`, "g"), (b, ns, kind) => {
-      if (!ns) { if (b[1] === "/") { if (levels.length > 1) levels.pop(); } else levels.push([]); return b; }
+    return xml.replace(new RegExp(`<(?:${NS}):grpSp>|</(?:${NS}):grpSp>|<(${NS}):(sp|cxnSp|pic|graphicFrame|wsp)(?=[\\s>])[\\s\\S]*?</\\1:\\2>`, "g"), (b, ns, kind, at0) => {
+      if (!ns) {
+        if (b[1] === "/") { if (levels.length > 1) levels.pop(); return b; }
+        // the fill of the group, for shapes that take it over
+        const pr = new RegExp(`^${b}\\s*(?:<(?:${NS}):nvGrpSpPr>[\\s\\S]*?</(?:${NS}):nvGrpSpPr>\\s*)?<(?:${NS}):grpSpPr\\b[^>]*>([\\s\\S]*?)</(?:${NS}):grpSpPr>`).exec(xml.slice(at0, at0 + 6000))?.[1] ?? "";
+        levels.push(Object.assign([], { group: /<a:grpFill\b/.test(pr) ? levels.at(-1).group : /<a:solidFill>[\s\S]*?<\/a:solidFill>/.exec(pr.replace(LINE, ""))?.[0] }));
+        return b;
+      }
       const placed = levels.at(-1), at = box(b);
       if (kind === "graphicFrame") return b;
-      if (kind === "pic") { if (at) placed.push({ at, on: PAGE }); return b; }
+      const photo = page.picture?.(/<a:blip\b[^>]*\br:embed="([^"]+)"/.exec(b)?.[1]), onPhoto = photo ? { fill: photo, now: photo, usual: page.usual } : PAGE;
+      if (kind === "pic") { if (at) placed.push({ at, on: onPhoto }); return b; }
+      if (levels.at(-1).group) b = b.replace(/<a:grpFill\s*\/>/, () => levels.at(-1).group);
       const part = (tag) => new RegExp(`<${ns}:${tag}\\b[\\s\\S]*?</${ns}:${tag}>`).exec(b)?.[0] ?? "", sp = part("spPr"), style = part("style"), f = fillOf(sp, style);
-      const x = at && at[0] + at[2] / 2, y = at && at[1] + at[3] / 2, below = !f && at ? placed.findLast((q) => x >= q.at[0] && x <= q.at[0] + q.at[2] && y >= q.at[1] && y <= q.at[1] + q.at[3]) : null;
-      const out = container(b, sp, style, below?.on ?? page, frozen);
-      if (f && at) placed.push({ at, on: { fill: f.fill, now: frozen ? f.fill : groundOf(f, lightText(b, fontColor(style))).now } });
+      const x = at && at[0] + at[2] / 2, y = at && at[1] + at[3] / 2, below = (!f || f.alpha < 0.98) && at ? placed.findLast((q) => x >= q.at[0] && x <= q.at[0] + q.at[2] && y >= q.at[1] && y <= q.at[1] + q.at[3]) : null;
+      const out = container(b, sp, style, /<a:blipFill\b/.test(sp) ? onPhoto : below?.on ?? page, frozen);
+      if (f && at) { const g = groundOf(f, lightText(b, listColor(b) ?? fontColor(style)), below?.on ?? page); placed.push({ at, on: { fill: g.fill, now: frozen ? g.fill : g.now, usual: page.usual } }); }
       return out;
     });
   }
@@ -171,10 +187,10 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
   const NO_FILL = ["{2D5ABB26-0587-4C30-8999-92F81FD0307C}", "{5940675A-B579-460E-94D1-54222C63F5DA}"];
   const ACCENT = { "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}": 2, "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}": 3, "{00A15C55-8517-42AA-B614-E9B94910E393}": 4, "{7DF18680-E054-41AD-8BC1-D1AEF772440D}": 5, "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}": 6 };
   const TBL_PART = /<a:(wholeTbl|band[12][HV]|lastCol|firstCol|lastRow|[sn][ew]Cell|firstRow)>[\s\S]*?<\/a:\1>/g;
-  /** A part of a table style: { g (its fill), own (its text colour), now (the new fill), keep } */
+  /** A part of a table style: { g (its fill), none (it says that there is none), own (its text colour), light (has light text) } */
   const tablePart = (b, base) => {
-    const t = /<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/.exec(b)?.[0], own = t ? firstColor(t) : null, g = fillOf(/<a:tcStyle>[\s\S]*?<\/a:tcStyle>/.exec(b)?.[0].replace(/<a:tcBdr>[\s\S]*?<\/a:tcBdr>/, "") ?? "");
-    return { own, g, ...(g ? groundOf(g, lightness(own ?? base ?? "000000") > 0.8) : { keep: false, now: null }) };
+    const t = /<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/.exec(b)?.[0], own = t ? firstColor(t) : null, cell = /<a:tcStyle>[\s\S]*?<\/a:tcStyle>/.exec(b)?.[0].replace(/<a:tcBdr>[\s\S]*?<\/a:tcBdr>/, "") ?? "", g = fillOf(cell);
+    return { own, g, none: !g && /<a:noFill\b/.test(cell), light: lightness(own ?? base ?? "000000") > 0.8 };
   };
   const styleParts = new Map();
   const partsOf = (known, id) => {
@@ -195,12 +211,12 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
       return tbl.replace(/<a:tr\b[\s\S]*?<\/a:tr>/g, (row) => {
         r++;
         let c = -1;
-        const cols = parts ? (row.match(/<a:tc\b/g) ?? []).length : 0;
+        const cols = parts || builtIn ? (row.match(/<a:tc\b/g) ?? []).length : 0;
         return row.replace(/<a:tc\b[\s\S]*?<\/a:tc>/g, (cell) => {
           c++;
           let props = /<a:tcPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:tcPr>)/.exec(cell)?.[0] ?? "", style = "";
           if (builtIn && !FILL.test(props.replace(LINE, ""))) {
-            const head = (on("firstRow") && r === 0) || (on("firstCol") && c === 0), band = on("bandRow") && (r - (on("firstRow") ? 1 : 0)) % 2 === 0;
+            const head = (on("firstRow") && r === 0) || (on("firstCol") && c === 0) || (on("lastRow") && r === rows - 1) || (on("lastCol") && c === cols - 1), band = on("bandRow") && (r - (on("firstRow") ? 1 : 0)) % 2 === 0;
             const fill = `<a:solidFill><a:schemeClr val="${accent}">${head ? "" : `<a:tint val="${band ? 40000 : 20000}"/>`}</a:schemeClr></a:solidFill>`;
             const open = /^<a:tcPr\b[^>]*?(?=\/?>)/.exec(props)?.[0] ?? "<a:tcPr", inner = !props || props.endsWith("/>") ? "" : props.slice(open.length + 1, props.lastIndexOf("</"));
             const lines = /^(?:\s*<a:(ln\w+|cell3D)\b(?:[^>]*\/>|[\s\S]*?<\/a:\1>))*/.exec(inner)[0], now = `${open}>${lines}${fill}${inner.slice(lines.length)}</a:tcPr>`;
@@ -213,15 +229,23 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
             let color = null;
             for (const k of ["wholeTbl", on("bandCol") && (odd(c, "firstCol") ? "band2V" : "band1V"), on("bandRow") && (odd(r, "firstRow") ? "band2H" : "band1H"), on("lastCol") && c === cols - 1 && "lastCol", on("firstCol") && c === 0 && "firstCol", on("lastRow") && r === rows - 1 && "lastRow", on("firstRow") && r === 0 && "firstRow"]) {
               const q = k && parts[k];
-              if (q) { if (q.g) under = { fill: q.g.fill, now: q.now }; color = q.own ?? color; }
+              if (q) { if (q.g) under = groundOf(q.g, q.light, under); else if (q.none) under = page; color = q.own ?? color; }
             }
+            if (FILL.test(props.replace(LINE, "")) && !fillOf(props)) under = page; // "no fill" by hand
             if (color) style = `<a:fontRef idx="minor"><a:srgbClr val="${color}"/></a:fontRef>`;
           }
-          return container(cell, props, style, under, frozen);
+          // on a slide that stays: a style of the file gives its (changed) text and fill together
+          return container(cell, props, style, under, frozen && !builtIn && id && known.includes(`styleId="${id}"`) && !fillOf(props) ? () => null : frozen);
         });
       });
     });
   }
+
+  /** A chart that says nothing about its text, with an entry for it. */
+  const withChartText = (xml) => {
+    const m = /<\/c:chart>\s*(?:<c:spPr\b[\s\S]*?<\/c:spPr>|<c:spPr\s*\/>)?/.exec(xml), at = m && m.index + m[0].length;
+    return !m || /^\s*<c:txPr\b/.test(xml.slice(at)) ? xml : `${xml.slice(0, at)}<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr>${xml.slice(at)}`;
+  };
 
   return {
     /** The hex of the first colour in a fragment, as the author saw it. */
@@ -232,9 +256,15 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
     background: (xml) => { const c = colorsIn(xml); return !c.length ? null : /<a:gradFill\b/.test(xml) ? mean(c) : c[0]; },
     /** Is there light text that does not stand on a filled shape? */
     lightOnPage: (xml) => [...xml.matchAll(new RegExp(`<(${NS}):sp(?=[\\s>])[\\s\\S]*?</\\1:sp>`, "g"))].some(([b, ns]) => !fillOf(new RegExp(`<${ns}:spPr\\b[\\s\\S]*?</${ns}:spPr>`).exec(b)?.[0] ?? "", new RegExp(`<${ns}:style>[\\s\\S]*?</${ns}:style>`).exec(b)?.[0] ?? "") && lightText(b, null)),
-    /** Make every colour explicit without changing it. */
-    freeze: (xml, known = "") => paint(tables(shapes(xml, PAGE, true), known, PAGE, true), asIs).replaceAll(DONE, ""),
-    /** @param page { fill, now }: the background, when it is not the usual one. known: the part with the table styles. */
+    /** Text colour that text of this theme has by itself ("tx1"), and the one of the first level of a list style. */
+    usual: () => original("schemeClr", 'val="tx1"'), levelColor: (xml) => { const m = /<a:lvl1pPr\b[\s\S]*?<\/a:lvl1pPr>/.exec(xml)?.[0]; return m ? firstColor((/<a:defRPr\b[\s\S]*?<\/a:defRPr>/.exec(m)?.[0] ?? "").replace(LINE, "")) : null; },
+    /** Make every colour explicit without changing it. page: the background. usual: the text colour of a shape without one (see container). */
+    freeze(xml, known = "", page = PAGE, usual = () => original("schemeClr", 'val="tx1"')) {
+      xml = tables(shapes(xml, page, usual), known, page, usual);
+      if (/<c:chartSpace\b/.test(xml) && page.fill) xml = text(withChartText(xml), { ...page, same: true }, usual(""));
+      return paint(xml, asIs).replaceAll(DONE, "");
+    },
+    /** @param page { fill, now, usual (see freeze), picture (mean colour of a picture that keeps its colours, by its id) }: the background, fill and now when it is not the usual one. known: the part with the table styles. */
     recolor(xml, page = PAGE, known = "") {
       xml = xml.replace(/<p:bg>[\s\S]*?<\/p:bg>/, (b) => (page.now && !/<a:gradFill\b/.test(b) ? paint(b, () => page.now) : paint(b, page.now && page.now === page.fill ? asIs : surface)));
       // shadows stay dark: a light one would be a glow
@@ -244,17 +274,18 @@ export function drawingRecolorer({ mapper, theme, clrMap = {} }) {
       if (f) {
         const keep = lightness(f.fill) < 0.75 && lightText(xml.replace(/<c:dLbls>[\s\S]*?<\/c:dLbls>/g, ""), null), now = keep ? f.fill : asPaint(f.fill);
         xml = xml.replace(area, () => paint(area, keep ? asIs : asPaint));
-        page = { fill: f.fill, now };
+        page = f.alpha < 0.98 ? groundOf(f, keep, page) : { fill: f.fill, now };
         if (/<c:txPr>/.test(xml.slice(xml.lastIndexOf("</c:spPr>")))) xml = xml.replace(/<a:defRPr\b[^>]*\/>/g, (m) => m.replace(/\/>$/, "></a:defRPr>"));
       }
-      xml = tables(shapes(xml, page), known, page, false);
+      if (page.now && /<c:chartSpace\b/.test(xml)) xml = withChartText(xml);
+      xml = tables(shapes(xml, page), known, page, null);
       // table styles: the text of each part goes by the fill of that part
       xml = xml.replace(/<a:tblStyle\b[\s\S]*?<\/a:tblStyle>/g, (style) => {
         const whole = /<a:wholeTbl>[\s\S]*?<\/a:wholeTbl>/.exec(style)?.[0] ?? "", colorOf = (b) => { const t = /<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/.exec(b)?.[0]; return t ? firstColor(t) : null; }, base = colorOf(whole);
         return style.replace(TBL_PART, (b) => {
-          const { own, g, now, keep } = tablePart(b, base);
-          let out = b.replace(/<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/, (t) => paint(t, (c) => ink(c, g?.fill ?? null, now)));
-          const want = g && !own ? ink(base, g.fill, now) : null;
+          const { own, g, light } = tablePart(b, base), { keep = false, now = null, fill = null } = g ? groundOf(g, light) : {};
+          let out = b.replace(/<a:tcTxStyle\b[\s\S]*?<\/a:tcTxStyle>/, (t) => paint(t, (c) => ink(c, fill, now)));
+          const want = g && !own ? ink(base, fill, now) : null;
           if (want && !readable(ink(base, null), now)) out = out.replace(/<a:tcTxStyle\b([^>]*?)(?:\/>|>([\s\S]*?)<\/a:tcTxStyle>)/, (_, a, i = "") => `<a:tcTxStyle${a}>${i}<a:srgbClr val="${DONE}${want}"/></a:tcTxStyle>`);
           return keep ? out.replace(/<a:tcStyle>[\s\S]*?<\/a:tcStyle>/, (t) => paint(t, asIs)) : out;
         });

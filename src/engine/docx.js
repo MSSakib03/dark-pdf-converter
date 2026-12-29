@@ -21,7 +21,17 @@ const attr = (el, name) => new RegExp(`\\b${name}="([^"]*)"`).exec(el ?? "")?.[1
 const current = (block) => { const cut = block.search(/<w:(?:tcPrChange|pPrChange|rPrChange|tblPrChange)\b/); return cut < 0 ? block : block.slice(0, cut); };
 const element = (block, tag) => new RegExp(`<w:${tag}\\b[^>]*?(?:/>|>[\\s\\S]*?</w:${tag}>)`).exec(block)?.[0] ?? "";
 const hexOf = (el, name) => { const v = attr(el, name); return HEX.test(v ?? "") ? v : null; };
-const shading = (block) => hexOf(element(current(block), "shd"), "w:fill");
+/** The shading a block sets: six digits, "none" (switched off by hand), or null when it says nothing. */
+const ownShading = (block) => { const el = element(current(block), "shd"); return hexOf(el, "w:fill") ?? (el ? "none" : null); };
+const visible = (fill) => (fill === "none" ? null : fill ?? null), shading = (block) => visible(ownShading(block));
+/** The run properties of the paragraph mark, with those of before a tracked change in them. */
+const markOf = (pPr) => {
+  const cut = pPr.search(/<w:pPrChange\b/), s = cut < 0 ? pPr : pPr.slice(0, cut), at = s.search(/<w:rPr(?=[\s>\/])/);
+  if (at < 0) return "";
+  let depth = 0;
+  for (const m of s.slice(at).matchAll(/<(\/?)w:rPr(?=[\s>\/])[^>]*?(\/?)>/g)) { if (!m[2]) depth += m[1] ? -1 : 1; if (!depth) return s.slice(at, at + m.index + m[0].length); }
+  return "";
+};
 /** What a set of run properties says: { color (undefined: nothing, null: automatic), fill (a highlight lies over a shading) }. */
 const runLook = (inner) => {
   const now = current(inner), col = /<w:color\b[^>]*>/.exec(now)?.[0], hl = HIGHLIGHT[attr(/<w:highlight\b[^>]*>/.exec(now)?.[0], "w:val")] ?? null;
@@ -81,10 +91,10 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     defaults = { color: runLook(element(element(xml, "rPrDefault"), "rPr")).color ?? null, para: null };
     for (const [block] of xml.matchAll(/<w:style\b[\s\S]*?<\/w:style>/g)) {
       const id = attr(block, "w:styleId"), cut = block.indexOf("<w:tblStylePr"), head = cut < 0 ? block : block.slice(0, cut), type = attr(block, "w:type"), parts = {};
-      for (const [b] of block.matchAll(/<w:tblStylePr\b[\s\S]*?<\/w:tblStylePr>/g)) parts[attr(b, "w:type")] = { fill: shading(element(b, "tcPr")), color: runLook(element(b, "rPr").replace(element(b, "tcPr"), "")).color };
+      for (const [b] of block.matchAll(/<w:tblStylePr\b[\s\S]*?<\/w:tblStylePr>/g)) parts[attr(b, "w:type")] = { fill: ownShading(element(b, "tcPr")), color: runLook(element(b, "rPr").replace(element(b, "tcPr"), "")).color };
       const pPr = element(head, "pPr"), run = runLook(element(head.replace(pPr, ""), "rPr"));
-      parts.wholeTable ??= { fill: shading(element(head, "tcPr")) ?? shading(element(head, "tblPr")), color: run.color };
-      styles.set(type + ":" + id, { base: attr(element(head, "basedOn"), "w:val"), fill: type === "character" ? run.fill : shading(pPr.replace(element(pPr, "rPr"), "")), over: type === "character" ? null : run.fill, color: run.color, number: /<w:numPr\b/.test(pPr) || undefined, parts });
+      parts.wholeTable ??= { fill: ownShading(element(head, "tcPr")) ?? ownShading(element(head, "tblPr")), color: run.color };
+      styles.set(type + ":" + id, { base: attr(element(head, "basedOn"), "w:val"), fill: type === "character" ? run.fill : ownShading(pPr.replace(element(pPr, "rPr"), "")), over: type === "character" ? null : run.fill, color: run.color, number: /<w:numPr\b/.test(pPr) || undefined, parts });
       if (type === "paragraph" && /w:default="(?:1|true)"/.test(/^<w:style\b[^>]*>/.exec(block)[0])) defaults.para = id;
     }
   }
@@ -168,9 +178,10 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     ].join("|"), "g");
     const where = () => {
       const p = paras.at(-1), t = around.at(-1), box = boxes.at(-1), pStyle = p?.style ?? defaults.para, styleOf = (x) => (x?.look ? cellStyle(x) : { fill: null, color: undefined }), cell = styleOf(t);
-      let fill = p?.fill ?? styled("paragraph", pStyle, (s) => s.fill);
-      for (let k = around.length - 1; k >= 0 && !fill; k--) fill = around[k].fill ?? styleOf(around[k]).fill; // a table in a cell, a box in a cell, a table in a box
-      return { fill, color: styled("paragraph", pStyle, (s) => s.color) ?? cell.color ?? defaults.color, from: styled("paragraph", pStyle, (s) => s.fill) ?? cell.fill, auto: box?.auto ?? null };
+      const paraFill = styled("paragraph", pStyle, (s) => s.fill);
+      let fill = visible(p?.fill ?? paraFill);
+      for (let k = around.length - 1; k >= 0 && !fill; k--) fill = visible(around[k].fill ?? styleOf(around[k]).fill); // a table in a cell, a box in a cell, a table in a box
+      return { fill, color: styled("paragraph", pStyle, (s) => s.color) ?? cell.color ?? defaults.color, from: visible(paraFill) ?? visible(cell.fill), auto: box?.auto ?? null };
     };
     const inRun = (inner) => {
       const w = where(), id = attr(element(inner, "rStyle"), "w:val");
@@ -188,13 +199,13 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
         case "w:tblPr": { const t = tables.at(-1); if (t) { t.style = attr(element(m, "tblStyle"), "w:val") ?? null; t.look = tableLook(m); } return m; }
         case "w:tr": { const t = tables.at(-1); if (t) { t.row++; t.cell = -1; t.fill = null; } return m; }
         case "w:tc": { const t = tables.at(-1); if (t) { if (!end) t.cell++; t.fill = null; } return m; }
-        case "w:tcPr": { const t = tables.at(-1); if (t) t.fill = shading(m); return m; }
+        case "w:tcPr": { const t = tables.at(-1); if (t) t.fill = ownShading(m); return m; }
         case "w:p": if (end) paras.pop(); else if (!m.endsWith("/>")) paras.push({ fill: null, style: null }); return m;
         case "w:pPr": {
-          const p = paras.at(-1), mark = element(current(m), "rPr"), rest = mark ? m.replace(mark, "") : m;
-          if (p) { p.fill = shading(rest); p.style = attr(element(rest, "pStyle"), "w:val") ?? null; }
+          const p = paras.at(-1), mark = markOf(m), rest = mark ? m.replace(mark, "") : m;
+          if (p) { p.fill = ownShading(rest); p.style = attr(element(current(rest), "pStyle"), "w:val") ?? null; }
           // the paragraph mark gives a list number its colour
-          const props = mark.replace(/^<w:rPr\b[^>]*>|<\/w:rPr>$/g, ""), numbered = /<w:numPr\b/.test(rest) || !!styled("paragraph", p?.style, (s) => s.number);
+          const props = mark.replace(/^<w:rPr\b[^>]*>|<\/w:rPr>$/g, ""), numbered = /<w:numPr\b/.test(current(rest)) || !!styled("paragraph", p?.style, (s) => s.number);
           const out = props || (numbered && where().fill) ? fitRun(props, inRun(props)) : "";
           if (!out) return m;
           return mark ? m.replace(mark, () => `<w:rPr>${out}</w:rPr>`) : m.replace(/<w:(?:sectPr|pPrChange)\b|<\/w:pPr>$/, (x) => `<w:rPr>${out}</w:rPr>${x}`);
@@ -203,10 +214,10 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
           if (end) { leave(boxes); return m; }
           // a text box with its fill: the text goes by it. Without text it is a drawing like any other
           const next = xml.startsWith("<wps:txbx", at + m.length), sp = /<wps:spPr\b[\s\S]*?<\/wps:spPr>/.exec(m)?.[0] ?? "", style = /<wps:style>[\s\S]*?<\/wps:style>/.exec(m)?.[0] ?? "";
-          const f = draw.fillOf(sp, style), color = draw.fontColor(style);
+          const own = draw.fillOf(sp, style), f = own && own.alpha < 0.5 ? null : own, color = draw.fontColor(style); // a faint one is as good as none
           enter(boxes, { fill: next ? f?.fill ?? null : null, auto: f ? color : null });
           stats.drawing++;
-          const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = next && f ? surface : paint;
+          const line = /<a:ln\b(?:[^>]*\/>|[\s\S]*?<\/a:ln>)/.exec(sp)?.[0], map = next && own ? surface : paint;
           let out = sp ? m.replace(sp, () => (line ? sp.split(line).map((x) => drawn(x, map)).join(drawn(line, paint)) : drawn(sp, map))) : m;
           if (style) out = out.replace(style, () => style.replace(/<a:fillRef\b[\s\S]*?<\/a:fillRef>/, (b) => drawn(b, map)).replace(/<a:(lnRef|effectRef)\b[\s\S]*?<\/a:\1>/g, (b) => drawn(b, paint)).replace(/<a:fontRef\b[\s\S]*?<\/a:fontRef>/, (b) => drawn(b, (c) => ink(c, f?.fill ?? null))));
           return out;
@@ -245,8 +256,8 @@ export function convertDocx(mupdf, fflate, input, { theme, imageMode = "smart", 
     };
     return xml.replace(/<w:style\b[\s\S]*?<\/w:style>/g, (block) => {
       const id = attr(block, "w:styleId"), type = attr(block, "w:type"), cut = block.indexOf("<w:tblStylePr"), head = cut < 0 ? block : block.slice(0, cut), whole = (k, p) => styled("table", id, (s) => s.parts[k]?.[p]);
-      const base = type === "table" ? whole("wholeTable", "color") : styled(type, id, (s) => s.color), ground = type === "table" ? whole("wholeTable", "fill") : type === "character" ? null : styled(type, id, (s) => s.fill);
-      const parts = cut < 0 ? "" : block.slice(cut).replace(/<w:tblStylePr\b[\s\S]*?<\/w:tblStylePr>/g, (b) => fit(b, shading(element(b, "tcPr")) ?? ground, base ?? defaults.color));
+      const base = type === "table" ? whole("wholeTable", "color") : styled(type, id, (s) => s.color), ground = visible(type === "table" ? whole("wholeTable", "fill") : type === "character" ? null : styled(type, id, (s) => s.fill));
+      const parts = cut < 0 ? "" : block.slice(cut).replace(/<w:tblStylePr\b[\s\S]*?<\/w:tblStylePr>/g, (b) => fit(b, visible(ownShading(element(b, "tcPr")) ?? ground), base ?? defaults.color));
       const own = cut < 0 ? fit(head, ground, base ?? defaults.color) : fit(head + "</w:style>", ground, base ?? defaults.color).slice(0, -"</w:style>".length);
       return own + parts;
     });

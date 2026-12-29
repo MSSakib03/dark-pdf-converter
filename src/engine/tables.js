@@ -42,10 +42,10 @@ export function writeTableStyles({ files, read, enc, colors, resolve }) {
   const lookOf = (name) => {
     if (looks.has(name)) return looks.get(name);
     let look = builtIn(name, colors);
-    const own = [...styles.matchAll(/<tableStyle\b([^>]*)>([\s\S]*?)<\/tableStyle>/g)].find((m) => attr(m[1], "name") === name);
+    const own = [...styles.matchAll(/<tableStyle\b([^>]*?)(?:\/>|>([\s\S]*?)<\/tableStyle>)/g)].find((m) => attr(m[1], "name") === name);
     if (own) {
       look = {};
-      for (const [el] of own[2].matchAll(/<tableStyleElement\b[^>]*>/g)) {
+      for (const [el] of (own[2] ?? "").matchAll(/<tableStyleElement\b[^>]*>/g)) {
         const d = dxfs[Number(attr(el, "dxfId") ?? -1)] ?? "", fill = /<fill>[\s\S]*?<\/fill>/.exec(d)?.[0] ?? "", font = /<font>[\s\S]*?<\/font>/.exec(d)?.[0] ?? "";
         const f = /<bgColor\b[^>]*\/>/.exec(fill)?.[0] ?? /<fgColor\b[^>]*\/>/.exec(fill)?.[0], c = /<color\b[^>]*\/>/.exec(font)?.[0];
         look[attr(el, "type")] = { fill: f ? resolve(f) : null, color: c ? resolve(c) : null };
@@ -66,6 +66,8 @@ export function writeTableStyles({ files, read, enc, colors, resolve }) {
     const font = fonts[id("fontId")] ?? fonts[0], fill = fills[id("fillId")] ?? "", old = /<color\b[^>]*\/>/.exec(font)?.[0];
     if (look.fill && !/patternType="(?!none)|<gradientFill\b/.test(fill)) {
       set("fillId", add(fills, `<fill><patternFill patternType="solid"><fgColor rgb="FF${look.fill}"/><bgColor indexed="64"/></patternFill></fill>`));
+    }
+    if (look.color || bold) {
       let f = font;
       // the usual black gives way to the colour of the style
       if (look.color && (!old || /\btheme="1"/.test(old) || /\b(?:auto|indexed="64")/.test(old))) { const c = `<color rgb="FF${look.color}"/>`; f = old ? f.replace(old, c) : /<font\s*\/>/.test(f) ? `<font>${c}</font>` : f.replace(/<sz\b[^>]*\/>|<font\b[^>]*>/, (m) => (/<sz\b/.test(f) && !/^<sz/.test(m) ? m : m + c)); }
