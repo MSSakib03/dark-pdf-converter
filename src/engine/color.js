@@ -115,7 +115,7 @@ export function createMapper(theme, opts = {}) {
     const vivid = smoothstep(0.06, 0.16, C);
     const keepL = Math.min(Math.max(L, 0.5), 0.82);
     const Lout = inv + (keepL - inv) * vivid;
-    const gain = Lout < L ? 1 + (chromaGain - 1) * (1 - vivid) : 1;
+    const gain = 1 + (chromaGain - 1) * (1 - vivid) * smoothstep(0, 0.12, L - Lout); // little by little: a gradient must not get a seam
     return oklchToRgb(Lout, C * gain, h);
   }
 
@@ -173,7 +173,10 @@ export function createMapper(theme, opts = {}) {
    */
   function screenPaint(rgb) {
     if (bgL > 0.6) return rgb; // on light paper the designed blend mode works
-    return bg.map((b, i) => clamp01(1 - (1 - (b + (rgb[i] - b) * 0.4)) / Math.max(0.05, 1 - b)));
+    // as strong as the text on it allows
+    let k = 0.4;
+    while (k > 0.16 && contrast(text, bg.map((b, i) => b + (rgb[i] - b) * k)) < 4.5) k -= 0.03;
+    return bg.map((b, i) => clamp01(1 - (1 - (b + (rgb[i] - b) * k)) / Math.max(0.05, 1 - b)));
   }
 
   // blend modes in place of Multiply/Darken: for tints (with screenPaint), and for what has its new colours already
