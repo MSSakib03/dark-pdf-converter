@@ -9,7 +9,7 @@ import { DocxView } from "./DocxView";
 import { FrameView } from "./FrameView";
 import { pptxToHtml, xlsxToHtml } from "../lib/officePreview";
 import { Icon } from "./Icon";
-import { Segmented } from "./ui";
+import { PasswordForm, Segmented } from "./ui";
 
 const ZOOMS = [1, 1.25, 1.5, 2, 3, 4];
 const MODES: { id: PageMode; label: string; title: string }[] = [
@@ -22,7 +22,7 @@ interface Props {
   job: Job | null; renderer: RenderClient | null; renderGen: number; cover: CoverMode;
   options: ConvertOptions | null; look: string; current: boolean; // current: the result was made with these settings
   paused: boolean; // memory saver: nothing is kept open while the file is converted
-  onPageModes: (modes: Record<number, PageMode> | undefined) => void; onLocked: (id: string) => void;
+  onPageModes: (modes: Record<number, PageMode> | undefined) => void; onLocked: (id: string) => void; onPassword: (pw: string) => void;
   onPageEdits: (edits: PageEdits | undefined) => void;
 }
 
@@ -61,7 +61,9 @@ export function Preview(p: Props) {
   if (job.status === "password") {
     return (
       <Note title="Password-protected PDF" lock>
-        <p>Enter the password next to the file to preview and convert it. The password is only used on this device.</p>
+        <p>Enter the password to preview and convert this file. It is only used on this device.</p>
+        <div className="mt-4 max-w-sm mx-auto"><PasswordForm key={job.id} fileName={`${job.file.name} (preview)`} onPassword={p.onPassword} /></div>
+        {job.error?.includes("incorrect") && <p className="mt-2 text-xs text-amber-300" role="status">{job.error}</p>}
       </Note>
     );
   }
@@ -92,14 +94,17 @@ export function Preview(p: Props) {
 
 function Note({ title, lock, children }: { title: string; lock?: boolean; children: React.ReactNode }) {
   return (
-    <div className="card text-sm text-zinc-300 leading-relaxed sm:!p-6">
-      <h2 className="font-display text-xl text-zinc-100 mb-2 flex items-center gap-2">{lock && <Icon name="lock" className="size-4 text-amber-300" />}{title}</h2>
-      {children}
+    <div className="card md:min-h-[calc(100dvh-7rem)] grid place-items-center text-center text-sm text-zinc-300 leading-relaxed sm:!p-6">
+      <div className="w-full max-w-md py-4">
+        {lock && <span className="mx-auto mb-4 grid place-items-center size-12 rounded-full bg-amber-300/10"><Icon name="lock" className="size-5 text-amber-300" /></span>}
+        <h2 className="font-display text-xl text-zinc-100 mb-2">{title}</h2>
+        {children}
+      </div>
     </div>
   );
 }
 
-const Sep = () => <span aria-hidden="true" className="hidden sm:block mx-1 h-5 w-px bg-line" />;
+const Sep = () => <span aria-hidden="true" className="hidden @2xl:block mx-1 h-5 w-px bg-line" />;
 
 interface Shot { page: number; rot: number; url: string; ratio: number; type?: string; live?: boolean }
 
@@ -123,6 +128,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   const [after, setAfter] = useState<Shot | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [liveErr, setLiveErr] = useState(false);
+  const [making, setMaking] = useState(false); // the converted side is being drawn
   const [locked, setLocked] = useState(false); // the file needs a password
   const [thumbs, setThumbs] = useState(false);
   const [finding, setFinding] = useState(false);
@@ -193,7 +199,11 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   useEffect(() => {
     if (!count) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f" && !finding) { e.preventDefault(); setFinding(true); return; }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault(); setFinding(true);
+        document.querySelector<HTMLInputElement>("#find-text")?.select(); // open already: type the next search
+        return;
+      }
       if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
       const t = e.target as HTMLElement | null;
       if (t?.closest?.("input, textarea, select, button[role], [contenteditable]")) return;
@@ -278,17 +288,19 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
     if (!renderer || !count || !ready) return;
     const id = keyB ? `${keyB}|${page}` : `${keyA}|${look}|${page}`;
     setLiveErr(false);
-    if (gone || lost) { setAfter(null); return; } // a removed page has no converted side
-    if (tooMuch(failedLive.current, id, width) || (keyB && !shownB) || (!keyB && !opts.current)) { setLiveErr(true); setAfter(null); return; }
+    if (gone || lost) { setMaking(false); setAfter(null); return; } // a removed page has no converted side
+    if (tooMuch(failedLive.current, id, width) || (keyB && !shownB) || (!keyB && !opts.current)) { setMaking(false); setLiveErr(true); setAfter(null); return; }
+    setMaking(true);
     (async () => {
       await new Promise((r) => setTimeout(r, keyB ? 130 : 300)); // sliders being moved
       if (!alive) return;
       try {
         const b = keyB ? await renderer.render(keyB, resultIndex, width) : await renderer.live(keyA, page, width, opts.current!, look);
+        if (alive) setMaking(false);
         if (alive) setAfter({ page, rot, url: toUrl(b.png), ratio: b.height / b.width, type: b.pageType, live: !keyB });
       } catch (e) {
         if ((e as { fatal?: boolean }).fatal) failedLive.current.set(id, width);
-        if (alive) { setLiveErr(true); setAfter(null); }
+        if (alive) { setMaking(false); setLiveErr(true); setAfter(null); }
       }
     })();
     return () => { alive = false; };
@@ -371,14 +383,14 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
   );
 
   return (
-    <div className="card page-card p-0 overflow-hidden" style={{ "--bars": `${barsH}px` } as React.CSSProperties}>
+    <div className="card page-card @container p-0 overflow-hidden" style={{ "--bars": `${barsH}px` } as React.CSSProperties}>
       <div ref={bars}>
       {/* phones: the title and the page numbers share the first row, the tools take the second */}
       <div className="flex flex-wrap items-center gap-x-2 pl-4 sm:pl-5 pr-2 py-1 min-h-12 border-b border-line">
-        <h2 className="section-title truncate flex-1 sm:flex-none">{keyB ? "Before / After" : "Live preview"}</h2>
-        <span className="hidden lg:block min-w-0 max-w-[16rem] truncate text-xs text-zinc-500">{job.file.name}</span>
+        <h2 className="section-title truncate flex-1 @2xl:flex-none">{keyB ? "Before / After" : "Live preview"}</h2>
+        <span className="hidden @3xl:block min-w-0 max-w-[14rem] truncate text-xs text-zinc-500">{job.file.name}</span>
         {count > 0 && (
-          <div className="order-3 sm:order-2 w-full sm:w-auto sm:ml-auto -ml-2.5 flex items-center justify-between sm:justify-end gap-0.5">
+          <div className="order-3 @2xl:order-2 w-full @2xl:w-auto -ml-2.5 @2xl:ml-auto flex items-center justify-between @2xl:justify-end gap-0.5">
             {count > 1 && <button className="btn-icon" onClick={() => setThumbs(!thumbs)} aria-pressed={thumbs} aria-label="Page thumbnails" title="Page thumbnails"><Icon name="pages" className="size-4" /></button>}
             <button className="btn-icon" onClick={() => { setFinding(!finding); setFound(null); }} aria-pressed={finding} aria-label="Search" title="Search (Ctrl+F)"><Icon name="search" className="size-4" /></button>
             <Sep />
@@ -392,7 +404,7 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
           </div>
         )}
         {count > 0 && (
-          <div className="order-2 sm:order-3 flex items-center">
+          <div className="order-2 @2xl:order-3 flex items-center">
             <Sep />
             <span className="flex items-center gap-0.5">
               <button className="btn-icon" disabled={page <= 0} onClick={() => goTo(page - 1)} aria-label="Previous page"><Icon name="chevron-left" className="size-4" /></button>
@@ -437,8 +449,10 @@ function Pages({ job, renderer, renderGen, cover: coverSetting, options, look, c
       {drawing && <p className="px-4 sm:px-5 py-2 text-xs text-emerald-300 border-b border-line" role="status">Draw a box around the part that should stay as in the original (a photo, a chart, a stamp).</p>}
       {thumbs && renderer && ready && <Thumbnails key={removedPages.length ? keyA : shownB || keyA} count={count} page={page} docKey={removedPages.length ? keyA : shownB || keyA} renderer={renderer} modes={job.pageModes} edits={edits} turn={!!removedPages.length || !shownB} failed={failed.current} onPick={goTo} />}
       </div>
+      {/* a page of a scan can take seconds: the old one stays, with a sign that the new one is on its way */}
+      <div className="relative h-0 z-10" aria-hidden="true">{!err && (making || (before && (before.page !== page || before.rot !== rot))) && <div className="drawing" />}</div>
       <div ref={box} className="bg-[#0a0908] p-2.5 sm:p-6 overflow-auto" style={zoom > 1 ? { maxHeight: "var(--zoom-h)" } : undefined}>
-        {err && <p className="text-sm text-rose-300">{err}</p>}
+        {err && <div className="grid place-items-center min-h-[40dvh] text-center"><div><Icon name="file" className="mx-auto size-8 text-zinc-600" /><p className="mt-3 text-sm text-rose-300">{err}</p>{job.status === "error" && <p className="mt-1 max-w-sm text-xs text-zinc-400">{job.error}</p>}</div></div>}
         {!err && before && (both && !gone && !lost ? <Compare before={before.url} after={after.url} style={style} pan={zoom > 1 && !drawing} live={after.live} light={!!job.result?.report.light}>{marks}{overlay}</Compare>
           : <div className="relative mx-auto rounded-[3px] shadow-2xl ring-1 ring-white/10 overflow-hidden" style={style}><img src={before.url} alt={`Page ${before.page + 1}`} className="size-full" />{marks}{!gone && overlay}
             {gone && <div className="absolute inset-0 grid place-items-center bg-black/75 p-4 text-center text-sm text-zinc-200">This page is left out of the converted file.</div>}
@@ -460,7 +474,7 @@ function SearchBar({ found, onSearch, onMove, onClose, scanned }: { found: { tex
   return (
     <form className="flex flex-wrap items-center gap-2 px-4 sm:px-5 py-2 border-b border-line bg-black/15" onKeyDown={(e) => { if (e.key === "Escape") onClose(); }}
       onSubmit={async (e) => { e.preventDefault(); if (found?.hits.length && found.text === text) { onMove(1); return; } setBusy(true); try { await onSearch(text); } finally { setBusy(false); } }}>
-      <input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Find in document" aria-label="Find in document" className="input h-9 w-full sm:w-auto sm:flex-1 sm:min-w-40" />
+      <input id="find-text" autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Find in document" aria-label="Find in document" className="input h-9 w-full @lg:w-auto @lg:flex-1 @lg:min-w-40" />
       <button className="btn-secondary !h-9 text-xs" disabled={!text.trim() || busy}>{busy ? "Searching…" : found && found.text === text && found.hits.length ? "Next" : "Find"}</button>
       <button type="button" className="btn-icon !size-9" disabled={!found?.hits.length} onClick={() => onMove(-1)} aria-label="Previous match"><Icon name="chevron-left" className="size-4" /></button>
       <button type="button" className="btn-icon !size-9" disabled={!found?.hits.length} onClick={() => onMove(1)} aria-label="Next match"><Icon name="chevron-right" className="size-4" /></button>

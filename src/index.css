@@ -74,8 +74,24 @@ details[open] > summary .turn { transform: rotate(90deg); }
 
 :focus-visible { outline: 2px solid var(--color-amber-300); outline-offset: 2px; }
 ::selection { background: rgb(239 182 76 / 0.3); }
-/* thin scroll bars inside panels */
-* { scrollbar-width: thin; scrollbar-color: rgb(255 244 226 / 0.18) transparent; }
+/* slim scroll bars without arrows; Firefox only knows the standard properties, which would switch off the others */
+@supports not selector(::-webkit-scrollbar) { * { scrollbar-width: thin; scrollbar-color: rgb(255 244 226 / 0.18) transparent; } }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { border-radius: 4px; background: rgb(255 244 226 / 0.16); }
+::-webkit-scrollbar-thumb:hover { background: rgb(255 244 226 / 0.3); }
+
+/* the side panel: its scroll bar stands in the gap between the columns, so the cards are as wide as the one pinned below */
+@media (min-width: 48rem) {
+  .side-scroll { padding: 1px 6px 1px 1px; margin: -1px -7px -1px -1px; }
+  @media (pointer: fine) { .side-scroll { scrollbar-gutter: stable; padding-right: 4px; margin-right: -12px; } }
+}
+
+/* a page is being drawn; shown only when it takes a moment */
+.drawing { position: absolute; inset: 0 0 auto; height: 2px; overflow: hidden; animation: appear 0.2s 0.35s both; }
+.drawing::after { content: ""; position: absolute; inset: 0 65% 0 0; background: var(--color-amber-300); animation: pass 1.1s ease-in-out infinite; }
+@keyframes appear { from { opacity: 0; } }
+@keyframes pass { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
 
 /* people who ask for less motion get none: no transitions, no smooth scrolling */
 @media (prefers-reduced-motion: reduce) {

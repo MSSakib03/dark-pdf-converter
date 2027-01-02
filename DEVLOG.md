@@ -574,3 +574,25 @@ fixes: about 660 real Office files, 227 e-mail templates and 15 e-books. The app
 - Word: black text typed over a bright shape behind the text. Bootstrap 5 alerts reach a contrast of 3.2 to 4.3 only.
 - A 3 MB web page takes about 3 s (0.2 s before), because its style rules are now followed.
 - On purpose: white text on a white page of a PDF becomes visible.
+
+## Interface check in a real browser (2027-01-02)
+
+The interface was run in Chromium for the first time (dev server, generated files, at 1280, 768 and 375 px).
+
+**Fixed**
+- A file that waits for its password no longer blocks "Download all" for the files that are ready; the button that
+  was greyed out ("Enter the password above") now leads to the password field.
+- A damaged PDF was called an "unsupported file type"; empty files get a message of their own.
+- Dropped folders: one unreadable file ended the reading of the whole folder, and a folder without usable files gave no
+  message. Long lists of rejected files are shortened.
+- The drop hint is kept 600 ms after the last `dragover` (200 ms is shorter than the interval some browsers use).
+- Ctrl+F with the search open goes to the search field, not to the browser's own search.
+
+**Changed**
+- Undo for a removed file (10 s). The password can also be entered in the preview. The whole drop zone opens the
+  file dialog. A thin line shows that a page is being drawn.
+- The preview toolbar follows the width of the preview (container queries): it broke into three rows on tablets.
+- Slim scroll bars; the side panel lines up with the button below it; the before/after labels leave with their side.
+
+**Not checked:** Firefox, Safari, real phones, dropping a real folder, `tools/e2e.mjs` (no Playwright) and
+`tools/regress.mjs` (no samples).
