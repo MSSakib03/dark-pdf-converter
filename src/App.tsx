@@ -32,6 +32,9 @@ function uniqueName(name: string, used: Set<string>) {
   return out;
 }
 
+/** A few messages in full, the rest as a number: a dropped folder can have hundreds. */
+const shortList = (all: string[]) => (all.length > 4 ? [...all.slice(0, 3), `${all.length - 3} more files were not added.`] : all).join(" ");
+
 const zipAsync = (files: Record<string, Uint8Array>) =>
   new Promise<Uint8Array>((ok, fail) => zip(files, { level: 0 }, (err, data) => (err ? fail(err) : ok(data))));
 const reduceMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -48,6 +51,7 @@ export default function App() {
   const [announce, setAnnounce] = useState(""); // screen-reader status (finished, failed, needs password)
   const [zipping, setZipping] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [undo, setUndo] = useState<{ job: Job; at: number } | null>(null); // the file that was just removed
   const [dragging, setDragging] = useState(false); // files are being dragged over the page
   const [finishedAway, setFinishedAway] = useState(false); // a run ended while the tab was in the background
   const [renderGen, setRenderGen] = useState(0); // bumps when the preview worker restarted after a crash
@@ -162,7 +166,7 @@ export default function App() {
       if (f.size > MAX_BYTES) { rejected.push(`${f.name}: larger than ${fmtSize(MAX_BYTES)}.`); continue; }
       accepted.push({ id: newId(), file: f, status: "queued" });
     }
-    setNotice(rejected.length ? rejected.join(" ") : null);
+    setNotice(rejected.length ? shortList(rejected) : null);
     if (accepted.length) {
       convert.current.warmUp();
       setJobs((js) => [...js, ...accepted]);
@@ -170,6 +174,11 @@ export default function App() {
       for (const j of accepted) store(j.id);
     } else if (opened) { const there = jobsRef.current.find((j) => files.some((f) => same(j.file, f))); if (there) setSelected(there.id); }
   }, []);
+
+  const addDropped = useCallback((dt: DataTransfer) => {
+    const some = [...dt.items].some((i) => i.kind === "file"); // asked now: the list is empty after the event
+    void filesFromDrop(dt).then((files) => { if (files.length) void addFiles(files); else if (some) setNotice("There are no files in this folder that can be converted."); });
+  }, [addFiles]);
 
   // Files dropped anywhere on the page are added (instead of the browser opening them and leaving the app).
   useEffect(() => {
@@ -179,24 +188,26 @@ export default function App() {
     const onOver = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       e.preventDefault(); e.dataTransfer!.dropEffect = "copy";
-      setDragging(true); clearTimeout(hide); hide = window.setTimeout(() => setDragging(false), 200);
+      setDragging(true); clearTimeout(hide); hide = window.setTimeout(() => setDragging(false), 600); // some browsers repeat it only every 350 ms
     };
     const onDrop = (e: DragEvent) => {
       clearTimeout(hide); setDragging(false);
       if (!hasFiles(e) || e.defaultPrevented) return; // the drop zone handles its own drops
       e.preventDefault();
-      void filesFromDrop(e.dataTransfer!).then(addFiles);
+      addDropped(e.dataTransfer!);
     };
+    const onLeave = (e: DragEvent) => { if (!e.relatedTarget) { clearTimeout(hide); setDragging(false); } }; // out of the window
     // Ctrl+V / Cmd+V with copied files (e.g. from the file manager)
     const onPaste = (e: ClipboardEvent) => {
       const files = [...(e.clipboardData?.files ?? [])];
       if (files.length) { e.preventDefault(); addFiles(files); }
     };
     window.addEventListener("dragover", onOver);
+    window.addEventListener("dragleave", onLeave);
     window.addEventListener("drop", onDrop);
     window.addEventListener("paste", onPaste);
-    return () => { clearTimeout(hide); window.removeEventListener("dragover", onOver); window.removeEventListener("drop", onDrop); window.removeEventListener("paste", onPaste); };
-  }, [addFiles]);
+    return () => { clearTimeout(hide); window.removeEventListener("dragover", onOver); window.removeEventListener("dragleave", onLeave); window.removeEventListener("drop", onDrop); window.removeEventListener("paste", onPaste); };
+  }, [addFiles, addDropped]);
 
   // installed app opened with "Open with → Dark PDF" (manifest file_handlers)
   useEffect(() => {
@@ -307,6 +318,8 @@ export default function App() {
   // after a password is entered, convert that file right away
   useEffect(() => { if (autoRun.length && !busy && !merging) { setAutoRun([]); void runQueue(autoRun); } });
 
+  const unlock = (id: string, password: string) => { update(id, { password, status: "queued", error: undefined }); setAutoRun((a) => [...a, id]); };
+
   const startedAt = useRef(0), cancelledAt = useRef(0);
   const cancel = () => {
     if (Date.now() - startedAt.current < 500) return; // the second click of a double click on Convert, which was in this place
@@ -318,9 +331,19 @@ export default function App() {
     const i = jobs.findIndex((j) => j.id === id);
     const rest = jobs.filter((j) => j.id !== id);
     setJobs((js) => js.filter((j) => j.id !== id));
+    setUndo({ job: { ...jobs[i], stored: false }, at: i });
     void deleteJob(id).catch(() => {}); tellTabs({ removed: id });
     // keep a file selected: the next one, else the previous one
     setSelected((s) => (s === id ? (rest[Math.min(i, rest.length - 1)]?.id ?? null) : s));
+  };
+  // a click on the wrong cross costs nothing: the file, its result and its page choices come back
+  useEffect(() => { if (!undo) return; const t = setTimeout(() => setUndo(null), 10_000); return () => clearTimeout(t); }, [undo]);
+  const putBack = () => {
+    if (!undo) return;
+    const { job, at } = undo;
+    setUndo(null);
+    // added again by hand meanwhile: not twice
+    if (!jobs.some((j) => j.file.name === job.file.name && j.file.size === job.file.size && j.file.lastModified === job.file.lastModified)) { setJobs((js) => [...js.slice(0, at), job, ...js.slice(at)]); setSelected(job.id); store(job.id); }
   };
   const current = (j: Job) => j.status === "done" && !!j.result && j.resultKey === jobKey(j);
   const downloadOne = (j: Job) => {
@@ -349,7 +372,7 @@ export default function App() {
   };
   const clearAll = () => {
     if (jobs.some((j) => j.result && !j.downloaded) && !window.confirm("Remove all files? Converted files that were not downloaded will be lost.")) return;
-    setJobs([]); setSelected(null); setNotice(null);
+    setJobs([]); setSelected(null); setNotice(null); setUndo(null);
     void deleteAll().catch(() => {}); tellTabs({ cleared: true });
   };
 
@@ -415,15 +438,16 @@ export default function App() {
   const press = (act: () => void) => () => { if (Date.now() - cancelledAt.current >= 500) act(); }; // not the second click of a double click on Cancel, which was in this place
   const mainAction = busy || merging ? (
     <button onClick={cancel} className="btn-secondary flex-1"><Icon name="x" className="size-4" /> Cancel</button>
-  ) : pendingCount === 0 && lockedCount === 0 && doneCount > 0 ? (
-    // everything is converted: the next step is to save it
+  ) : pendingCount === 0 && doneCount > 0 ? (
+    // nothing is left to convert: the next step is to save it (a file that waits for its password does not hold up the others)
     <button onClick={press(() => (doneCount === 1 ? downloadOne(jobs.find(current)!) : void downloadAll()))} disabled={zipping} className="btn-primary flex-1">
       <Icon name="download" className="size-4" /> {zipping ? "Zipping…" : doneCount === 1 ? "Download" : `Download all (ZIP, ${doneCount})`}
     </button>
+  ) : pendingCount === 0 && lockedCount > 0 ? (
+    <button onClick={press(() => document.getElementById(`pw-${jobs.find((j) => j.status === "password")!.id}`)?.focus())} className="btn-secondary flex-1"><Icon name="lock" className="size-4" /> {lockedCount === 1 ? "Enter the password" : "Enter the passwords"}</button>
   ) : (
     <button onClick={press(() => void runQueue())} disabled={pendingCount === 0} className="btn-primary flex-1">
-      <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim()
-        : lockedCount > 0 ? (lockedCount === 1 ? "Enter the password above" : "Enter the passwords above") : "Nothing to convert"}
+      <Icon name="moon" className="size-4" /> {pendingCount > 0 ? `Convert ${pendingCount === 1 ? "" : pendingCount + " files"}`.trim() : "Nothing to convert"}
     </button>
   );
   const runP = runningJob?.progress;
@@ -432,6 +456,8 @@ export default function App() {
     <span className="ml-auto shrink-0 tabular-nums">{runP ? `${runP.stage}${runP.total ? ` ${runP.page}/${runP.total}` : ""}` : ""}{runWaiting > 0 ? ` · ${runWaiting} waiting` : ""}</span>
   </>;
   const outdatedNote = `${outdatedCount === 1 ? "1 file was" : `${outdatedCount} files were`} converted with other settings. Press Convert to update.`;
+  const lockedNote = `${lockedCount === 1 ? "1 file is" : `${lockedCount} files are`} waiting for a password.`;
+  const note = outdatedCount > 0 ? outdatedNote : lockedCount > 0 && doneCount > 0 ? lockedNote : null;
   const credits = <>
     Everything runs in your browser with WebAssembly. No uploads, no tracking. Free and open source (AGPL-3.0) ·{" "}
     <a className="underline hover:text-zinc-300" href={__COMMIT__ ? `${REPO_URL}/tree/${__COMMIT__}` : REPO_URL} target="_blank" rel="noreferrer">Source code</a> ·{" "}
@@ -471,13 +497,19 @@ export default function App() {
           the side panel and the preview scroll on their own, and the next step stays pinned under the panel */}
       <main className="mx-auto w-full max-w-[96rem] px-[max(1rem,env(safe-area-inset-left))] py-4 flex flex-col gap-4 flex-1 md:min-h-0 md:grid md:grid-rows-1 md:grid-cols-[minmax(0,320px)_minmax(0,1fr)] lg:grid-cols-[352px_minmax(0,1fr)]">
         <div className="contents md:flex md:flex-col md:gap-3 md:min-h-0">
-          <div className="contents md:flex md:flex-col md:gap-4 md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain md:p-px md:-m-px md:pr-1.5 md:-mr-1.5">
+          <div className="contents md:flex md:flex-col md:gap-4 md:flex-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain side-scroll">
             <section className="max-md:order-1 flex flex-col gap-4 min-w-0" aria-label="Files">
-              <DropZone onFiles={addFiles} compact={jobs.length > 0} />
+              <DropZone onFiles={addFiles} onDropped={addDropped} compact={jobs.length > 0} />
               {notice && (
                 <div role="alert" className="flex items-start gap-2 text-[13px] text-amber-200 bg-amber-300/[0.08] ring-1 ring-amber-300/20 rounded-lg pl-3 pr-1 py-1">
                   <p className="py-1 flex-1">{notice}</p>
                   <button onClick={() => setNotice(null)} className="btn-icon size-8 shrink-0" aria-label="Dismiss message"><Icon name="x" className="size-4" /></button>
+                </div>
+              )}
+              {undo && (
+                <div role="status" className="flex items-center gap-2 text-[13px] text-zinc-300 bg-panel ring-1 ring-line rounded-lg pl-3 pr-1 py-1">
+                  <p className="flex-1 min-w-0 truncate">Removed <span className="text-zinc-100">{undo.job.file.name}</span></p>
+                  <button onClick={putBack} className="btn-ghost text-amber-300 font-medium">Undo</button>
                 </div>
               )}
               <p className="sr-only" role="status" aria-live="polite">{announce}</p>
@@ -490,7 +522,7 @@ export default function App() {
                     <h2 className="section-title">Files</h2>
                     <span className="text-xs text-zinc-400 tabular-nums">{busy && runningJob ? `converting ${runDone + 1} of ${runDone + 1 + runWaiting}` : jobs.length}</span>
                     <div className="ml-auto flex items-center">
-                      {doneCount > 1 && (pendingCount > 0 || lockedCount > 0 || busy) && (
+                      {doneCount > 1 && (pendingCount > 0 || busy) && (
                         <button onClick={downloadAll} disabled={zipping} className="btn-ghost text-xs disabled:opacity-50" title={outdatedCount ? "Only files converted with the current settings are included" : undefined}>
                           <Icon name="download" className="size-3.5" /> {zipping ? "Zipping…" : `All (ZIP, ${doneCount})`}
                         </button>
@@ -513,7 +545,7 @@ export default function App() {
                           if (!window.matchMedia("(min-width: 768px)").matches) previewRef.current?.scrollIntoView({ behavior: reduceMotion() ? "auto" : "smooth", block: "start" });
                         }} onRemove={() => remove(j.id)} onDownloaded={() => { update(j.id, { downloaded: true }); store(j.id); }}
                         onRetry={() => { update(j.id, { status: "queued", error: undefined, errorKey: undefined }); setAutoRun((a) => [...a, j.id]); }}
-                        onPassword={(pw) => { update(j.id, { password: pw, status: "queued", error: undefined }); setAutoRun((a) => [...a, j.id]); }} />
+                        onPassword={(pw) => unlock(j.id, pw)} />
                     ))}
                   </ul>
                 </div>
@@ -528,7 +560,7 @@ export default function App() {
           {jobs.length > 0 && (
             <div className="hidden md:block card !p-3">
               {busy && runningJob ? <p className="mb-2.5 flex items-baseline gap-2 text-xs text-zinc-400" aria-hidden="true">{runLine}</p>
-                : outdatedCount > 0 ? <p className="mb-2.5 text-xs text-amber-300">{outdatedNote}</p> : null}
+                : note ? <p className="mb-2.5 text-xs text-amber-300">{note}</p> : null}
               <div className="flex gap-2">{mainAction}</div>
             </div>
           )}
@@ -539,6 +571,7 @@ export default function App() {
             paused={selectedJob?.status === "converting" && kindOf(selectedJob.file) === "pdf" && usesMemorySaver(settings, selectedJob)}
             onPageModes={(pageModes) => { if (selectedJob) { update(selectedJob.id, { pageModes }); store(selectedJob.id); } }}
             onPageEdits={(pageEdits) => { if (selectedJob) { update(selectedJob.id, { pageEdits }); store(selectedJob.id); } }}
+            onPassword={(pw) => { if (selectedJob) unlock(selectedJob.id, pw); }}
             onLocked={(id) => setJobs((js) => js.map((j) => (j.id === id && j.status === "queued" && !j.password ? { ...j, status: "password", error: PASSWORD_MESSAGE } : j)))} />
         </section>
       </main>
@@ -547,7 +580,7 @@ export default function App() {
       {jobs.length > 0 && (
         <div className="md:hidden fixed inset-x-0 bottom-0 z-30 border-t border-line bg-desk/95 backdrop-blur px-[max(1rem,env(safe-area-inset-left))] pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
           {busy && runningJob ? <p className="mb-2 flex items-baseline gap-2 text-xs text-zinc-400" aria-hidden="true">{runLine}</p>
-            : outdatedCount > 0 ? <p className="mb-2 text-xs text-amber-300">{outdatedNote}</p> : null}
+            : note ? <p className="mb-2 text-xs text-amber-300">{note}</p> : null}
           <div className="flex gap-2">{mainAction}</div>
         </div>
       )}

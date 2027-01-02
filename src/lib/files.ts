@@ -8,12 +8,14 @@ import { isSupported } from "./jobs";
 async function readEntry(entry: Entry, out: File[], depth: number): Promise<void> {
   if (entry.isFile && entry.file) {
     if (!isSupported(entry.name)) return;
-    out.push(await new Promise<File>((ok, err) => entry.file!(ok, err)));
+    // a file that cannot be read (moved, no permission) does not cost the rest of the folder
+    try { out.push(await new Promise<File>((ok, err) => entry.file!(ok, err))); } catch { /* skip it */ }
   } else if (entry.isDirectory && entry.createReader && depth < 8) {
     const reader = entry.createReader();
     // readEntries returns at most ~100 entries per call: read until it returns none
     for (;;) {
-      const batch = await new Promise<Entry[]>((ok, err) => reader.readEntries(ok, err));
+      let batch: Entry[];
+      try { batch = await new Promise<Entry[]>((ok, err) => reader.readEntries(ok, err)); } catch { break; } // a folder that cannot be opened
       if (!batch.length) break;
       for (const e of batch) await readEntry(e, out, depth + 1);
     }

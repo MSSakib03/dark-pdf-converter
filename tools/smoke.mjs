@@ -734,5 +734,11 @@ for (const [name, want, input] of [
   check("markdown: a badge with its addresses at the end", web("[![B][i]][l]\n\n[i]: https://a.b/x.svg\n[l]: https://l.l\n", "a.md").includes('<a href="https://l.l"><img alt="B" src="https://a.b/x.svg"/></a>'));
 }
 
+{ // what the message says about a file whose content is not what its name promises
+  const message = (bytes, options) => { try { convertFile(mupdf, fflate, bytes, { theme, ...options }); return ""; } catch (e) { return e.message; } };
+  const junk = new TextEncoder().encode("this is not a pdf");
+  check("errors: a damaged PDF is called damaged", /not a working PDF/.test(message(junk, { fileName: "a.pdf" })) && /not a working PDF/.test(message(junk, { fileName: "a.pdf", direction: "light" })));
+  check("errors: an empty file is called empty", /empty/.test(message(new Uint8Array(0), { fileName: "a.pdf" })));
+}
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 process.exit(failed ? 1 : 0);

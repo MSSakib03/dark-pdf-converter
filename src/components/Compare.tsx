@@ -60,8 +60,9 @@ export function Compare({ before, after, style, pan = false, live = false, light
           <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M9 6l-6 6 6 6M15 6l6 6-6 6" /></svg>
         </button>
       </div>
-      <span className="absolute top-2 left-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white">Original</span>
-      <span className="absolute top-2 right-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white">{live ? "Preview" : light ? "Light" : "Dark"}</span>
+      {/* a label goes away with its side: it would name the other one */}
+      <span className={`${pos < 12 ? "opacity-0" : ""} transition-opacity pointer-events-none absolute top-2 left-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white`}>Original</span>
+      <span className={`${pos > 88 ? "opacity-0" : ""} transition-opacity pointer-events-none absolute top-2 right-2 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-black/65 text-white`}>{live ? "Preview" : light ? "Light" : "Dark"}</span>
     </div>
   );
 }

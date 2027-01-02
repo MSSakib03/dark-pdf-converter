@@ -41,6 +41,17 @@ export function Slider({ label, value, min, max, unit = "", onChange }: { label:
   );
 }
 
+/** The password of a locked PDF: next to the file, and in the preview of it. */
+export function PasswordForm({ id, fileName, onPassword }: { id?: string; fileName: string; onPassword: (pw: string) => void }) {
+  const [pw, setPw] = useState("");
+  return (
+    <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (pw) onPassword(pw); }}>
+      <input id={id} type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="PDF password" aria-label={`Password for ${fileName}`} className="input flex-1 min-w-0" autoComplete="off" />
+      <button className="btn-secondary !h-10 text-xs" disabled={!pw}>Unlock</button>
+    </form>
+  );
+}
+
 const OPEN_KEY = "open-sections";
 const readOpen = (): Record<string, boolean> => { try { return JSON.parse(localStorage.getItem(OPEN_KEY) ?? "{}") ?? {}; } catch { return {}; } };
 

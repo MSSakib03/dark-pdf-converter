@@ -19,13 +19,17 @@ export function convertFile(mupdf, fflate, input, options) {
     const t0 = Date.now(), { bytes, warnings } = convertText(input, /^(md|markdown)$/.test(text) ? "md" : /htm/.test(text) ? "html" : "txt", options);
     return { kind: "html", bytes, report: { ms: Date.now() - t0, inputBytes: input.length, outputBytes: bytes.length, warnings } };
   }
-  if (options.direction === "light" && !new TextDecoder("latin1").decode(input.subarray(0, 1024)).includes("%PDF")) throw new ConversionError("unsupported", "Only PDF files can be turned light again.");
+  if (!input.length) throw new ConversionError("corrupt", "This file is empty.");
+  if (options.direction === "light" && !/\.pdf$/i.test(options.fileName ?? "") && !new TextDecoder("latin1").decode(input.subarray(0, 1024)).includes("%PDF")) throw new ConversionError("unsupported", "Only PDF files can be turned light again.");
   if (starts(input, 0x89, 0x50, 0x4e, 0x47)) return { kind: "png", ...convertImageFile(mupdf, input, options) };
   if (starts(input, 0xff, 0xd8, 0xff)) return { kind: "jpg", ...convertImageFile(mupdf, input, options) };
   if (starts(input, 0xd0, 0xcf, 0x11)) throw new ConversionError("unsupported", "This is an old Office file (.doc, .xls, .ppt) or a password-protected one. Save it as an unprotected .docx, .xlsx or .pptx file first.");
   // "%PDF" may be preceded by junk bytes; the spec allows the header anywhere in the first 1 KB
   if (!starts(input, 0x50, 0x4b)) {
     if (new TextDecoder("latin1").decode(input.subarray(0, 1024)).includes("%PDF")) return { kind: "pdf", ...convertPdf(mupdf, input, options) };
+    // the name promises a format that the content does not have: a broken download, or a renamed file
+    const named = /\.(pdf|docx|pptx|xlsx|epub|png|jpe?g)$/i.exec(options.fileName ?? "")?.[1].toUpperCase();
+    if (named) throw new ConversionError("corrupt", `This is not a working ${named} file: it is damaged, or another kind of file was given this name.`);
     throw new ConversionError("unsupported", "Unsupported file type. Choose a PDF, DOCX, PPTX, XLSX, EPUB, picture or text file.");
   }
   const t0 = Date.now();
